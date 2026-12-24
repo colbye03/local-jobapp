@@ -33,6 +33,30 @@ def report():
 
 
 class ChatAgentTests(unittest.TestCase):
+    def test_selected_job_screening_explanation_uses_saved_evidence_without_the_model(self):
+        data = report()
+        data["jobs"][0]["validation"] = {
+            "lane": "needs_review", "exclusion": "",
+            "blockers": ["Texas eligibility is unverified.", "Base salary is unverified."],
+        }
+        with patch.object(chat_agent.subprocess, "run") as run:
+            answer, citations = chat_agent.answer(
+                "Why is this job on hold?", data, selected_job_key="greenhouse:example:123")
+        run.assert_not_called()
+        self.assertIn("Needs verification; disposition: HOLD", answer)
+        self.assertIn("Texas eligibility is unverified.", answer)
+        self.assertIn("Base salary is unverified.", answer)
+        self.assertIn("not an application recommendation", answer)
+        self.assertEqual(citations[0]["job_key"], "greenhouse:example:123")
+
+    def test_missing_screening_explanation_never_guesses(self):
+        answer, citations = chat_agent.answer(
+            "Why is this job on hold?", report(), selected_job_key="greenhouse:example:123")
+        self.assertIn("Screening details are unavailable", answer)
+        self.assertEqual(citations, [])
+        with self.assertRaisesRegex(ValueError, "no longer"):
+            chat_agent.answer("Why is it excluded?", report(), selected_job_key="missing")
+
     def test_ats_answer_uses_official_sources_without_predicting_an_employer_score(self):
         with patch.object(chat_agent.market_intel, "read", return_value={}), \
              patch.object(chat_agent.subprocess, "run") as run:

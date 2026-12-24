@@ -206,7 +206,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         f'{esc(model.get("reused", 0))} reused; {esc(model.get("remaining", 0))} remain in queue. '
         f'{esc(len(model.get("failures", [])))} draft failures.</p></article>'
     )
-    resume_rows = []
+    resume_comparisons = {}
     public_intel, parse_limit = render_public_intel()
     imported = []
     for slot, (filename, label) in RESUME_IMPORTS.items():
@@ -244,13 +244,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
                 ' <span class="muted">(not proof of missing experience)</span></p>'
                 f'<ul>{excerpts}</ul></article>'
             )
-        resume_rows.append(
-            f'<article class="card"><h3>{esc(job.get("title"))} · {esc(job.get("company"))}</h3>'
-            f'<p>{esc(job.get("source"))} · {esc(job.get("location"))}</p>'
-            f'<details><summary>Compare supplied resume examples</summary>'
-            + ("".join(comparison_html) if comparison_html else
-               '<p>No job-description keyword evidence was available for comparison.</p>')
-            + '</details></article>'
+        resume_comparisons[job.get("job_key", "")] = (
+            "".join(comparison_html) if comparison_html else
+            '<p>No résumé comparisons are available for this posting.</p>'
         )
     cards = {lane: [] for lane in ("shortlist", "needs_review", "excluded")}
     job_options = []
@@ -306,7 +302,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
                        if job.get("model_draft_error") else "")
         cards[lane].append(
             f'<details class="job-row" data-lane="{esc(lane)}" data-arrangement="{esc(arrangement)}" '
-            f'data-search="{esc(" ".join([job["title"], job["company"], job["location"], key]))}">'
+            f'data-search="{esc(" ".join([job["title"], job["company"], job["location"], key, *job.get("recognized_keywords", [])]))}">'
             f'<summary><span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
             f'<span class="row-pay"><strong>{esc(pay_label)}{" base" if "low" in pay else ""}</strong><small>{esc(label)}'
             f'{" · New" if job.get("new_since_previous_run") else ""}</small></span></summary>'
@@ -319,6 +315,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'data-save="{"false" if key in watchlist else "true"}">'
             f'{"Remove from watchlist" if key in watchlist else "Save to watchlist"}</button>'
             f'<a class="button" href="/resume-brief?id={quote(key, safe="")}">Résumé brief</a></div>'
+            f'<details><summary>Compare résumé evidence for this posting</summary>'
+            f'<p class="muted">Literal text matches only; not a fit score or proof of experience.</p>'
+            f'{resume_comparisons[key]}</details>'
             f'<details><summary>Full available description</summary>'
             f'<div class="description">{description or "Not available from this source."}</div></details>'
             f'{draft}{model_error}</div></details>'
@@ -382,7 +381,7 @@ input,textarea,select{{width:100%;min-width:0;background:var(--paper);color:var(
 <p class="muted">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review.</p></section>
 <section id="jobs" class="section"><div class="toolbar"><h2>Employer postings</h2>{report_link}</div>
 <div class="filters" hidden>
-<label>Find a role or employer<input id="job-query" type="search" placeholder="Title, company, location or requisition"></label>
+<label>Find a role, employer or skill<input id="job-query" type="search" placeholder="Title, company, location, skill or requisition"></label>
 <label>Work arrangement<select id="job-arrangement"><option value="">Any arrangement</option><option value="remote">Texas-eligible remote</option><option value="hybrid">DFW hybrid</option><option value="onsite">DFW onsite</option><option value="unknown">Unknown or unspecified</option></select></label>
 <label>Review status<select id="job-lane"><option value="">All statuses</option><option value="shortlist">Shortlisted</option><option value="needs_review">Needs verification</option><option value="excluded">Screened out</option></select></label></div>
 <p id="job-filter-result" role="status"></p>
@@ -411,7 +410,7 @@ Each job has a downloadable tailoring brief based on the posting and your suppli
 <details><summary>Local ATS layout preflight</summary>
 <p class="muted">Checks DOCX text and layout locally; never uploads a file to a vendor. This is not a parser simulation, a fit score, or a rendered page-count check.</p>
 {render_preflight(parse_limit)}</details>
-<details><summary>All keyword comparisons</summary>{''.join(resume_rows) or '<p>No résumé comparisons are available in this run.</p>'}</details></section>
+<p>Open any employer posting to compare recognized terms in its description with each supplied résumé example.</p></section>
 <section id="chat" class="section"><h2>Chat & corrections</h2><div class="chat-layout"><div>
 <label for="chat-job">Focus on a posting</label>
 <select id="chat-job"><option value="">General search questions</option>{''.join(job_options)}</select>

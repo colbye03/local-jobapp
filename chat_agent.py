@@ -263,12 +263,45 @@ def reference_answer(question, report, selected_job_key):
     return " ".join(parts), citations
 
 
+def screening_answer(question, report, selected_job_key):
+    if not selected_job_key or not re.search(
+        r"\bwhy\b.*\b(?:hold|shortlist(?:ed)?|needs? (?:review|verification)|"
+        r"screened out|excluded)\b", question, re.I
+    ):
+        return None
+    job = next((row for row in report.get("jobs", []) if row.get("job_key") == selected_job_key), None)
+    if not job:
+        raise ValueError("The selected posting is no longer in the latest saved search.")
+    validation = job.get("validation")
+    if not isinstance(validation, dict):
+        return "Screening details are unavailable for this saved posting; refresh its evidence first.", []
+    lane = {"shortlist": "Shortlisted", "needs_review": "Needs verification",
+            "excluded": "Screened out"}.get(validation.get("lane"), "Unknown")
+    parts = [f"{job.get('company', 'Employer')} — {job.get('title', 'posting')}: "
+             f"{lane}; disposition: {job.get('disposition', 'unknown')}."]
+    if validation.get("exclusion"):
+        parts.append(f"Screen-out reason: {validation['exclusion']}")
+    if job.get("disposition") == "HOLD":
+        parts.append("HOLD means this is not an application recommendation; review the outstanding checks.")
+    blockers = validation.get("blockers", [])
+    if blockers:
+        parts.append("Outstanding checks:\n" + "\n".join(f"- {item}" for item in blockers))
+    else:
+        parts.append("No outstanding screening checks were saved.")
+    url = job.get("url", "")
+    citations = ([{"title": job.get("title", ""), "company": job.get("company", ""),
+                   "url": url, "job_key": selected_job_key}] if url.startswith("https://") else [])
+    return "\n".join(parts), citations
+
+
 def answer(question, report, prompt_directory=ROOT, history=(), timeout=90, selected_job_key=""):
     question = str(question).strip()
     if not question or len(question) > MAX_QUESTION:
         raise ValueError(f"Question must be between 1 and {MAX_QUESTION} characters.")
     if reference := reference_answer(question, report, selected_job_key):
         return reference
+    if screening := screening_answer(question, report, selected_job_key):
+        return screening
     selected = select_jobs(question, report, history, selected_job_key)
     if not selected:
         if selected_job_key:

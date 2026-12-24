@@ -28,6 +28,11 @@ TEXAS_EXCLUDED = re.compile(
     r"(?:(?:[A-Z]{2}|California|New York|Colorado|Washington|Massachusetts|Illinois)\s*"
     r"(?:,\s*(?:and\s+)?|and\s+)){0,6}(?:Texas|TX)\b", re.I,
 )
+TEXAS_POST_EXCLUDED = re.compile(
+    r"\b(?:Texas|TX)(?:\s+(?:residents|candidates|applicants))?\s+"
+    r"(?:(?:is|are)\s+)?(?:not eligible|ineligible|not available|excluded|"
+    r"cannot apply|may not apply|cannot be considered)\b", re.I,
+)
 REMOTE_LIMIT = re.compile(
     r"\b(?:must (?:currently )?(?:live|reside|be based|be located) in|"
     r"remote (?:work )?(?:is )?(?:only|limited to)|restricted to|"
@@ -40,6 +45,8 @@ BASE = re.compile(
     rf"is|of|between|for (?:Texas|Dallas)(?:,?\s+TX)?|for (?:the )?U\.?S\.?))*\s*[:=]?\s*"
     rf"{RANGE}\s*(?P<usd>USD)?", re.I,
 )
+ANNUAL_BASE_PREFIX = re.compile(r"\b(?:annual|annualized|yearly)\s*$", re.I)
+ANNUAL_BASE_SUFFIX = re.compile(r"^\s*(?:(?:per\s+(?:year|annum))|annually|yearly|a\s+year|/\s*year)\b", re.I)
 AWS_CITY_PAY = re.compile(
     rf"\bUSA,\s*TX,\s*(?P<city>{DFW_CITY}|virtual(?: location)?|remote)\s*[-–—]\s*"
     rf"{RANGE}\s*USD\s+annually\b", re.I,
@@ -111,13 +118,15 @@ def location_check(job):
     location = job.get("location", "")
     if not job.get("employer_posting"):
         return {"status": "unclear", "evidence": "", "detail": "Employer location not independently checked."}
-    texas_exclusion = TEXAS_EXCLUDED.search(description)
+    location_text = f"{location}\n{description}"
+    texas_exclusion = TEXAS_EXCLUDED.search(location_text) or TEXAS_POST_EXCLUDED.search(location_text)
     remote = (TEXAS_REMOTE.search(location) or TEXAS_REMOTE.search(description))
     nationwide = NATIONWIDE_REMOTE.search(description)
     limitation = next((match for match in REMOTE_LIMIT.finditer(description)
                        if not re.match(r"\s+Texas\b", description[match.end():], re.I)), None)
     no_remote = re.search(r"\b(?:no remote (?:work|option)|not (?:a |eligible for )?remote)\b", description, re.I)
-    if not texas_exclusion and not no_remote:
+    workplace = str(job.get("workplace_type", "")).lower()
+    if not texas_exclusion and not no_remote and workplace not in {"hybrid", "on-site"}:
         if remote and not limitation:
             return {"status": "verified", "arrangement": "remote", "detail": "Texas explicitly listed for remote work.",
                     "evidence": remote.group()}
@@ -134,13 +143,24 @@ def location_check(job):
                 r"\bhybrid (?:work (?:model|schedule|arrangement)|schedule|role|position|arrangement)\b"
                 r"|\b(?:role|position|work model) is hybrid\b", description, re.I,
             )
+            if ((workplace == "hybrid" and onsite) or (workplace == "on-site" and hybrid)
+                    or (workplace == "remote" and (onsite or hybrid))):
+                return {"status": "unclear", "evidence": f"{part.strip()}; workplace type: {workplace}",
+                        "detail": "Employer workplace type conflicts with posting wording; verify the arrangement."}
+            if workplace == "remote":
+                continue  # A DFW office on a remote posting is not proof of Texas eligibility.
+            if workplace in {"hybrid", "on-site"}:
+                arrangement = "hybrid" if workplace == "hybrid" else "onsite"
+                return {"status": "verified", "arrangement": arrangement,
+                        "evidence": f"{part.strip()}; workplace type: {workplace}",
+                        "detail": "Employer lists a DFW office and explicitly states the workplace type."}
             arrangement = "onsite" if onsite else "hybrid" if hybrid else "unspecified"
             return {"status": "verified", "arrangement": arrangement, "evidence": part.strip(),
                     "detail": {"onsite": "DFW listed; onsite, for selective review.",
                                "hybrid": "DFW listed with hybrid wording; confirm office days.",
                                "unspecified": "DFW office listed; remote/hybrid terms not stated."}[arrangement]}
     if texas_exclusion:
-        return {"status": "excluded", "evidence": clipped(description, texas_exclusion, 35),
+        return {"status": "excluded", "evidence": clipped(location_text, texas_exclusion, 35),
                 "detail": "Employer explicitly excludes Texas and lists no DFW option."}
     return {"status": "unclear", "evidence": location,
             "detail": "No explicit Texas-remote or DFW eligibility found; a remote label alone does not qualify."}
@@ -174,7 +194,16 @@ def base_pay_check(job, location):
             if (not (match["usd"] or (match["d1"] and match["d2"]))
                     or OTHER_PAY_SCOPE.search(near)):
                 continue
-            matches.append((whole_dollars(match["low"]), whole_dollars(match["high"]), match.group().strip()))
+            prefix = description[max(0, match.start() - 20):match.start()]
+            suffix = description[match.end():match.end() + 30]
+            annual_prefix = ANNUAL_BASE_PREFIX.search(prefix)
+            annual_suffix = ANNUAL_BASE_SUFFIX.search(suffix)
+            if not (annual_prefix or annual_suffix):
+                continue
+            start = match.start() - len(prefix) + annual_prefix.start() if annual_prefix else match.start()
+            end = match.end() + annual_suffix.end() if annual_suffix else match.end()
+            matches.append((whole_dollars(match["low"]), whole_dollars(match["high"]),
+                            description[start:end].strip()))
     ranges = {(low, high) for low, high, _ in matches if low <= high}
     if len(ranges) == 1:
         low, high = next(iter(ranges))

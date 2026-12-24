@@ -15,7 +15,7 @@ def employer_job(**changes):
     return {
         "title": "Senior Data Engineer", "company": "Example", "source": "Greenhouse: databricks",
         "url": "https://job-boards.greenhouse.io/databricks/jobs/123", "location": "Dallas, Texas (Hybrid)",
-        "description": "Base salary is $190,000 to $225,000 USD.\n"
+        "description": "Annual base salary is $190,000 to $225,000 USD.\n"
                        "Minimum Qualifications\nExperience designing enterprise data pipelines.\n"
                        "Preferred Qualifications\nExperience in fintech.",
         "employer_posting": True, **changes,
@@ -44,12 +44,19 @@ class ValidationTests(unittest.TestCase):
             "On-target earnings are $206,000 - $250,000.",
             "For California only: base salary is $220,000 - $270,000.",
             "Base pay: $190,000 to $210,000 CAD.",
+            "Base salary $190,000 - $220,000.",
+            "Base salary $190,000 - $220,000 for a two-year contract.",
         ):
             job = employer_job(description=description)
             self.assertEqual(job_validation.screen(job)["pay"]["status"], "unverified", description)
-        result = job_validation.screen(employer_job(description="The estimated base salary for this role is "
+        result = job_validation.screen(employer_job(description="The estimated annual base salary for this role is "
                                                                  "$165,000 - $216,562."))
         self.assertEqual(result["pay"]["status"], "overlaps")
+        for description in ("Annual base salary $190,000 - $220,000.",
+                            "Base salary $190,000 - $220,000 per year."):
+            pay = job_validation.screen(employer_job(description=description))["pay"]
+            self.assertEqual(pay["status"], "meets")
+            self.assertIn("annual" if description.startswith("Annual") else "per year", pay["evidence"].lower())
 
     def test_remote_needs_affirmative_texas_evidence_and_conflicts_are_not_guessed(self):
         for location in ("Remote", "United States (Remote)", "Arlington, VA"):
@@ -58,6 +65,16 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(job_validation.location_check(tx)["arrangement"], "remote")
         excluded = employer_job(location=tx["location"], description="Available in the U.S., excluding NY and Texas.")
         self.assertEqual(job_validation.location_check(excluded)["status"], "excluded")
+        for description in ("Remote in Texas is not available.",
+                            "Texas residents are not eligible for this remote role.",
+                            "TX applicants cannot apply."):
+            with self.subTest(description=description):
+                result = job_validation.screen(employer_job(location="Remote - Texas",
+                                                            description=description + " Base salary $190,000 - $220,000."))
+                self.assertNotEqual(result["lane"], "shortlist")
+                self.assertEqual(result["location"]["status"], "excluded")
+        location_only = employer_job(location="Remote in Texas is not available", description="")
+        self.assertEqual(job_validation.location_check(location_only)["status"], "excluded")
         dfw = employer_job(location="Plano, TX", description="We build hybrid cloud solutions.")
         self.assertEqual(job_validation.location_check(dfw)["arrangement"], "unspecified")
         nationwide = employer_job(location="Remote - US", plain_us_remote=True, remote_region_conflict=True)
@@ -79,7 +96,7 @@ class ValidationTests(unittest.TestCase):
                 self.assertEqual(result["lane"], expected)
 
     def test_greenhouse_nested_html_preserves_required_section_and_shortlist_is_not_a_recommendation(self):
-        body = "&lt;p&gt;Base salary $190,000 - $215,000.&lt;/p&gt;&lt;h2&gt;What we look for&lt;/h2&gt;" \
+        body = "&lt;p&gt;Annual base salary $190,000 - $215,000.&lt;/p&gt;&lt;h2&gt;What we look for&lt;/h2&gt;" \
                "&lt;li&gt;7+ years of technical consulting.&lt;/li&gt;&lt;p&gt;Preferred Qualifications&lt;/p&gt;" \
                "&lt;li&gt;Healthcare experience.&lt;/li&gt;"
         report = job_product.prepare_report(

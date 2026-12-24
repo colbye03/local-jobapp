@@ -11,6 +11,7 @@ import applied_jobs
 import gmail_reader
 import job_product
 import job_search_agent
+import lever_jobs
 import snowflake_jobs
 
 FLAGS = {"flag_location": "location", "flag_pay": "base pay", "flag_requirements": "requirements"}
@@ -64,6 +65,10 @@ def reread(job, fetch=read_public):
             if str(data.get("title", "")).casefold().strip() != job["title"].casefold().strip():
                 raise ValueError("The employer page did not confirm the same job title.")
             fresh = snowflake_jobs.normalized_posting(data, url, job_search_agent.plain)
+        elif source == "lever" and parts[1] in lever_jobs.BOARDS and lever_jobs.UUID.fullmatch(parts[2]):
+            board, identifier = parts[1:]
+            data = json.loads(fetch(f"https://api.lever.co/v0/postings/{board}/{identifier}?mode=json"))
+            fresh = lever_jobs.normalize(data, board, job_search_agent.plain)
         else:
             raise ValueError("This source does not support an exact automated recheck.")
     except urllib.error.HTTPError as exc:

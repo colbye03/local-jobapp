@@ -26,6 +26,8 @@ Place at least one readable `.docx` résumé in `resumes/` before the first sear
 
 The last command fetches public employer postings and does not contact Gmail or Remotive. It can run without the model, but model reviews will be unavailable. An incomplete source or unclear evidence is not a negative result about an employer or role.
 
+Postings include exact rechecks for selected Greenhouse, Lever, AWS, and Snowflake sources. A generic remote label does not establish Texas eligibility, and a pay range without an explicit annual base is unverified. Expand a posting to compare its résumé evidence or download the requirement-by-requirement tailoring brief. In chat, select the posting and ask "Why is this job on hold?" for the saved screening reasons rather than a generated explanation.
+
 ## Optional local model
 
 Use a compatible CPU build of [llama.cpp](https://github.com/ggml-org/llama.cpp) and a Q4_K_M GGUF from [Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF). Put the executable and model at the locations expected by `model_review.py`:

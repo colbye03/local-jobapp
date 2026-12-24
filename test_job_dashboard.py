@@ -16,6 +16,7 @@ import dashboard_auth
 import job_dashboard
 import job_product
 from test_job_product import job
+from test_job_validation import employer_job
 
 
 class DashboardTests(unittest.TestCase):
@@ -36,6 +37,42 @@ class DashboardTests(unittest.TestCase):
     def test_rejects_untrusted_posting_links(self):
         self.assertEqual(job_dashboard.safe_url("javascript:alert(1)"), "")
         self.assertEqual(job_dashboard.safe_url("https://example.test/\x00bad"), "")
+
+    def test_brief_pairs_requirements_with_saved_excerpts_without_claiming_fit(self):
+        posting = employer_job(description="Minimum Qualifications\n"
+                                           "Five years of Python and Databricks.\n"
+                                           "Must hold an active clearance.")
+        job_product.job_search_agent.annotate_job(posting, [("sample.docx", "Built Python pipelines.")])
+        report = job_product.prepare_report([posting], {}, {}, {}, "start", "end", set())
+        brief = job_dashboard.resume_brief.build(report["jobs"][0])
+        self.assertIn("Python · sample.docx: Built Python pipelines.", brief)
+        self.assertIn("Databricks: no matching excerpt saved", brief)
+        self.assertIn("No recognized skill term parsed", brief)
+        self.assertIn("not proof of qualifications", brief)
+
+    def test_comparisons_and_search_terms_appear_on_their_own_posting(self):
+        first = {**job(), "recognized_keywords": ["Azure"], "resume_evidence": [{
+            "document": "Example <resume>",
+            "matched_terms": ["Azure"],
+            "not_found_in_document": ["SQL"],
+            "keyword_evidence_coverage": {"matched": 1, "recognized": 2, "percent": 50},
+            "evidence": {},
+        }]}
+        second = job("https://boards.greenhouse.io/example/jobs/456")
+        report = job_product.prepare_report([first, second], {}, {}, {}, "start", "end", set())
+        body = job_dashboard.render(report)
+        def comparison(key):
+            pattern = (r'<details class="job-row"[^>]*' + re.escape(key)
+                       + r'[^>]*>.*?<details><summary>Compare résumé evidence for this posting</summary>'
+                         r'(.*?)</details>')
+            return re.search(pattern, body, re.S).group(1)
+        first_card = comparison("greenhouse:example:123")
+        second_card = comparison("greenhouse:example:456")
+        self.assertIn("Azure", first_card)
+        self.assertIn("Example &lt;resume&gt;", first_card)
+        self.assertNotIn("Example &lt;resume&gt;", second_card)
+        self.assertIn("not a fit score or proof of experience", first_card)
+        self.assertRegex(body, r'data-search="[^"]*Azure')
 
     @unittest.skipIf(os.name == "nt", "The production watchlist uses a Linux file lock.")
     def test_watchlist_only_saves_known_posting_and_retains_it_after_it_disappears(self):
@@ -153,6 +190,7 @@ class DashboardTests(unittest.TestCase):
                     self.assertIn("Agents", body)
                     self.assertIn("Employer shortlist", body)
                     self.assertIn('id="job-arrangement"', body)
+                    self.assertIn("Compare résumé evidence for this posting", body)
                     self.assertIn('id="watchlist"', body)
                     self.assertIn("Correct the base-pay evidence", body)
                     self.assertNotIn("Copilot", body)

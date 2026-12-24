@@ -1,6 +1,9 @@
 """Generate a job-specific tailoring brief from already captured source evidence."""
 
+import re
+
 import job_product
+import job_search_agent
 import market_intel
 
 MASTER_BY_FAMILY = {
@@ -33,9 +36,27 @@ def build(job):
     lines.extend(f"- {safe(text)}" for text in required)
     if not required:
         lines.append("No required-qualifications section was isolated. Read the complete posting before drafting.")
-    lines.extend(["", "## Evidence to review for emphasis", ""])
     rows = sorted(job.get("resume_evidence", []),
                   key=lambda row: (-row.get("keyword_evidence_coverage", {}).get("matched", 0), row["document"]))
+    if required:
+        lines.extend(["", "## Requirement-by-requirement review", "",
+                      "Literal matches in supplied documents are leads to verify, not proof of qualifications.", ""])
+        for requirement in required:
+            terms = [term for term, pattern in job_search_agent.TERMS.items()
+                     if re.search(pattern, requirement, re.I)]
+            lines.append(f"- **{safe(requirement)}**")
+            if not terms:
+                lines.append("  - No recognized skill term parsed; review the full requirement manually.")
+                continue
+            for term in terms:
+                match = next(((row["document"], excerpt) for row in rows
+                              if (excerpt := row.get("evidence", {}).get(term, {}).get("excerpt"))), None)
+                if match:
+                    document, excerpt = match
+                    lines.append(f"  - {safe(term)} · {safe(document)}: {safe(excerpt)}")
+                else:
+                    lines.append(f"  - {safe(term)}: no matching excerpt saved; verify against the master résumé.")
+    lines.extend(["", "## Evidence to review for emphasis", ""])
     seen = set()
     for row in rows:
         for term, evidence in row.get("evidence", {}).items():

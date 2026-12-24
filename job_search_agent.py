@@ -16,6 +16,7 @@ import amazon_jobs
 import apple_jobs
 import snowflake_jobs
 import job_validation
+import lever_jobs
 
 ROOT = Path(__file__).resolve().parent
 BOARDS = (
@@ -325,6 +326,9 @@ def scan(remotive_deferred=""):
             coverage[f"Greenhouse: {board}"] = {"status": "searched", "matches": len(found)}
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
             coverage[f"Greenhouse: {board}"] = {"status": "failed", "error": str(exc)}
+    lever_found, lever_coverage = lever_jobs.search(ROLE, acceptable_location, plain)
+    jobs.extend(lever_found)
+    coverage.update(lever_coverage)
     if remotive_deferred:
         coverage["Remotive"] = {"status": "deferred", "matches": 0, "issues": [remotive_deferred]}
     else:
