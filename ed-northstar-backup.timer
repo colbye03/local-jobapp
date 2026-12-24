@@ -1,0 +1,10 @@
+[Unit]
+Description=Northstar daily backup (Central time, away from the 8/12/17 search runs)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 America/Chicago
+Persistent=true
+Unit=ed-northstar-backup.service
+
+[Install]
+WantedBy=timers.target

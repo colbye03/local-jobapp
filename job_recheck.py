@@ -8,10 +8,12 @@ from urllib.parse import urlencode, urlsplit
 
 import amazon_jobs
 import applied_jobs
+import ashby_jobs
 import gmail_reader
 import job_product
 import job_search_agent
 import lever_jobs
+import microsoft_jobs
 import snowflake_jobs
 
 FLAGS = {"flag_location": "location", "flag_pay": "base pay", "flag_requirements": "requirements"}
@@ -69,11 +71,22 @@ def reread(job, fetch=read_public):
             board, identifier = parts[1:]
             data = json.loads(fetch(f"https://api.lever.co/v0/postings/{board}/{identifier}?mode=json"))
             fresh = lever_jobs.normalize(data, board, job_search_agent.plain)
+        elif source == "microsoft" and re.fullmatch(r"[0-9]{6,20}", parts[1]):
+            fresh = microsoft_jobs.read_posting(parts[1], lambda url: json.loads(fetch(url)), job_search_agent.plain)
+        elif source == "ashby" and parts[1] in ashby_jobs.BOARDS and ashby_jobs.UUID.fullmatch(parts[2]):
+            board, identifier = parts[1:]
+            rows = json.loads(fetch(ashby_jobs.board_url(board)))["jobs"]
+            row = next((item for item in rows if isinstance(item, dict) and item.get("id") == identifier
+                        and item.get("isListed", True)), None)
+            if row is None:
+                return {"posting_status": "closed",
+                        "checked_source": "The employer's job board no longer lists this requisition."}
+            fresh = ashby_jobs.posting(row, board, job_search_agent.plain)
         else:
             raise ValueError("This source does not support an exact automated recheck.")
     except urllib.error.HTTPError as exc:
         exc.close()
-        if exc.code in {404, 410} and source in {"greenhouse", "snowflake"}:
+        if exc.code in {404, 410} and source in {"greenhouse", "snowflake", "microsoft"}:
             return {"posting_status": "closed", "checked_source": "Employer returned HTTP " + str(exc.code)}
         raise
     if applied_jobs.job_key(fresh["url"]) != key:

@@ -20,6 +20,15 @@ from test_job_validation import employer_job
 
 
 class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for name, value in (("NORTHSTAR_DB", Path(directory.name) / "northstar.sqlite3"),
+                            ("PROFILE_PATH", Path(directory.name) / "candidate-profile.json")):
+            patcher = patch.object(job_dashboard, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     @staticmethod
     def valid_docx(extra=()):
         import io
@@ -49,6 +58,17 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Databricks: no matching excerpt saved", brief)
         self.assertIn("No recognized skill term parsed", brief)
         self.assertIn("not proof of qualifications", brief)
+
+    def test_brief_suggests_the_master_the_resume_engine_would_use(self):
+        posting = employer_job(description="Minimum Qualifications\nCustomer workshops and proofs of concept.")
+        posting["job_families"] = ["Solutions Architecture"]
+        report = job_product.prepare_report([posting], {}, {}, {}, "start", "end", set())
+        job = {**report["jobs"][0], "job_families": ["Solutions Architecture"]}
+        self.assertIn("Suggested master track: Solutions Architecture / Presales", job_dashboard.resume_brief.build(job))
+        chosen = {"Solutions Architecture": "architecture"}
+        self.assertIn("Suggested master track: Architecture", job_dashboard.resume_brief.build(job, chosen))
+        bare = {**job, "job_families": [], "title": "Office Manager", "description": ""}
+        self.assertIn("Review the four track options", job_dashboard.resume_brief.build(bare))
 
     def test_comparisons_and_search_terms_appear_on_their_own_posting(self):
         first = {**job(), "recognized_keywords": ["Azure"], "resume_evidence": [{
@@ -132,6 +152,108 @@ class DashboardTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "approved resume source slots"):
                     job_dashboard.import_resume_docx("../outside", data)
 
+    def test_resume_studio_status_generation_routes_and_downloads(self):
+        posting = job()
+        report = job_product.prepare_report([posting], {"test": {"status": "searched"}},
+                                            {"candidates": []}, {"confirmed": []}, "start", "end", set())
+        key = report["jobs"][0]["job_key"]
+        version = {"version": 1, "track": "solutions", "status": "ready_for_review", "pdf_path": "x.pdf",
+                   "created_at": "2026-12-24T12:00:00+00:00"}
+        state = {"masters": {"architecture": "DERIVED", "approved-template": "DERIVED", "solutions": "NEEDED"},
+                 "versions": {key: [version]}}
+        audit = {"job": {"title": "Role <b>", "company": "Acme", "job_key": key}, "track": "solutions",
+                 "master": {"file": "master-solutions.docx"}, "headline_note": "Confirm the headline.",
+                 "checks": {"formatting_identical": True, "exactly_two_pages": True},
+                 "coverage": {"in_resume": ["SQL"], "in_career_history_not_on_resume": ["Python"],
+                              "not_evidenced": ["Kafka"]}, "problems": [],
+                 "slots": [{"slot": "csa.1", "master": "Old <i>bullet</i>", "text": "New bullet", "changed": True,
+                            "source": "resume-2.docx"},
+                           {"slot": "csa.2", "master": "Same", "text": "Same", "changed": False, "source": "master"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest = root / "latest.json"
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            docx = root / "v1.docx"
+            docx.write_bytes(self.valid_docx())
+            audit_file = root / "audit.json"
+            audit_file.write_text(json.dumps(audit), encoding="utf-8")
+
+            def stored(job_key, number, kind):
+                if job_key != key or number != 1:
+                    raise LookupError("missing")
+                return (audit_file if kind == "audit" else docx), {"version": 1}
+
+            sessions = dashboard_auth.BrowserSessions(root / "sessions.sqlite3")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), job_dashboard.handler_for(sessions, latest))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                port = server.server_address[1]
+                origin = {"Origin": f"http://127.0.0.1:{port}"}
+                with patch.object(job_dashboard, "PORT", port), patch.object(job_dashboard, "local_time", return_value="now"), \
+                     patch.object(job_dashboard.resume_engine, "dashboard_state", return_value=state), \
+                     patch.object(job_dashboard.resume_engine, "stored_file", side_effect=stored):
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    connection.request("POST", "/api/session", body=json.dumps({"token": sessions.issue_link()}),
+                                       headers={**origin, "Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    cookie = {"Cookie": response.getheader("Set-Cookie").split(";", 1)[0]}
+                    response.read()
+                    connection.request("GET", "/", headers=cookie)
+                    body = connection.getresponse().read().decode()
+                    csrf = re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"', body).group(1)
+                    self.assertIn("DERIVED · REVIEW", body)
+                    self.assertIn("No original GovCIO file was supplied", body)
+                    self.assertIn('class="button generate-resume"', body)
+                    self.assertIn(f"/resume-compare?job_key={key.replace(':', '%3A')}&amp;version=1", body)
+                    self.assertIn("never marks a job as applied", body)
+                    connection.request("GET", f"/resume-file?job_key={key}&version=1&kind=docx", headers=cookie)
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertIn("wordprocessingml.document", response.getheader("Content-Type"))
+                    self.assertIn("attachment", response.getheader("Content-Disposition"))
+                    self.assertEqual(response.read(), docx.read_bytes())
+                    connection.request("GET", f"/resume-compare?job_key={key}&version=1", headers=cookie)
+                    response = connection.getresponse()
+                    page = response.read().decode()
+                    self.assertEqual(response.status, 200)
+                    self.assertIn("Old &lt;i&gt;bullet&lt;/i&gt;", page)
+                    self.assertIn("Kafka", page)
+                    self.assertNotIn("<i>", page)
+                    self.assertNotIn(">Same<", page)
+                    for query in (f"job_key={key}&version=9&kind=docx", f"job_key={key}&version=1&kind=exe",
+                                  f"job_key={key}&version=abc&kind=docx"):
+                        connection.request("GET", f"/resume-file?{query}", headers=cookie)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 404)
+                        response.read()
+                    headers = {**origin, **cookie, "X-CSRF-Token": csrf, "Content-Type": "application/json"}
+                    ready = {"status": "ready_for_review", "version": 1, "track": "solutions", "pages": 2, "problems": []}
+                    with patch.object(job_dashboard.resume_engine, "generate", return_value=ready) as generate:
+                        connection.request("POST", "/api/resume-generate", body=json.dumps({"job_key": key}), headers=headers)
+                        response = connection.getresponse()
+                        data = json.loads(response.read())
+                        self.assertEqual(response.status, 200)
+                        self.assertIn("two pages verified", data["message"])
+                        self.assertEqual(generate.call_args.args[0]["job_key"], key)
+                    blocked = {"status": "needs_master", "message": "master is missing"}
+                    with patch.object(job_dashboard.resume_engine, "generate", return_value=blocked):
+                        connection.request("POST", "/api/resume-generate", body=json.dumps({"job_key": key}), headers=headers)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 409)
+                        self.assertEqual(json.loads(response.read())["error"], "master is missing")
+                    connection.request("POST", "/api/resume-generate", body=json.dumps({"job_key": "nope"}), headers=headers)
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 404)
+                    response.read()
+                    connection.request("POST", "/api/resume-generate", body=json.dumps({"job_key": key}),
+                                       headers={k: v for k, v in headers.items() if k != "X-CSRF-Token"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_dashboard_requires_login_and_escapes_job_content(self):
         malicious = {**job(), "title": "<script>alert(1)</script>"}
         report = job_product.prepare_report([malicious], {"test": {"status": "searched"}},
@@ -145,7 +267,8 @@ class DashboardTests(unittest.TestCase):
             thread.start()
             try:
                 port = server.server_address[1]
-                with patch.object(job_dashboard, "PORT", port), patch.object(job_dashboard, "local_time", return_value="now"):
+                with patch.object(job_dashboard, "PORT", port), patch.object(job_dashboard, "local_time", return_value="now"), \
+                     patch.object(job_dashboard.resume_engine, "dashboard_state", return_value={}):
                     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     connection.request("GET", "/")
                     response = connection.getresponse()

@@ -1,0 +1,16 @@
+[Unit]
+Description=Northstar persistent local language model (loopback only)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/job-search-agent
+ExecStart=%h/job-search-agent/.gmail-venv/bin/python -u %h/job-search-agent/llm_server.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+MemoryMax=4500M
+
+[Install]
+WantedBy=default.target

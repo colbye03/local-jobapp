@@ -7,4 +7,7 @@ WorkingDirectory=%h/job-search-agent
 ExecStart=%h/job-search-agent/.gmail-venv/bin/python -u %h/job-search-agent/job_cycle.py
 UMask=0077
 Nice=10
-TimeoutStartSec=3600
+# Must exceed job_cycle.CYCLE_WORST_CASE_SECONDS (8190 s: market intel + three Gmail stages + two fast-failure
+# retries + job discovery with every model review at its timeout) so systemd never kills a running stage, and
+# stay under 4 h, the shortest gap between timer slots. The old 3600 s was shorter than the stage timeouts.
+TimeoutStartSec=9000

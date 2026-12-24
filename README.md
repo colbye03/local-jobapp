@@ -1,10 +1,26 @@
 # Northstar
 
-Northstar is a single-user job-search workspace for a Windows mini PC running Ubuntu under WSL. It screens public employer listings, preserves evidence for location and annual base pay, and keeps a local watchlist, search history, and chat. It never submits applications.
+Northstar is a single-user, local-first job-search workspace for a mini PC running Ubuntu (WSL on Windows is supported). It screens public employer listings, keeps the evidence for location and annual base pay, scores each posting against your own résumé evidence, drafts tailored two-page Word résumés from approved masters, and tracks every application in an auditable history. It **never submits an application** and never sends email without a fresh, explicit approval.
+
+Everything private stays on your machine: résumés, Gmail data, chat history, databases and the language model. See [`docs/status.md`](docs/status.md) for an honest account of what is built, what was verified, and what is still missing.
+
+## What it does
+
+| Area | Summary |
+|---|---|
+| Discovery | Public employer sources behind one adapter interface (pagination, rate limiting, retries with backoff, `Retry-After`, partial-result reporting): Amazon, Apple, Microsoft, Snowflake, Greenhouse, Lever, Ashby, optional Remotive, plus Gmail job-alert emails. A failed source is reported as failed, never as "zero jobs", and its previous results are carried forward. |
+| Missed-run recovery | Per-source persistent watermarks (last attempt, last success, last completed window, counts, failure reason, freshness) and an overlapping lookback window, so a failed 12 PM run is covered by the 5 PM run. Missed scheduled runs are shown on the **Agents** view. |
+| Job-fit scoring | An explainable 0–100 score over seven weighted, configurable categories, citing your résumé evidence, separating verified facts from assumptions, and classifying each posting as `APPLY`, `MAYBE`, `SKIP`, `ALREADY APPLIED` or `NEEDS VERIFICATION`. Hard exclusions are separate from weighted preferences; undisclosed pay is kept for review. The default minimum to recommend is 70. |
+| Résumé generation | Four master résumé tracks (architecture, solutions architecture/presales, data engineering, applied AI). Tailoring only reuses text that already exists in your own résumés, keeps formatting byte-identical, renders through LibreOffice, and refuses to offer a document unless it is exactly two pages and passes the factual and formatting audit. |
+| Candidate profile | Preferred roles, employers, pay targets, locations, work arrangement, disqualifiers, scoring weights and track choices are edited in the app and validated server-side; no source changes needed. |
+| Local model | Optional persistent `llama.cpp` service (`llm_server.py`) on loopback with an API key, a request queue that prioritises interactive requests, response caching and per-call metrics. It sleeps when idle. |
+| Application lifecycle | Thirteen statuses from *Discovered* to *Offer received*, with an append-only history. Only you can record *Applied*, *Withdrawn* or *Offer received*, and a confirmed applied requisition is never recommended again. |
+| Analytics and feedback | Funnel, exclusion reasons, compensation, response times, sources, résumé versions and skills; your feedback produces *proposed* scoring adjustments that you approve. Authoritative career facts are never changed by model output. |
+| Operations | A systemd timer (8 AM, noon, 5 PM Central), a loopback-only dashboard with one-use browser sign-in and CSRF protection, a daily backup, and a CI workflow. |
 
 ## Set up a clean installation
 
-Use Ubuntu with systemd enabled and Python 3.12 or newer. Extract this source into `~/job-search-agent`; the provided systemd units expect that path. Keep the installation directory private. Run these commands in Ubuntu:
+Use Ubuntu with systemd enabled and Python 3.12 or newer (the suite is tested on 3.12 and 3.14). Extract this source into `~/job-search-agent`; the provided systemd units expect that path. Keep the installation directory private. Run these commands in Ubuntu:
 
 ```sh
 cd "$HOME/job-search-agent"
@@ -12,11 +28,11 @@ chmod 700 .
 umask 077
 python3 -m venv .gmail-venv
 .gmail-venv/bin/python -m pip install -r requirements-gmail.txt
-mkdir -p resumes
+mkdir -p resumes/examples
 [ -e mini-pc-job-search-report.md ] || cp docs/guide.md mini-pc-job-search-report.md
 ```
 
-Place at least one readable `.docx` résumé in `resumes/` before the first search. The search needs local résumé text for its evidence comparisons. An example is not a verified master; résumé briefs are review aids, not tailored Word documents or fit scores.
+Résumé page counts and PDFs need LibreOffice. `docx_render.py` looks for it in this order: the `NORTHSTAR_SOFFICE` environment variable, a portable Windows copy at `/mnt/c/Users/<you>/northstar-tools/lo/program/soffice.exe` (what the reference mini PC uses), then `soffice` or `libreoffice` on `PATH` (for example `sudo apt install libreoffice`). Without it the engine refuses to offer a résumé it cannot page-count. Then run the tests and a first employer-only search:
 
 ```sh
 .gmail-venv/bin/python -m unittest discover -q
@@ -26,39 +42,59 @@ Place at least one readable `.docx` résumé in `resumes/` before the first sear
 
 The last command fetches public employer postings and does not contact Gmail or Remotive. It can run without the model, but model reviews will be unavailable. An incomplete source or unclear evidence is not a negative result about an employer or role.
 
-Postings include exact rechecks for selected Greenhouse, Lever, AWS, and Snowflake sources. A generic remote label does not establish Texas eligibility, and a pay range without an explicit annual base is unverified. Expand a posting to compare its résumé evidence or download the requirement-by-requirement tailoring brief. In chat, select the posting and ask "Why is this job on hold?" for the saved screening reasons rather than a generated explanation.
+### Résumé masters
 
-## Optional local model
+Put your own `.docx` résumés in `resumes/examples/` (see `MASTER_SEEDS` in `resume_engine.py` for the file names it looks for), then:
 
-Use a compatible CPU build of [llama.cpp](https://github.com/ggml-org/llama.cpp) and a Q4_K_M GGUF from [Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF). Put the executable and model at the locations expected by `model_review.py`:
+```sh
+.gmail-venv/bin/python resume_engine.py status          # which masters exist
+.gmail-venv/bin/python resume_engine.py build-masters   # derive missing masters from your examples
+```
 
-- Executable: `~/local-llm-benchmark/runtime/llama-b13697/llama-completion`
+The masters are *derived* from your examples and are marked unverified until you replace them with your own approved files. The engine understands a specific layout (centered name, headline and contact lines, a summary, a skills table, dated "Company - Role | dates" entries) and **refuses, without altering anything**, any document whose layout it does not recognise.
+
+## Local model
+
+Use a compatible CPU build of [llama.cpp](https://github.com/ggml-org/llama.cpp) and a Q4_K_M GGUF from [Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF). Put the files where `local_inference.py` expects them:
+
+- Runtime: `~/local-llm-benchmark/runtime/llama-b13697/` (`llama-completion` and `llama-server`)
 - Model: `~/local-llm-benchmark/models/qwen-3b.gguf`
 - Bundled libraries, if needed: `~/local-llm-benchmark/deps/usr/lib/x86_64-linux-gnu/`
 
-Check `llama-completion --version` for the installed binary and use the same build's libraries. The runtime and weights are not included in this source release. Chat and model-assisted excerpt review use local inference, not a paid model API.
+The runtime and weights are not included in this source release. Chat and model-assisted excerpt review use local inference, not a paid model API. `benchmark_inference.py` compares the persistent server with one-shot processes on your own saved prompts without printing job text. A larger model is not assumed to be better: benchmark it on your workload first.
 
 ## Start and schedule Northstar
 
 ```sh
 cd "$HOME/job-search-agent"
 mkdir -p "$HOME/.config/systemd/user"
-install -m 600 ed-private-job-dashboard.service ed-private-job-search.service \
-    ed-private-job-search.timer "$HOME/.config/systemd/user/"
+install -m 600 ed-private-job-dashboard.service ed-northstar-llm.service \
+    "$HOME/.config/systemd/user/"
+systemctl --user link "$PWD/ed-private-job-search.service" "$PWD/ed-northstar-backup.service"
 systemctl --user daemon-reload
-systemctl --user enable --now ed-private-job-dashboard.service
+systemctl --user enable --now ed-private-job-dashboard.service ed-northstar-llm.service
+systemctl --user enable --now "$PWD/ed-private-job-search.timer" "$PWD/ed-northstar-backup.timer"
+loginctl enable-linger "$USER"
 ```
 
 On Windows, run `Start-Northstar.ps1` to start the dashboard and open its one-use browser sign-in. Alternatively, in Ubuntu run `.gmail-venv/bin/python job_dashboard.py --sign-in-link` and open the resulting URL in the Windows browser on that same machine. Do not share the sign-in URL. The dashboard listens only on `127.0.0.1:8765`.
 
-To enable three scheduled cycles a day at 8 AM, noon and 5 PM Central, run `systemctl --user enable --now ed-private-job-search.timer`. Authorize the optional Gmail connector first if you want email stages to succeed. Windows and WSL must be running; the timer does not wake a sleeping or powered-off machine.
+The search timer runs three cycles a day at 8 AM, noon and 5 PM Central, with a systemd timeout that exceeds the worst-case total of every stage timeout so a running stage is never killed. Authorize the optional Gmail connector first if you want email stages to succeed. The machine and WSL must be running; the timer does not wake a sleeping machine, but a missed slot is detected and its coverage is recovered by the next successful run.
+
+## Backups
+
+`backup_northstar.py` captures code, both SQLite databases (consistent snapshots), JSON state, résumés, the installed systemd units and the model identity into one hash-verified, owner-only archive, daily at 03:30 Central. See [`docs/backup-and-recovery.md`](docs/backup-and-recovery.md) for restoring a complete installation.
 
 ## Optional Gmail integration
 
-Create your own Google OAuth desktop client for the Gmail API. Keep its configuration at `gmail-personal-client.json` in the app folder, owner-readable only. Run `.gmail-venv/bin/python gmail_reader.py --authorize` to approve read access. Gmail alert links are not direct LinkedIn or Indeed job-board results.
+Create your own Google OAuth desktop client for the Gmail API. Keep its configuration at `gmail-personal-client.json` in the app folder, owner-readable only. Run `.gmail-venv/bin/python gmail_reader.py --authorize` to approve read access. Gmail alert links are not direct LinkedIn or Indeed job-board results, and alert coverage is never presented as comprehensive coverage of either site.
 
 Gmail sending uses a separate consent flow: `.gmail-venv/bin/python report_email.py --authorize`. Consent only connects the account. A send requires a fresh approval of the exact guide in the **Gmail** view, and can only go to the same verified Gmail account. Uncertain results are not retried automatically.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs the full test suite on Python 3.12 and 3.14 without any private data or credentials, and fails the build if a résumé, database, token, key, model file or backup archive is ever tracked.
+
 ## What is not in this release
 
-No credentials, OAuth client configurations, résumé files, email or chat history, SQLite databases, search results, personal requirements, machine access tooling, or model binaries are included. Keep those on the mini PC; do not commit them to Git. `docs/guide.md` is a generic starter guide, not an operational snapshot. The live copy used by the app, `mini-pc-job-search-report.md`, is ignored by Git.
+No credentials, OAuth client configurations, résumé files, email or chat history, SQLite databases, search results, personal requirements, machine access tooling, backups or model binaries are included. Keep those on the mini PC; do not commit them to Git. `docs/guide.md` is a generic starter guide, not an operational snapshot. The live copy used by the app, `mini-pc-job-search-report.md`, is ignored by Git.

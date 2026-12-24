@@ -18,11 +18,16 @@ import zipfile
 from xml.etree import ElementTree
 
 import applied_jobs
+import candidate_profile
 import gmail_reader
 import job_alerts
+import job_fit
 import job_search_agent
 import job_validation
+import lifecycle_sync
+import local_inference
 import model_review
+import source_watermarks
 
 ROOT = Path(__file__).resolve().parent
 DATABASE = ROOT / "search-history.sqlite3"
@@ -232,7 +237,30 @@ def write_markdown(path, report):
             os.unlink(temporary)
 
 
-def apply_screening(job, candidate_data, ledger, review, checked_at):
+def fit_context(resumes=None):
+    """(profile, verified corpus, reason) for fit scoring; the reason is None when scoring is possible."""
+    try:
+        return candidate_profile.load(), job_fit.cached_corpus(resumes or ROOT / "resumes"), None
+    except candidate_profile.ProfileError:
+        return None, [], "The candidate profile is invalid; correct it before fit can be scored."
+    except job_fit.CorpusError as error:
+        return None, [], f"{error} Fit needs a verified career corpus."
+    except (OSError, ValueError):
+        return None, [], "The candidate profile or résumé directory could not be read."
+
+
+def score_fit(job, context):
+    profile, corpus, reason = context
+    status = job["application_status"]
+    try:
+        fit = (job_fit.unavailable(reason, status, profile) if reason
+               else job_fit.evaluate(job, profile, corpus, status))
+    except Exception as error:  # a scoring defect must never abort a search run
+        fit = job_fit.unavailable(f"Fit scoring failed unexpectedly ({type(error).__name__}).", status, profile)
+    job["fit"], job["recommendation"] = fit, fit["recommendation"]
+
+
+def apply_screening(job, candidate_data, ledger, review, checked_at, context=None):
     application = job_search_agent.application_status(
         job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
         ledger.get("role_evidence", []),
@@ -249,16 +277,31 @@ def apply_screening(job, candidate_data, ledger, review, checked_at):
     job["screened_at"] = checked_at
     if review:
         job["user_review"] = {key: review[key] for key in ("flag", "note", "updated_at") if key in review}
+    score_fit(job, context or fit_context())
 
 
-def update_screening_summary(report):
+def fit_sort_key(job):
+    """Lane first (never reordered), then higher fit, then the existing arrangement/pay ordering."""
+    lane, *rest = job_validation.priority(job)
+    total = (job.get("fit") or {}).get("total")
+    return lane, -(total if isinstance(total, int) else -1), *rest
+
+
+def update_screening_summary(report, context=None):
     jobs = report["jobs"]
-    jobs.sort(key=job_validation.priority)
+    context = context or fit_context()
+    if context[2] is None:
+        try:
+            job_fit.refresh_duplicates(jobs, context[0], context[1])
+        except Exception:  # duplicate flags are advisory; never abort the run
+            pass
+    jobs.sort(key=fit_sort_key)
     report["counts"].update({
         "hold": sum(job["disposition"] == "HOLD" for job in jobs),
         "skip_confirmed_application": sum(job["application_status"] == "confirmed" for job in jobs),
         **{lane: sum(job["validation"]["lane"] == lane for job in jobs)
            for lane in ("shortlist", "needs_review", "excluded")},
+        "fit": job_fit.summarize(jobs),
     })
 
 
@@ -268,6 +311,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
     confirmed = applied_jobs.recorded_keys(ledger)
     role_evidence = ledger.get("role_evidence", [])
     results = []
+    context = fit_context()
     for source_job in jobs:
         job = dict(source_job)
         key = applied_jobs.job_key(job["url"]) or job["url"]
@@ -275,7 +319,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
             "job_key": key,
             "new_since_previous_run": key not in known_keys,
         })
-        apply_screening(job, candidate_data, ledger, (reviews or {}).get(key, {}), finished)
+        apply_screening(job, candidate_data, ledger, (reviews or {}).get(key, {}), finished, context)
         results.append(job)
     successful = sum(
         item.get("kind") != "family"
@@ -335,7 +379,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
         },
         "jobs": results,
     }
-    update_screening_summary(report)
+    update_screening_summary(report, context)
     return report
 
 
@@ -375,18 +419,34 @@ def rescreen_saved(latest=LATEST, database=DATABASE, lock=LOCK):
         ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
         reviews = applied_jobs.read_json(REVIEWS, {})
         checked_at = now()
+        context = fit_context()
         for job in report["jobs"]:
-            apply_screening(job, candidate_data, ledger, reviews.get(job["job_key"], {}), checked_at)
+            apply_screening(job, candidate_data, ledger, reviews.get(job["job_key"], {}), checked_at, context)
         report["rescreened_at"] = checked_at
-        update_screening_summary(report)
+        update_screening_summary(report, context)
         save_report_update(report, latest, database)
         return report
 
 
-def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False):
+def sync_lifecycle(report, ledger, reviews, database):
+    """Mirror the saved report into the application lifecycle. A problem here never fails the search run."""
+    try:
+        watchlist = applied_jobs.read_json(ROOT / "watchlist.json", {})
+    except (OSError, ValueError):
+        watchlist = {}
+    try:
+        target = lifecycle_sync.database_path(database)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"Lifecycle sync skipped ({type(exc).__name__}).", file=sys.stderr)
+        return
+    lifecycle_sync.guarded_sync(report, ledger, reviews, watchlist, db=target)
+
+
+def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, watermarks=None):
     os.umask(0o077)
     with exclusive_run(lock):
         started = now()
+        marks = watermarks or Path(database).with_name(source_watermarks.DATABASE.name)
         with closing(open_database(database)) as connection:
             cutoff = (datetime.fromisoformat(started) - timedelta(hours=24)).isoformat()
             remotive_attempts = connection.execute("""
@@ -394,15 +454,27 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False):
                 WHERE started_at >= ?
                   AND json_extract(report, '$.source_coverage.Remotive.status') IN ('searched', 'failed')
             """, (cutoff,)).fetchone()[0]
+            previous = connection.execute("SELECT completed_at, report FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        try:
+            previous_jobs = json.loads(previous[1]).get("jobs", []) if previous else []
+        except (ValueError, AttributeError):
+            previous_jobs = []
         remotive_deferred = (
             "Employer-only refresh; no Remotive request." if employers_only else
             "Four recent Remotive requests; deferred to respect the published usage guidance."
             if remotive_attempts >= 4 else ""
         )
         jobs, coverage = job_search_agent.scan(remotive_deferred)
+        # Record every source's outcome first so failures are kept even when the whole run is rejected below.
+        source_watermarks.guarded(source_watermarks.record_coverage, coverage, started, now(), db=marks)
         if not any(item.get("status") == "searched" or item.get("matches", 0) > 0
                    for item in coverage.values()):
             raise RuntimeError("No job source completed successfully; previous report preserved.")
+        # A failed source is never "zero jobs": its previously retrieved postings stay, flagged as carried forward.
+        carried = source_watermarks.carry_forward(
+            previous_jobs, jobs, coverage, previous[0] if previous else None,
+            key=lambda item: applied_jobs.job_key(item["url"]) or item["url"])
+        jobs = jobs + carried
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
         ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
         alert_data = applied_jobs.read_json(job_alerts.STORE, {"messages": {}})
@@ -434,6 +506,14 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False):
             report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
                                     cycle_data, reviews)
             report["run_scope"] = "Employer-only refresh; saved Gmail evidence reused." if employers_only else "Scheduled workflow"
+            report["carried_forward"] = {}
+            for item in carried:
+                name = item["carried_forward"]["source"]
+                report["carried_forward"][name] = report["carried_forward"].get(name, 0) + 1
+            report["source_watermarks"] = source_watermarks.guarded(
+                source_watermarks.snapshot, report["completed_at"], db=marks, default={})
+            report["operations"] = source_watermarks.guarded(
+                source_watermarks.operations_summary, report["completed_at"], db=marks, default={"unavailable": True})
             queue, reused = review_queue(connection, report["jobs"])
             review_jobs = queue[:MAX_MODEL_REVIEWS_PER_CYCLE]
             failures = []
@@ -464,6 +544,8 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False):
                 "notice": "Model-selected quotes are checked against source text and never change job dispositions.",
             }
             for job in report["jobs"]:
+                if job.get("carried_forward"):
+                    continue
                 connection.execute(
                     "INSERT INTO jobs(job_key, first_seen, last_seen) VALUES(?, ?, ?) "
                     "ON CONFLICT(job_key) DO UPDATE SET last_seen=excluded.last_seen",
@@ -479,6 +561,11 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False):
                                (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
         gmail_reader.write_private_json(latest, report)
         write_markdown(latest.with_suffix(".md"), report)
+        sync_lifecycle(report, ledger, reviews, database)
+        try:
+            local_inference.sweep_stale_prompt_files(ROOT)
+        except OSError as exc:
+            print(f"Stale prompt-file sweep failed ({type(exc).__name__}).", file=sys.stderr)
         return report
 
 

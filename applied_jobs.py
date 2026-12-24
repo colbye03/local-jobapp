@@ -57,6 +57,12 @@ def job_key(url):
             return f"apple:{parts[2]}"
     if host == "jobs.lever.co" and len(parts) == 2 and all(IDENTIFIER.fullmatch(x) for x in parts):
         return f"lever:{parts[0]}:{parts[1]}"
+    if host == "apply.careers.microsoft.com" and len(parts) == 3 and parts[:2] == ["careers", "job"]:
+        if re.fullmatch(r"[0-9]{6,20}", parts[2]):
+            return f"microsoft:{parts[2]}"
+    if host == "jobs.ashbyhq.com" and len(parts) in {2, 3} and (len(parts) == 2 or parts[2] == "application"):
+        if IDENTIFIER.fullmatch(parts[0]) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parts[1]):
+            return f"ashby:{parts[0]}:{parts[1]}"
     if host in {"remotive.com", "www.remotive.com"}:
         if len(parts) == 3 and parts[0] == "remote-jobs" and all(IDENTIFIER.fullmatch(x) for x in parts[1:]):
             return "remotive:" + ":".join(parts[1:])

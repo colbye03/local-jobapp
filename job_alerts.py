@@ -7,6 +7,7 @@ import binascii
 from datetime import datetime, timezone
 import html
 from html.parser import HTMLParser
+import json
 import re
 import sys
 import time
@@ -22,10 +23,31 @@ MAX_PART_BYTES = 1024 * 1024
 URL = re.compile(r"https://[^\s<>\"']+", re.I)
 LINKEDIN_ID = re.compile(r"^/(?:comm/)?jobs/view/(\d+)(?:/|$)", re.I)
 INDEED_ID = re.compile(r"^[A-Za-z0-9]{6,32}$")
-QUERIES = {
-    "linkedin_alert": 'from:(linkedin.com) {"job alert" "jobs for you" "jobs you may be interested in"} newer_than:7d -in:trash -in:spam',
-    "indeed_alert": 'from:(indeed.com) {"job alert" "jobs for you" "new jobs" "recommended jobs"} newer_than:7d -in:trash -in:spam',
+SOURCE = "Gmail: LinkedIn and Indeed alert emails"
+DEFAULT_LOOKBACK_DAYS = 7
+MAX_LOOKBACK_DAYS = 90
+LOOKBACK = re.compile(r"\bnewer_than:(\d+)d\b")
+ALERT_TERMS = {
+    "linkedin_alert": 'from:(linkedin.com) {"job alert" "jobs for you" "jobs you may be interested in"}',
+    "indeed_alert": 'from:(indeed.com) {"job alert" "jobs for you" "new jobs" "recommended jobs"}',
 }
+
+
+def queries(days=DEFAULT_LOOKBACK_DAYS):
+    return {name: f"{terms} newer_than:{days}d -in:trash -in:spam" for name, terms in ALERT_TERMS.items()}
+
+
+QUERIES = queries()
+
+
+def checkpoint_lookback_days(checkpoint=None):
+    """Window length of a saved, resumable scan, or None when there is no usable checkpoint."""
+    try:
+        saved = json.loads((checkpoint or CHECKPOINT).read_text(encoding="utf-8")).get("queries")
+        days = int(LOOKBACK.search(next(iter(saved.values()))).group(1))
+    except (OSError, ValueError, AttributeError, TypeError, StopIteration):
+        return None
+    return days if saved == queries(days) else None
 
 
 def canonical_link(url):
@@ -105,8 +127,11 @@ def extract_links(payload):
     return list(found.values()), incomplete
 
 
-def refresh(service, max_per_query=100, request_delay=0.25, store_path=STORE, checkpoint=CHECKPOINT):
-    index = gmail_reader.scan_messages(service, max_per_query, checkpoint, request_delay, queries=QUERIES)
+def refresh(service, max_per_query=100, request_delay=0.25, store_path=STORE, checkpoint=CHECKPOINT,
+            lookback_days=DEFAULT_LOOKBACK_DAYS):
+    # An interrupted scan resumes with its own saved queries; Gmail pages are only valid for the same query.
+    days = checkpoint_lookback_days(checkpoint) or lookback_days
+    index = gmail_reader.scan_messages(service, max_per_query, checkpoint, request_delay, queries=queries(days))
     store = applied_jobs.read_json(store_path, {"version": 1, "messages": {}})
     if store.get("version") != 1 or not isinstance(store.get("messages"), dict):
         raise ValueError("Unsupported or invalid alert store.")
@@ -130,7 +155,7 @@ def refresh(service, max_per_query=100, request_delay=0.25, store_path=STORE, ch
         gmail_reader.write_private_json(store_path, store)
     store["last_scan"] = {
         "at": datetime.now(timezone.utc).isoformat(),
-        "lookback": "7 days",
+        "lookback": f"{days} days",
         "truncated_queries": index["truncated_queries"],
         "scanned_messages": len(index["messages"]),
         "notice": "Emails and extracted links are unverified leads, not complete job-board searches.",
@@ -146,9 +171,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scan", action="store_true", required=True)
     parser.add_argument("--max-per-query", type=int, default=100)
+    parser.add_argument("--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS,
+                        help="search window; widened by the scheduler to recover missed runs")
     args = parser.parse_args()
     if args.max_per_query < 1:
         parser.error("--max-per-query must be positive")
+    if not 1 <= args.lookback_days <= MAX_LOOKBACK_DAYS:
+        parser.error(f"--lookback-days must be between 1 and {MAX_LOOKBACK_DAYS}")
     from google.auth.exceptions import GoogleAuthError
     from googleapiclient.discovery import build
     from googleapiclient.errors import Error as GoogleApiError
@@ -156,7 +185,7 @@ def main():
     try:
         with gmail_reader.gmail_lock():
             service = build("gmail", "v1", credentials=gmail_reader.credentials_for_scan(), cache_discovery=False)
-            result = refresh(service, args.max_per_query)
+            result = refresh(service, args.max_per_query, lookback_days=args.lookback_days)
     except (OSError, ValueError, RuntimeError, GoogleAuthError, GoogleApiError) as exc:
         print(f"Alert scan failed ({type(exc).__name__}): {exc}; existing data was preserved.", file=sys.stderr)
         return 1

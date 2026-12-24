@@ -5,23 +5,22 @@ import re
 import job_product
 import job_search_agent
 import market_intel
-
-MASTER_BY_FAMILY = {
-    "Data Engineering": "Data Engineering",
-    "Data & AI Architecture": "Architecture",
-    "Enterprise & Data Architecture": "Architecture",
-    "Applied AI & Platform Engineering": "Applied AI / Forward Deployed",
-    "Solutions Engineering & Presales": "Solutions Architecture / Presales",
-    "Solutions Architecture": "Architecture",
-}
+import resume_engine
 
 
-def build(job):
+def suggested_master(job, family_tracks=None):
+    """The master the résumé engine would use, so the brief, the fit panel and generation agree."""
+    track, scores = resume_engine.select_track(job, family_tracks)
+    if not any(scores.values()):
+        return "Review the four track options"
+    return resume_engine.TRACKS[track]["label"]
+
+
+def build(job, family_tracks=None):
     safe = job_product.markdown_text
     latest = job.get("validation", {})
     required = latest.get("requirements", {}).get("required", [])
-    master = next((label for family, label in MASTER_BY_FAMILY.items()
-                   if family in job.get("job_families", [])), "Review the four track options")
+    master = suggested_master(job, family_tracks)
     lines = [
         f"# Tailoring brief: {safe(job['title'])} — {safe(job['company'])}", "",
         "**Review aid only.** This is not a résumé or a recommendation to apply. "

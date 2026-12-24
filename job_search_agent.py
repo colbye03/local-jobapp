@@ -14,9 +14,12 @@ from xml.etree import ElementTree
 import applied_jobs
 import amazon_jobs
 import apple_jobs
+import ashby_jobs
+import microsoft_jobs
 import snowflake_jobs
 import job_validation
 import lever_jobs
+import source_adapters
 
 ROOT = Path(__file__).resolve().parent
 BOARDS = (
@@ -155,6 +158,128 @@ def acceptable_location(location):
     return False
 
 
+BROAD_ROLE = re.compile(
+    r"\b(?:architect(?:ure)?|solutions?\s+(?:engineer|consultant|specialist|lead|principal|manager)|"
+    r"(?:sales|pre-?sales|customer|field|technical|cloud|data|ai|ml|platform|analytics|delivery|implementation|"
+    r"partner)\s+engineer(?:ing)?|forward[\s-]?deployed|"
+    r"technical\s+(?:account\s+manager|specialist|consultant|lead|advisor)|"
+    r"(?:data|analytics|ai|machine\s+learning|ml|cloud)\s+(?:platform|lead|consultant|specialist|strategist)|"
+    r"(?:staff|principal|lead|senior)\s+(?:data|ai|ml|cloud|platform)\b)", re.I)
+BROAD_EXCLUDE = re.compile(
+    r"\b(?:intern(?:ship)?|recruit(?:er|ing)|account executive|sales (?:representative|development)|marketing|"
+    r"legal|counsel|finance|accountant|payroll|hardware|firmware|mechanical|electrical|silicon|asic|"
+    r"manufacturing|facilities|nurse|physician|attorney|talent)\b", re.I)
+NON_US = re.compile(
+    r"\b(?:canada|toronto|vancouver|india|bangalore|bengaluru|hyderabad|pune|mumbai|united kingdom|uk|london|"
+    r"ireland|dublin|germany|berlin|munich|france|paris|spain|madrid|italy|netherlands|amsterdam|poland|warsaw|"
+    r"sweden|stockholm|switzerland|zurich|israel|tel aviv|singapore|japan|tokyo|australia|sydney|new zealand|"
+    r"brazil|mexico|argentina|china|beijing|shanghai|korea|seoul|emea|apac|latam|europe|asia)\b", re.I)
+GENERIC_LOCATION = re.compile(
+    r"\b(?:multiple|various|flexible|anywhere|nationwide|distributed|remote|united states|usa|"
+    r"north america|americas|us[\s-]based)\b|\bu\.?s\.?a?\.?\b", re.I)
+REGIONAL_EXCLUDED = re.compile(
+    r"\b(?:northeast|north east|southeast|south east|west coast|east coast|mid-?atlantic|midwest|northwest|"
+    r"pacific|new england|great lakes|mountain)\b", re.I)
+TEXAS_ANY = re.compile(r"\b(?:texas|tx)\b", re.I)
+REMOTE_REGION = re.compile(r"^\s*remote\s*[-–:,(]\s*(?P<region>[^)]+)\)?\s*$", re.I)
+US_REGION = re.compile(r"\b(?:united states|usa|us|u\.s\.?|north america|americas|texas|central|southwest|"
+                       r"anywhere|global|worldwide)\b", re.I)
+
+
+def title_tier(title):
+    """"strong" for the established role families, "broad" for plausibly related titles, otherwise None."""
+    if ROLE.search(title):
+        return "strong"
+    if BROAD_ROLE.search(title) and not BROAD_EXCLUDE.search(title):
+        return "broad"
+    return None
+
+
+class TitleFilter:
+    """Lets the existing source modules keep the broad tier too; the adapter layer tags and caps it."""
+
+    @staticmethod
+    def search(title):
+        return title_tier(title) is not None
+
+
+def location_decision(location, workplace=""):
+    """"accept" what is plainly eligible, "reject" what plainly is not, and "verify" what is ambiguous."""
+    text = (location or "").strip()
+    if acceptable_location(text):
+        return "accept"
+    parts = [part for part in re.split(r";", text) if part.strip()]
+    if any(DFW.search(part) and not (OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part)) for part in parts):
+        return "verify"
+    if not text:
+        return "verify"
+
+    def ambiguous(part):
+        if OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part) or NON_US.search(part) \
+                or REGIONAL_EXCLUDED.search(part):
+            return False
+        if TEXAS_ANY.search(part) and not re.search(r"\bremote\b", part, re.I):
+            return False
+        region = REMOTE_REGION.match(part)
+        if region and not US_REGION.search(region["region"]):
+            return False
+        return bool(GENERIC_LOCATION.search(part))
+
+    if any(ambiguous(part) for part in parts):
+        return "accept" if workplace == "remote" else "verify"
+    if workplace == "remote" and not any(
+            OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part) or NON_US.search(part)
+            or REGIONAL_EXCLUDED.search(part) for part in parts):
+        return "verify"
+    return "reject"
+
+
+def adapter_context(fetch=None):
+    return source_adapters.Context(fetch or fetch_json, plain, title_tier, location_decision)
+
+
+def adapters(remotive_deferred=""):
+    """Every source that discovers postings, as ``(adapter or None, deferred-coverage)``."""
+    sources = [source_adapters.GreenhouseAdapter(board, greenhouse_posting) for board in BOARDS]
+    sources.append(source_adapters.LegacyAdapter(
+        "Lever", source_adapters.DIRECT_EMPLOYER,
+        lambda context: lever_jobs.search(TitleFilter, lambda value: location_decision(value) != "reject", plain),
+        names=[f"Lever: {board}" for board in lever_jobs.BOARDS]))
+    sources.append(source_adapters.RemotiveAdapter(remotive_posting))
+
+    def amazon(context):
+        found, status = amazon_jobs.search(context.fetch, TitleFilter, plain)
+        return found, {"Amazon Jobs: AWS": {"status": "searched" if not status["issues"] else "partial",
+                                            "matches": len(found), **status}}
+
+    def snowflake(context):
+        found, status = snowflake_jobs.search(TitleFilter, plain)
+        return found, {"Snowflake careers": status}
+
+    def apple(context):
+        found, status = apple_jobs.search(TitleFilter, plain)
+        return found, {"Apple careers": status}
+
+    sources += [
+        source_adapters.LegacyAdapter("Amazon Jobs: AWS", source_adapters.DIRECT_EMPLOYER, amazon),
+        source_adapters.LegacyAdapter("Snowflake careers", source_adapters.DIRECT_EMPLOYER, snowflake),
+        source_adapters.LegacyAdapter("Apple careers", source_adapters.DIRECT_EMPLOYER, apple),
+        microsoft_jobs.MicrosoftAdapter(),
+    ]
+    sources += [ashby_jobs.AshbyAdapter(board) for board in ashby_jobs.BOARDS]
+    return sources
+
+
+NOT_CONNECTED = {
+    "Google careers": "Google publishes no public job-search API; its careers site is a script-rendered page. "
+                      "Use the Gmail alert path for Google roles.",
+    "Meta careers": "Meta's site terms prohibit automated collection without written permission. "
+                    "Use the Gmail alert path for Meta roles.",
+    "LinkedIn direct": "LinkedIn offers no authorized search API for this use. Gmail job-alert emails are indexed instead.",
+    "Indeed direct": "Indeed offers no authorized search API for this use. Gmail job-alert emails are indexed instead.",
+}
+
+
 def resume_paragraphs(directory):
     documents = sorted(path for path in directory.glob("*.docx") if path.name != "approved-govcio-template.docx")
     if not documents:
@@ -195,21 +320,27 @@ def job_matches(jobs, company):
             yield greenhouse_posting(job, company)
 
 
+def remotive_posting(job):
+    title = job.get("title", "")
+    eligibility = job.get("candidate_required_location", "")
+    return {
+        "source": "Remotive (postings delayed by 24 hours)",
+        "title": title,
+        "company": job.get("company_name", ""),
+        "location": "Remote - " + eligibility if eligibility else "Remote",
+        "url": job.get("url", ""),
+        "updated": job.get("publication_date", ""),
+        "description": plain(job.get("description", "")),
+    }
+
+
 def remotive_matches(jobs):
     for job in jobs:
         title = job.get("title", "")
         eligibility = job.get("candidate_required_location", "")
         location = "Remote - " + eligibility if eligibility else "Remote"
         if ROLE.search(title) and acceptable_location(location):
-            yield {
-                "source": "Remotive (postings delayed by 24 hours)",
-                "title": title,
-                "company": job.get("company_name", ""),
-                "location": location,
-                "url": job.get("url", ""),
-                "updated": job.get("publication_date", ""),
-                "description": plain(job.get("description", "")),
-            }
+            yield remotive_posting(job)
 
 
 def evidence_for(job, paragraphs):
@@ -314,45 +445,23 @@ def annotate_job(job, paragraphs):
     job["keyword_coverage"] = f"{len(matches)}/{len(recognized)}" if recognized else "not measured"
 
 
-def scan(remotive_deferred=""):
+def scan(remotive_deferred="", fetch=None):
     paragraphs = resume_paragraphs(ROOT / "resumes")
+    context = adapter_context(fetch)
     jobs = []
     coverage = {}
-    for board in BOARDS:
-        url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true"
-        try:
-            found = list(job_matches(fetch_json(url)["jobs"], board))
-            jobs.extend(found)
-            coverage[f"Greenhouse: {board}"] = {"status": "searched", "matches": len(found)}
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
-            coverage[f"Greenhouse: {board}"] = {"status": "failed", "error": str(exc)}
-    lever_found, lever_coverage = lever_jobs.search(ROLE, acceptable_location, plain)
-    jobs.extend(lever_found)
-    coverage.update(lever_coverage)
-    if remotive_deferred:
-        coverage["Remotive"] = {"status": "deferred", "matches": 0, "issues": [remotive_deferred]}
-    else:
-        try:
-            found = list(remotive_matches(fetch_json("https://remotive.com/api/remote-jobs")["jobs"]))
-            jobs.extend(found)
-            coverage["Remotive"] = {"status": "searched", "matches": len(found), "delay": "24 hours"}
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
-            coverage["Remotive"] = {"status": "failed", "error": str(exc)}
-    aws_jobs, aws_coverage = amazon_jobs.search(fetch_json, ROLE, plain)
-    jobs.extend(aws_jobs)
-    coverage["Amazon Jobs: AWS"] = {
-        "status": "searched" if not aws_coverage["issues"] else "partial",
-        "matches": len(aws_jobs),
-        **aws_coverage,
-    }
-    snowflake_found, snowflake_coverage = snowflake_jobs.search(ROLE, plain)
-    jobs.extend(snowflake_found)
-    coverage["Snowflake careers"] = snowflake_coverage
-    apple_found, apple_coverage = apple_jobs.search(ROLE, plain)
-    jobs.extend(apple_found)
-    coverage["Apple careers"] = apple_coverage
-    for source in ("Google careers", "Meta careers", "LinkedIn direct", "Indeed direct"):
-        coverage[source] = {"status": "not connected", "matches": 0}
+    for adapter in adapters(remotive_deferred):
+        if remotive_deferred and adapter.name == "Remotive":
+            coverage["Remotive"] = {"status": "deferred", "matches": 0, "issues": [remotive_deferred],
+                                    "source_type": source_adapters.AGGREGATOR}
+            continue
+        found, source_coverage = adapter.search(context)
+        jobs.extend(found)
+        coverage.update(source_coverage)
+    for source, reason in NOT_CONNECTED.items():
+        coverage[source] = {"status": "not connected", "matches": 0, "reason": reason,
+                            "source_type": source_adapters.EMAIL_ALERT
+                            if source in {"LinkedIn direct", "Indeed direct"} else source_adapters.DIRECT_EMPLOYER}
     deduplicated = {}
     for job in jobs:
         key = applied_jobs.job_key(job["url"]) or job["url"]

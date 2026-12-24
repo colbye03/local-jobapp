@@ -218,8 +218,9 @@ input[type="file"]::file-selector-button{font:inherit;background:var(--surface-3
 # handlers remain in the DOM, and all sections are visible without JavaScript.
 NAVIGATION_SCRIPT = """
 const viewNames = {
-  jobs: 'Search desk', overview: 'Search desk', watchlist: 'Watchlist',
-  chat: 'Chat & corrections', 'resume-lab': 'Résumé studio',
+  jobs: 'Search desk', overview: 'Search desk', watchlist: 'Watchlist', pipeline: 'Application pipeline',
+  chat: 'Chat & corrections', 'resume-lab': 'Résumé studio', profile: 'Candidate profile',
+  analytics: 'Career analytics',
   'market-ats': 'Market & ATS', agents: 'Agent operations', coverage: 'Search coverage'
 };
 const workspaceSections = [...document.querySelectorAll('.main-content > section')];

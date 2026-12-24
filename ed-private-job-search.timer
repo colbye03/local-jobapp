@@ -3,6 +3,8 @@ Description=Private job-search agent schedule (Central time)
 
 [Timer]
 OnCalendar=*-*-* 08,12,17:00:00 America/Chicago
+# Persistent=true replays a slot missed while the machine was off. A slot that still cannot run (or a failed
+# source) is recovered by the next cycle from each source's last successful watermark (source_watermarks.py).
 Persistent=true
 Unit=ed-private-job-search.service
 

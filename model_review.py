@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """Generate explicitly unverified local-model notes for a job lead."""
 
-import os
-from contextlib import contextmanager
-from pathlib import Path
 import json
 import re
-import subprocess
-import tempfile
 
-HOME = Path.home()
-RUNTIME = HOME / "local-llm-benchmark" / "runtime" / "llama-b13697" / "llama-completion"
-MODEL = HOME / "local-llm-benchmark" / "models" / "qwen-3b.gguf"
-LIBRARY = HOME / "local-llm-benchmark" / "deps" / "usr" / "lib" / "x86_64-linux-gnu"
-MODEL_LOCK = Path(__file__).resolve().parent / "model.lock"
+import local_inference
+
+HOME = local_inference.HOME
+RUNTIME = local_inference.RUNTIME
+MODEL = local_inference.MODEL
+LIBRARY = local_inference.LIBRARY
+MODEL_LOCK = local_inference.MODEL_LOCK
+model_lock = local_inference.model_lock
 MAX_DESCRIPTION = 6000
 MAX_NOTES = 2500
 SCHEMA = {
@@ -25,21 +23,6 @@ SCHEMA = {
     "required": ["job_index", "resume_index"],
     "additionalProperties": False,
 }
-
-
-@contextmanager
-def model_lock():
-    import fcntl
-
-    fd = os.open(MODEL_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("The local model is busy with another agent.") from exc
-        yield
-    finally:
-        os.close(fd)
 
 
 def untrusted(text, limit):
@@ -129,29 +112,9 @@ def validate_output(output, job):
 
 
 def review(job, prompt_directory, timeout=120):
-    if not RUNTIME.is_file() or not MODEL.is_file():
-        raise FileNotFoundError("The configured local model or runtime is unavailable.")
-    fd, filename = tempfile.mkstemp(prefix=".model-prompt-", dir=prompt_directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(make_prompt(job))
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = str(LIBRARY) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-        command = [
-            "nice", "-n", "10", str(RUNTIME), "-m", str(MODEL), "--offline",
-            "--no-conversation", "--no-display-prompt", "-t", "2", "-c", "4096",
-            "-n", "220", "--temp", "0.1", "--seed", "42", "-ngl", "0",
-            "--json-schema", json.dumps(SCHEMA, separators=(",", ":")), "-f", filename,
-        ]
-        with model_lock():
-            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
-        if result.returncode:
-            raise RuntimeError(f"Local model exited with status {result.returncode}.")
-        output = re.sub(r"\s*\[end of text\]\s*$", "", result.stdout).strip()
-        if not output:
-            raise RuntimeError("The local model returned an empty draft.")
-        return select_output(output[:MAX_NOTES], job)
-    except subprocess.TimeoutExpired as exc:
+        result = local_inference.complete(make_prompt(job), SCHEMA, task="review", profile="review",
+                                          priority="background", timeout=timeout, prompt_directory=prompt_directory)
+    except local_inference.InferenceTimeout as exc:
         raise RuntimeError("Local model review timed out.") from exc
-    finally:
-        os.unlink(filename)
+    return select_output(result["text"][:MAX_NOTES], job)

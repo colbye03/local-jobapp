@@ -1,0 +1,721 @@
+import copy
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+import zipfile
+
+import candidate_profile
+import job_fit
+import job_validation
+
+CORPUS = [
+    {"text": "Architected Azure Data Factory pipelines feeding a Databricks lakehouse on Delta Lake for a "
+             "healthcare provider.", "source": "synthetic-architecture.docx", "kind": "resume"},
+    {"text": "Led customer-facing architecture workshops and proofs of concept for Azure data platform "
+             "migrations.", "source": "synthetic-architecture.docx", "kind": "resume"},
+    {"text": "Built PySpark transformations and dbt models on Snowflake for financial services clients.",
+     "source": "synthetic-data.docx", "kind": "resume"},
+    {"text": "Mentored engineers and presented reference architectures to executive stakeholders.",
+     "source": "synthetic-data.docx", "kind": "resume"},
+    {"text": "Designed Unity Catalog governance and Fabric lakehouse solutions for federal agencies.",
+     "source": "synthetic-data.docx", "kind": "resume"},
+    {"text": "Delivered Retrieval Augmented Generation proofs of concept using Azure OpenAI and vector search.",
+     "source": "synthetic-ai.docx", "kind": "resume"},
+]
+CORPUS_TEXT = [item["text"] for item in CORPUS]
+SOURCES = {item["source"] for item in CORPUS}
+BAND = "Annual base salary is $190,000 to $225,000 USD."
+
+
+def description(salary=BAND, extra=""):
+    return (
+        "About the role\nWe are hiring a Principal Solutions Architect to lead customer-facing data platform "
+        "engagements.\n\nResponsibilities:\n"
+        "- Lead architecture workshops and proofs of concept with customer executives.\n"
+        "- Design lakehouse solutions on Databricks and Azure Data Factory.\n"
+        "- Mentor engineers and provide technical guidance.\n\nRequirements:\n"
+        "- 8+ years of experience in data architecture.\n"
+        "- Experience with Spark, Delta Lake, and Snowflake.\n"
+        "- Experience with Kubernetes and Terraform.\n"
+        "- Excellent communication with healthcare customers.\n\n"
+        f"Compensation\n{salary}\n\nAdditional information:\n{extra}")
+
+
+def make_job(**changes):
+    job = {"title": "Principal Solutions Architect", "company": "Databricks", "source": "Greenhouse: databricks",
+           "url": "https://job-boards.greenhouse.io/databricks/jobs/1", "job_key": "job-1",
+           "location": "Dallas, Texas (Hybrid)", "description": description(), "employer_posting": True,
+           "application_status": "user_not_applied"}
+    job.update(changes)
+    job["validation"] = job_validation.screen(job)
+    return job
+
+
+def evaluate(job=None, profile=None, **kwargs):
+    return job_fit.evaluate(job or make_job(), profile, CORPUS, **kwargs)
+
+
+def profile_with(**sections):
+    profile = candidate_profile.defaults()
+    for name, values in sections.items():
+        profile[name].update(values)
+    return profile
+
+
+def codes(items):
+    return {item["code"] for item in items}
+
+
+class SemanticTests(unittest.TestCase):
+    def test_ontology_aliases_relations_and_case_rules(self):
+        self.assertEqual(job_fit.canonical("ADF"), "azure data factory")
+        self.assertIn("azure data factory", job_fit.skills_of("Built ADF pipelines"))
+        self.assertIn("rag", job_fit.skills_of("retrieval augmented generation"))
+        self.assertNotIn("artificial intelligence", job_fit.skills_of("He said it was fair"))
+        self.assertIn("artificial intelligence", job_fit.skills_of("Applied AI experience"))
+        for name, related in job_fit.RELATED.items():
+            for other in related:
+                self.assertIn(name, job_fit.RELATED[other])
+        self.assertIn("spark", job_fit.RELATED["pyspark"])
+        self.assertEqual(len(job_fit.ALIASES), len({key for key in job_fit.ALIASES}))
+
+    def test_local_similarity_understands_synonyms_and_stems(self):
+        model = job_fit.LocalSemantic()
+        synonym = model.similarity("Experience with ADF", "Built Azure Data Factory pipelines")
+        unrelated = model.similarity("Experience with ADF", "Organised the annual company picnic")
+        self.assertGreater(synonym, 0.3)
+        self.assertEqual(unrelated, 0.0)
+        self.assertGreater(model.similarity("PySpark jobs", "Apache Spark tuning"), 0.2)
+        self.assertGreater(model.similarity("Delta Lake tables", "lakehouse architecture"), 0.2)
+        self.assertGreater(model.similarity("designing data pipelines", "designed a data pipeline"), 0.5)
+        self.assertAlmostEqual(model.similarity("same text here", "same text here"), 1.0, places=6)
+        self.assertEqual(model.similarity("", "anything"), 0.0)
+
+    def test_rank_orders_passages_and_matches_index(self):
+        model = job_fit.LocalSemantic()
+        ranked = model.rank("Azure Data Factory pipelines", CORPUS_TEXT, top_k=2)
+        self.assertEqual(ranked[0][0], 0)
+        self.assertLessEqual(len(ranked), 2)
+        self.assertEqual(model.index(CORPUS_TEXT).rank("Azure Data Factory pipelines", 2), ranked)
+        self.assertEqual(model.rank("zzz qqq", CORPUS_TEXT), [])
+
+    def test_semantic_model_is_pluggable(self):
+        class Overlap(job_fit.SemanticModel):
+            name = "overlap-test"
+
+            def similarity(self, text_a, text_b):
+                a, b = set(text_a.casefold().split()), set(text_b.casefold().split())
+                return len(a & b) / len(a | b) if a | b else 0.0
+
+        model = Overlap()
+        self.assertEqual(model.rank("azure data", ["azure data lake", "nothing"], 3)[0][0], 0)
+        result = evaluate(semantic=model)
+        self.assertEqual(result["semantic"], "overlap-test")
+        self.assertIsNotNone(result["total"])
+
+
+class CorpusTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def docx(self, name, *paragraphs):
+        body = "".join(f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>" for text in paragraphs)
+        xml = ('<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/'
+               f'wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>')
+        with zipfile.ZipFile(self.root / name, "w") as archive:
+            archive.writestr("word/document.xml", xml)
+
+    def test_load_corpus_reads_paragraphs_and_skips_template_and_bad_files(self):
+        self.docx("synthetic-a.docx", "JANE EXAMPLE", "Built Azure Data Factory pipelines for a synthetic client.")
+        self.docx("approved-govcio-template.docx", "Template text that must never be cited by the scorer.")
+        (self.root / "broken.docx").write_bytes(b"not a zip")
+        corpus = job_fit.load_corpus(self.root)
+        texts = [item["text"] for item in corpus]
+        self.assertIn("Built Azure Data Factory pipelines for a synthetic client.", texts)
+        self.assertFalse(any("Template text" in text for text in texts))
+        self.assertEqual({item["source"] for item in corpus}, {"synthetic-a.docx"})
+        self.assertEqual(next(i for i in corpus if i["text"] == "JANE EXAMPLE")["kind"], "heading")
+        self.assertEqual(next(i for i in corpus if i["text"].startswith("Built"))["kind"], "resume")
+
+    def test_load_corpus_without_usable_text_raises(self):
+        with self.assertRaises(job_fit.CorpusError):
+            job_fit.load_corpus(self.root)
+        self.docx("approved-govcio-template.docx", "Only a template.")
+        with self.assertRaises(job_fit.CorpusError):
+            job_fit.load_corpus(self.root)
+        with self.assertRaises(job_fit.CorpusError):
+            job_fit.load_corpus(self.root / "missing")
+
+    def test_cached_corpus_follows_file_changes(self):
+        self.docx("synthetic-a.docx", "Built Azure Data Factory pipelines for a synthetic client.")
+        first = job_fit.cached_corpus(self.root)
+        self.assertIs(job_fit.cached_corpus(self.root), first)
+        self.docx("synthetic-a.docx", "Designed Snowflake models for a different synthetic client.")
+        later = os.stat(self.root / "synthetic-a.docx").st_mtime + 5
+        os.utime(self.root / "synthetic-a.docx", (later, later))
+        second = job_fit.cached_corpus(self.root)
+        self.assertIsNot(second, first)
+        self.assertIn("Designed Snowflake models for a different synthetic client.", [i["text"] for i in second])
+
+
+class ExplanationTests(unittest.TestCase):
+    def test_result_is_json_serialisable_and_explains_every_category(self):
+        result = evaluate()
+        json.dumps(result)
+        self.assertEqual(list(result["categories"]), list(candidate_profile.CATEGORIES))
+        self.assertEqual(result["engine_version"], job_fit.ENGINE_VERSION)
+        self.assertEqual(len(result["profile_fingerprint"]), 16)
+        self.assertTrue(result["available"])
+        self.assertEqual(sum(cat["weight"] for cat in result["categories"].values()), 100)
+        self.assertAlmostEqual(sum(cat["weighted"] for cat in result["categories"].values()), result["total"], delta=0.5)
+        for name, cat in result["categories"].items():
+            self.assertTrue(cat["label"] and cat["detail"], name)
+            self.assertTrue(0 <= cat["score"] <= 100)
+            for key in ("evidence", "verified", "assumptions", "gaps"):
+                self.assertIsInstance(cat[key], list)
+        self.assertTrue(result["why"][0].startswith(f"{result['recommendation']}: fit {result['total']}/100"))
+        self.assertEqual(len(result["why"]), 1 + len(candidate_profile.CATEGORIES) + 1)
+        self.assertEqual(result["resume_track"], "Solutions Architecture and Solutions Engineering")
+
+    def test_strong_architecture_role_is_apply_and_priority(self):
+        result = evaluate()
+        self.assertEqual(result["recommendation"], "APPLY", result["why"])
+        self.assertTrue(result["total"] >= 70)
+        self.assertEqual(result["priority"], result["total"] >= result["thresholds"]["priority_fit"])
+        self.assertEqual((result["exclusions"], result["blockers"], result["cautions"]), ([], [], []))
+
+    def test_weights_are_configurable_and_validated(self):
+        base = evaluate()
+        heavy = profile_with(weights={"technical": 60, "role": 10, "seniority": 10, "compensation": 5,
+                                      "work_arrangement": 5, "industry": 5, "growth": 5})
+        result = evaluate(profile=heavy)
+        self.assertEqual(result["categories"]["technical"]["weight"], 60)
+        self.assertEqual(result["categories"]["role"]["weight"], 10)
+        technical = result["categories"]["technical"]["score"]
+        self.assertEqual(sum(1 for cat in result["categories"].values() if cat["weight"] == 60), 1)
+        self.assertNotEqual(result["total"], base["total"])
+        self.assertLess(technical, base["total"])
+        self.assertLess(result["total"], base["total"])
+        self.assertNotEqual(result["profile_fingerprint"], base["profile_fingerprint"])
+        with self.assertRaises(candidate_profile.ProfileError):
+            evaluate(profile=profile_with(weights={"technical": 90}))
+        with self.assertRaises(candidate_profile.ProfileError):
+            evaluate(profile=profile_with(weights={"technical": -5, "role": 60}))
+        rescaled = profile_with(weights=candidate_profile.normalize_weights({"technical": 1, "role": 1, "seniority": 1,
+                                                                             "compensation": 1, "work_arrangement": 1,
+                                                                             "industry": 1, "growth": 1}))
+        self.assertAlmostEqual(sum(c["weight"] for c in evaluate(profile=rescaled)["categories"].values()), 100, delta=0.1)
+
+    def test_citations_come_only_from_the_corpus_or_the_posting(self):
+        job = make_job()
+        result = evaluate(job)
+        posting = " ".join(str(job.get(key) or "") for key in ("title", "company", "location", "description"))
+        posting += " " + job["validation"]["pay"].get("evidence", "") + job["validation"]["location"].get("evidence", "")
+        posting = " ".join(posting.split())
+        seen = 0
+        for cat in result["categories"].values():
+            for item in cat["evidence"]:
+                seen += 1
+                if item["kind"] == "resume":
+                    self.assertTrue(any(item["text"] in text for text in CORPUS_TEXT), item)
+                    self.assertIn(item["source"], SOURCES)
+                else:
+                    self.assertEqual(item["kind"], "job")
+                    self.assertIn(item["text"], posting)
+            for entry in cat["verified"]:
+                self.assertTrue(any(entry["excerpt"] in text for text in CORPUS_TEXT), entry)
+                self.assertIn(entry["source"], SOURCES)
+            for entry in cat["assumptions"] + cat["gaps"]:
+                if entry["source"] in SOURCES:
+                    self.assertTrue(any(entry["excerpt"] in text for text in CORPUS_TEXT), entry)
+        self.assertGreater(seen, 10)
+
+    def test_never_manufactures_qualifications_missing_from_the_corpus(self):
+        result = evaluate()
+        technical = result["categories"]["technical"]
+        cited = " ".join(item["text"].casefold() for item in technical["evidence"] if item["kind"] == "resume")
+        self.assertNotIn("kubernetes", cited)
+        self.assertNotIn("terraform", cited)
+        gaps = " ".join(entry["text"].casefold() + " " + str(entry["excerpt"]).casefold() for entry in technical["gaps"])
+        self.assertIn("kubernetes", gaps)
+        self.assertIn("not proof of absence", gaps)
+
+    def test_verified_related_and_declared_are_kept_apart(self):
+        profile = candidate_profile.defaults()
+        profile["technical_strengths"]["terraform"] = "hands_on"
+        technical = evaluate(profile=profile)["categories"]["technical"]
+        verified = {entry["text"].split(":")[0] for entry in technical["verified"] if ":" in entry["text"]}
+        assumed = {entry["text"].split(":")[0]: entry for entry in technical["assumptions"]}
+        self.assertIn("databricks", verified)
+        self.assertIn("azure data factory", verified)
+        self.assertIn("spark", assumed)
+        self.assertIn("related experience with", assumed["spark"]["text"])
+        self.assertTrue(any(name in assumed["spark"]["text"] for name in ("pyspark", "databricks")))
+        self.assertIn("terraform", assumed)
+        self.assertIn("no corpus excerpt", assumed["terraform"]["text"])
+        self.assertIsNone(assumed["terraform"]["excerpt"])
+        self.assertFalse(verified & set(assumed))
+        for entry in technical["verified"]:
+            self.assertTrue(entry["excerpt"] and entry["source"] in SOURCES)
+
+    def test_deterministic_and_does_not_mutate_inputs(self):
+        job, profile = make_job(), candidate_profile.defaults()
+        before = copy.deepcopy((job, profile, CORPUS))
+        first = job_fit.evaluate(job, profile, CORPUS, other_jobs=[make_job(job_key="job-2", url="https://x/2")])
+        second = job_fit.evaluate(copy.deepcopy(job), copy.deepcopy(profile), copy.deepcopy(CORPUS),
+                                  other_jobs=[make_job(job_key="job-2", url="https://x/2")])
+        self.assertEqual(json.dumps(first, sort_keys=False), json.dumps(second, sort_keys=False))
+        self.assertEqual((job, profile, CORPUS), before)
+
+    def test_missing_job_details_do_not_crash(self):
+        result = job_fit.evaluate({"title": "Architect"}, None, CORPUS)
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertIn("description_too_short", codes(result["blockers"]))
+        self.assertTrue(result["categories"]["technical"]["neutral"])
+
+
+class RoleStyleTests(unittest.TestCase):
+    CODING = ("We need a Software Engineer to join our platform team. You will own production services and carry the "
+              "on-call pager. The interview includes a live coding round and LeetCode style algorithms. "
+              "Experience with Python, Kubernetes and microservices. " + "Build and operate backend systems. " * 10)
+
+    def test_architecture_and_customer_facing_roles_are_detected_with_cited_phrases(self):
+        style = evaluate()["role_style"]
+        self.assertEqual(style["classification"], "architecture/customer-facing")
+        self.assertEqual(style["coding_intensity"], 0)
+        phrases = {item["phrase"].casefold() for item in style["architecture_phrases"]}
+        self.assertTrue({"customer-facing", "workshops"} <= phrases)
+
+    def test_coding_intensive_roles_are_detected_with_cited_phrases(self):
+        job = make_job(title="Software Engineer", description=self.CODING + BAND)
+        result = evaluate(job)
+        style = result["role_style"]
+        self.assertEqual(style["classification"], "coding-intensive")
+        phrases = {item["phrase"].casefold() for item in style["coding_phrases"]}
+        self.assertTrue({"live coding", "software engineer"} <= phrases, phrases)
+        for item in style["coding_phrases"]:
+            self.assertIn(item["phrase"].casefold(), (job["title"] + " " + job["description"]).casefold())
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertIn("coding_intensive", codes(result["exclusions"]))
+        self.assertFalse(next(e for e in result["exclusions"] if e["code"] == "coding_intensive")["hard"])
+
+    def test_profile_preference_changes_how_coding_is_judged(self):
+        job = make_job(title="Software Engineer", description=self.CODING + BAND)
+        coder = profile_with(role_style={"architecture_vs_coding": 0})
+        result = evaluate(job, coder)
+        self.assertNotIn("coding_intensive", codes(result["exclusions"]))
+        self.assertNotIn("coding_heavy", codes(result["cautions"]))
+        self.assertEqual(result["role_style"]["limit"], 100)
+        architect = evaluate(job, profile_with(role_style={"architecture_vs_coding": 100}))
+        self.assertLess(architect["categories"]["role"]["score"], result["categories"]["role"]["score"])
+
+    def test_moderate_coding_caps_at_maybe_without_excluding(self):
+        text = description(extra="You will carry the on-call pager and take part in code review each week.")
+        job = make_job(title="Principal Data Engineer", description=text)
+        result = evaluate(job)
+        style = result["role_style"]
+        self.assertTrue(style["limit"] < style["coding_intensity"] < style["limit"] + style["margin"], style)
+        self.assertIn("coding_heavy", codes(result["cautions"]))
+        self.assertEqual(result["recommendation"], "MAYBE", result["why"])
+        self.assertEqual(result["exclusions"], [])
+
+
+class CompensationTests(unittest.TestCase):
+    def comp(self, salary, **kwargs):
+        return evaluate(make_job(description=description(salary)), **kwargs)
+
+    def test_tiers_follow_minimum_target_and_priority(self):
+        def score(low, high):
+            return self.comp(f"Annual base salary is ${low:,} to ${high:,} USD.")["categories"]["compensation"]["score"]
+
+        self.assertEqual(score(205_000, 215_000), 100)
+        self.assertEqual(score(190_000, 198_000), 90)
+        self.assertEqual(score(180_000, 186_000), 75)
+        self.assertEqual(score(172_000, 176_000), 60)
+        self.assertGreater(score(205_000, 215_000), score(190_000, 198_000))
+        self.assertGreater(score(190_000, 198_000), score(172_000, 176_000))
+
+    def test_only_validated_base_pay_is_used(self):
+        job = make_job(description=description(BAND, "On-target earnings up to $400,000 with equity."))
+        result = evaluate(job)
+        self.assertEqual(result["categories"]["compensation"]["data"]["high"], 225_000)
+        self.assertEqual(result["categories"]["compensation"]["score"], 100)
+        injected = make_job(salary_excerpt="$900,000 base", description=description("Competitive pay."))
+        self.assertTrue(evaluate(injected)["categories"]["compensation"]["neutral"])
+
+    def test_undisclosed_pay_is_neutral_flagged_and_never_excluded(self):
+        result = self.comp("Competitive compensation and benefits.")
+        cat = result["categories"]["compensation"]
+        self.assertTrue(cat["neutral"] and cat["needs_verification"])
+        self.assertGreater(cat["score"], 50)
+        others = [c for name, c in result["categories"].items() if name != "compensation"]
+        mean = sum(c["score"] * c["weight"] for c in others) / sum(c["weight"] for c in others)
+        self.assertAlmostEqual(cat["score"], mean, delta=0.2)
+        self.assertEqual(result["exclusions"], [])
+        self.assertIn("pay_undisclosed", codes(result["cautions"]))
+        self.assertEqual(result["recommendation"], "MAYBE")
+        self.assertTrue(any("not penalised" in line for line in result["why"]))
+        self.assertGreaterEqual(result["total"], 70)
+
+    def test_undisclosed_pay_handling_is_configurable(self):
+        text = "Competitive compensation and benefits."
+        permissive = self.comp(text, profile=profile_with(compensation={"undisclosed_recommendation": "APPLY"}))
+        self.assertEqual(permissive["recommendation"], "APPLY")
+        self.assertIn("pay_undisclosed", codes(permissive["cautions"]))
+        strict = self.comp(text, profile=profile_with(compensation={"undisclosed_recommendation": "NEEDS VERIFICATION"}))
+        self.assertEqual(strict["recommendation"], "NEEDS VERIFICATION")
+        self.assertEqual(strict["provisional"], "APPLY")
+        self.assertIn("pay_undisclosed", codes(strict["blockers"]))
+
+    def test_band_crossing_the_minimum_caps_at_maybe(self):
+        result = self.comp("Annual base salary is $150,000 to $185,000 USD.")
+        self.assertEqual(result["categories"]["compensation"]["data"]["high"], 185_000)
+        self.assertIn("pay_overlaps", codes(result["cautions"]))
+        self.assertEqual(result["recommendation"], "MAYBE")
+
+    def test_verified_base_below_minimum_is_a_hard_exclusion(self):
+        result = self.comp("Annual base salary is $140,000 to $165,000 USD.")
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertIn("pay_below_minimum", codes(result["exclusions"]))
+        self.assertLess(result["categories"]["compensation"]["score"], 30)
+
+    def test_profile_minimum_is_respected(self):
+        profile = profile_with(compensation={"minimum_base": 200_000, "target_base": 210_000, "priority_base": 220_000})
+        result = self.comp("Annual base salary is $180,000 to $195,000 USD.", profile=profile)
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertIn("pay_below_minimum", codes(result["exclusions"]))
+
+
+class DecisionTests(unittest.TestCase):
+    thresholds = candidate_profile.defaults()["thresholds"]
+
+    def test_classify_boundaries_at_69_70_71(self):
+        self.assertEqual(job_fit.classify(69, self.thresholds)[0], "SKIP")
+        self.assertEqual(job_fit.classify(70, self.thresholds)[0], "APPLY")
+        self.assertEqual(job_fit.classify(71, self.thresholds)[0], "APPLY")
+        self.assertEqual(job_fit.classify(70, self.thresholds, capped=True)[0], "MAYBE")
+        self.assertEqual(job_fit.classify(69, self.thresholds, capped=True)[0], "SKIP")
+        self.assertEqual(job_fit.classify(100, self.thresholds, technical=59)[0], "MAYBE")
+        self.assertEqual(job_fit.classify(100, self.thresholds, role=59)[0], "MAYBE")
+        strict = {**self.thresholds, "min_fit": 75}
+        self.assertEqual(job_fit.classify(74, strict)[0], "SKIP")
+        self.assertEqual(job_fit.classify(75, strict)[0], "APPLY")
+
+    def test_classify_precedence(self):
+        blocker = [{"code": "history_unverified"}]
+        self.assertEqual(job_fit.classify(95, self.thresholds, status="confirmed", exclusions=[{"code": "x"}]),
+                         ("ALREADY APPLIED", None))
+        self.assertEqual(job_fit.classify(100, self.thresholds, exclusions=[{"code": "x"}], blockers=blocker),
+                         ("SKIP", None))
+        self.assertEqual(job_fit.classify(80, self.thresholds, blockers=blocker), ("NEEDS VERIFICATION", "APPLY"))
+        self.assertEqual(job_fit.classify(80, self.thresholds, blockers=blocker, capped=True),
+                         ("NEEDS VERIFICATION", "MAYBE"))
+        self.assertEqual(job_fit.classify(60, self.thresholds, blockers=blocker), ("SKIP", None))
+        self.assertEqual(job_fit.classify(90, self.thresholds, blockers=[{"code": "description_too_short"}]),
+                         ("NEEDS VERIFICATION", None))
+
+    def test_configurable_thresholds_move_the_boundary_for_a_real_job(self):
+        total = evaluate()["total"]
+        for offset, expected in ((-1, "APPLY"), (0, "APPLY"), (1, "SKIP")):
+            limit = total + offset
+            profile = profile_with(thresholds={"min_fit": limit, "priority_fit": max(limit, 85)})
+            self.assertEqual(evaluate(profile=profile)["recommendation"], expected, offset)
+
+    def test_priority_threshold_is_configurable(self):
+        total = evaluate()["total"]
+        self.assertTrue(evaluate(profile=profile_with(thresholds={"priority_fit": total}))["priority"])
+        raised = evaluate(profile=profile_with(thresholds={"priority_fit": min(100, total + 1)}))
+        self.assertFalse(raised["priority"])
+        self.assertEqual(raised["recommendation"], "APPLY")
+
+    def test_weak_match_is_skipped(self):
+        text = ("Responsibilities:\n- Operate forklifts and manage warehouse inventory daily.\n"
+                "- Maintain shipping manifests and loading dock schedules.\nRequirements:\n"
+                "- Experience with warehouse logistics and inventory control.\n- Forklift certification.\n"
+                + BAND + "\n" + "Our retail logistics teams work in shifts. " * 6)
+        result = evaluate(make_job(title="Warehouse Operations Associate", description=text))
+        self.assertLess(result["total"], 70)
+        self.assertEqual(result["recommendation"], "SKIP")
+
+    def test_hard_exclusions_beat_a_good_score(self):
+        cases = {
+            "location": make_job(location="New York, NY (Onsite)"),
+            "closed": make_job(posting_status="closed"),
+            "relocation": make_job(description=description(BAND, "Relocation is required to our headquarters.")),
+            "pay": make_job(description=description("Annual base salary is $120,000 to $150,000 USD.")),
+        }
+        for name, job in cases.items():
+            result = evaluate(job)
+            self.assertEqual(result["recommendation"], "SKIP", name)
+            self.assertTrue(result["exclusions"], name)
+            self.assertTrue(all(item["hard"] for item in result["exclusions"]), name)
+            self.assertTrue(any(line.startswith("Exclusion:") for line in result["why"]), name)
+        good = evaluate(cases["relocation"])
+        self.assertGreaterEqual(good["total"], 70)
+        self.assertEqual(good["recommendation"], "SKIP")
+        self.assertIn("disqualifying_phrase", codes(good["exclusions"]))
+
+    def test_confirmed_prior_application_is_never_apply(self):
+        for total_boost in (make_job(), make_job(description=description(BAND, "Remote-friendly team."))):
+            total_boost["application_status"] = "confirmed"
+            total_boost["validation"] = job_validation.screen(total_boost)
+            result = evaluate(total_boost)
+            self.assertEqual(result["recommendation"], "ALREADY APPLIED")
+            self.assertNotIn(result["recommendation"], {"APPLY", "MAYBE"})
+            self.assertFalse(result["priority"])
+        job = make_job()
+        self.assertEqual(evaluate(job, application_status="confirmed")["recommendation"], "ALREADY APPLIED")
+        self.assertEqual(evaluate(make_job(application_status="confirmed"))["application_status"], "confirmed")
+
+    def test_unresolved_application_history_needs_verification(self):
+        for status in ("possible", "unknown"):
+            result = evaluate(make_job(application_status=status))
+            self.assertEqual(result["recommendation"], "NEEDS VERIFICATION", status)
+            self.assertEqual(result["provisional"], "APPLY")
+            self.assertIn("history_unverified", codes(result["blockers"]))
+            self.assertFalse(result["priority"])
+        self.assertEqual(evaluate(make_job(application_status="user_not_applied"))["recommendation"], "APPLY")
+        self.assertEqual(evaluate(make_job(), application_status="possible")["recommendation"], "NEEDS VERIFICATION")
+
+    def test_unverified_location_or_posting_needs_verification(self):
+        aggregator = make_job(source="LinkedIn", employer_posting=False, location="Dallas, TX")
+        result = evaluate(aggregator)
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertTrue({"location_unverified", "posting_unverified"} <= codes(result["blockers"]))
+        self.assertEqual(result["provisional"], "MAYBE")  # aggregator pay is unverified, which also caps at MAYBE
+
+    def test_short_description_cannot_be_scored_into_apply(self):
+        result = evaluate(make_job(description=BAND + " Senior architect needed."))
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertIn("description_too_short", codes(result["blockers"]))
+        self.assertTrue(result["categories"]["technical"]["neutral"])
+        self.assertIsNone(result["provisional"])
+
+    def test_user_flag_requires_review(self):
+        job = make_job(user_review={"flag": "wrong_location"})
+        result = evaluate(job)
+        self.assertIn("user_flagged", codes(result["blockers"]))
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+
+    def test_work_arrangement_scoring_and_cautions(self):
+        hybrid = evaluate()["categories"]["work_arrangement"]["score"]
+        onsite = evaluate(make_job(location="Dallas, Texas (Onsite)",
+                                   description=description("Annual base salary is $180,000 to $195,000 USD.")))
+        self.assertLess(onsite["categories"]["work_arrangement"]["score"], hybrid)
+        self.assertIn("onsite_selective", codes(onsite["cautions"]))
+        self.assertEqual(onsite["recommendation"], "MAYBE")
+        travel = evaluate(make_job(description=description(BAND, "This role requires travel up to 50% of the time.")))
+        self.assertIn("travel_high", codes(travel["cautions"]))
+        self.assertEqual(travel["recommendation"], "MAYBE")
+        self.assertEqual(travel["categories"]["work_arrangement"]["score"], hybrid - 25)
+
+    def test_seniority_levels(self):
+        def seniority(title, text=None):
+            return evaluate(make_job(title=title, **({"description": text} if text else {})))["categories"]["seniority"]
+
+        self.assertEqual(seniority("Principal Solutions Architect")["score"], 100)
+        self.assertEqual(seniority("Senior Data Engineer")["score"], 100)
+        self.assertGreaterEqual(seniority("Solutions Architect")["score"], 70)
+        self.assertLess(seniority("Solutions Architect")["score"], 100)
+        self.assertTrue(seniority("Solutions Architect")["assumptions"])
+        self.assertLess(seniority("Junior Data Engineer")["score"], 30)
+        self.assertLess(seniority("Director of Engineering")["score"], seniority("Senior Data Engineer")["score"] - 40)
+        managing = seniority("Principal Architect", description() + "You will manage a team of 6 direct reports.")
+        self.assertLess(managing["score"], 100)
+        self.assertTrue(managing["gaps"])
+
+
+class DuplicateTests(unittest.TestCase):
+    def pair(self, **other):
+        first = make_job(job_key="gh-1", url="https://job-boards.greenhouse.io/databricks/jobs/1")
+        second = make_job(job_key="lever-1", url="https://jobs.lever.co/databricks/1", source="Lever: databricks",
+                          **other)
+        return first, second
+
+    def test_cross_source_duplicates_are_flagged_and_not_both_recommended(self):
+        first, second = self.pair(description=description() + "Apply today.")
+        one = evaluate(first, other_jobs=[second])
+        two = evaluate(second, other_jobs=[first])
+        self.assertEqual(one["duplicates"], ["lever-1"])
+        self.assertEqual(two["duplicates"], ["gh-1"])
+        recommended = [r["recommendation"] for r in (one, two) if r["recommendation"] in {"APPLY", "MAYBE"}]
+        self.assertEqual(len(recommended), 1)
+        loser = one if one["recommendation"] == "NEEDS VERIFICATION" else two
+        self.assertIn("potential_duplicate", codes(loser["blockers"]))
+        self.assertEqual(loser["duplicate_details"][0]["match"], "same_posting")
+        self.assertTrue(loser["duplicate_details"][0]["primary"])
+        self.assertEqual(loser["provisional"], "APPLY")
+        winner = two if loser is one else one
+        self.assertFalse(winner["duplicate_details"][0]["primary"])
+        self.assertTrue(any("preferred over its duplicates" in line for line in winner["why"]))
+
+    def test_employer_posting_beats_aggregator_copy(self):
+        employer = make_job(job_key="gh-1")
+        aggregator = make_job(job_key="li-1", url="https://linkedin.example/1", source="LinkedIn",
+                              employer_posting=False)
+        self.assertEqual(evaluate(aggregator, other_jobs=[employer])["recommendation"], "NEEDS VERIFICATION")
+        self.assertEqual(evaluate(employer, other_jobs=[aggregator])["recommendation"], "APPLY")
+
+    def test_different_location_or_company_is_not_a_duplicate(self):
+        job = make_job()
+        other_place = make_job(job_key="x", url="https://x/other", location="Austin, Texas (Hybrid)",
+                               description="Totally different text about welding. " * 12 + BAND)
+        other_company = make_job(job_key="y", url="https://y/other", company="Snowflake")
+        self.assertEqual(evaluate(job, other_jobs=[other_place, other_company])["duplicates"], [])
+        self.assertEqual(job_fit.find_duplicates(job, [job]), [])
+
+    def test_company_suffixes_titles_and_remote_variants_normalise(self):
+        job = make_job(company="Acme, Inc.", title="Sr. Solutions Architect (Remote)", location="Remote - US")
+        twin = make_job(job_key="t", url="https://t/1", company="ACME", title="Senior Solutions Architect",
+                        location="United States (Remote)")
+        self.assertEqual([kind for _, kind in job_fit.find_duplicates(job, [twin])], ["same_posting"])
+
+    def test_near_identical_descriptions_match_across_titles(self):
+        job = make_job()
+        copy_ = make_job(job_key="c", url="https://c/1", title="Principal Solution Architect, Data")
+        self.assertEqual([kind for _, kind in job_fit.find_duplicates(job, [copy_])], ["similar_description"])
+
+    def test_same_requisition_is_a_confirmed_duplicate(self):
+        first, second = self.pair(requisition_id="REQ-9", location="Remote (Texas)")
+        first["requisition_id"] = "REQ-9"
+        second["description"] += "Short extra line."
+        one, two = evaluate(first, other_jobs=[second]), evaluate(second, other_jobs=[first])
+        skipped = [r for r in (one, two) if r["recommendation"] == "SKIP"]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("confirmed_duplicate", codes(skipped[0]["exclusions"]))
+
+    def test_duplicate_of_an_applied_requisition_is_already_applied(self):
+        applied = make_job(job_key="old", url="https://old/1", requisition_id="REQ-7", application_status="confirmed")
+        fresh = make_job(job_key="new", url="https://new/1", requisition_id="REQ-7", source="Lever: databricks")
+        self.assertEqual(evaluate(fresh, other_jobs=[applied])["recommendation"], "ALREADY APPLIED")
+        near = make_job(job_key="near", url="https://near/1", title="Principal Solution Architect, Data")
+        result = evaluate(near, other_jobs=[applied])
+        self.assertIn("duplicate_of_applied", codes(result["blockers"]))
+        self.assertNotEqual(result["recommendation"], "APPLY")
+
+    def test_refresh_duplicates_updates_only_duplicate_groups(self):
+        first, second = self.pair()
+        loner = make_job(job_key="solo", url="https://solo/1", company="Snowflake")
+        jobs = [first, second, loner]
+        for job in jobs:
+            job["fit"] = evaluate(job)
+        self.assertEqual([job["fit"]["recommendation"] for job in jobs], ["APPLY"] * 3)
+        untouched = loner["fit"]
+        changed = job_fit.refresh_duplicates(jobs, candidate_profile.defaults(), CORPUS)
+        self.assertEqual(changed, 2)
+        self.assertIs(loner["fit"], untouched)
+        self.assertEqual(sorted(job["recommendation"] for job in jobs[:2]), ["APPLY", "NEEDS VERIFICATION"])
+
+
+class AvailabilityAndSummaryTests(unittest.TestCase):
+    def test_missing_corpus_needs_verification_instead_of_crashing(self):
+        for corpus in ([], None, [{"text": "tiny", "source": "x", "kind": "resume"}]):
+            result = job_fit.evaluate(make_job(), None, corpus)
+            self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+            self.assertFalse(result["available"])
+            self.assertIsNone(result["total"])
+            self.assertIn("fit_unavailable", codes(result["blockers"]))
+            json.dumps(result)
+        self.assertEqual(job_fit.evaluate(make_job(), None, [], application_status="confirmed")["recommendation"],
+                         "ALREADY APPLIED")
+        self.assertEqual(job_fit.unavailable("reason")["why"][0], "NEEDS VERIFICATION: fit could not be scored. reason")
+
+    def test_headings_are_not_cited_as_evidence(self):
+        corpus = [{"text": "JANE EXAMPLE SENIOR ARCHITECT", "source": "a.docx", "kind": "heading"}]
+        self.assertFalse(job_fit.evaluate(make_job(), None, corpus)["available"])
+
+    def test_summarize_counts_recommendations(self):
+        jobs = [{"fit": evaluate()}, {"fit": evaluate(make_job(application_status="confirmed"))},
+                {"fit": evaluate(make_job(application_status="unknown"))},
+                {"fit": evaluate(make_job(posting_status="closed"))}, {"fit": evaluate(make_job(
+                    description=description("Competitive pay.")))},
+                {"fit": job_fit.unavailable("no corpus")}, {}, {"fit": None}]
+        counts = job_fit.summarize(jobs)
+        self.assertEqual(counts["total"], 8)
+        self.assertEqual((counts["apply"], counts["maybe"], counts["skip"]), (1, 1, 1))
+        self.assertEqual((counts["already_applied"], counts["needs_verification"]), (1, 2))
+        self.assertEqual(counts["unavailable"], 3)
+        self.assertEqual(counts["priority"], int(jobs[0]["fit"]["priority"]))
+        self.assertEqual(counts["at_or_above_min_fit"], sum(1 for j in jobs if j.get("fit") and j["fit"]["total"] is not None
+                                                            and j["fit"]["total"] >= 70))
+        self.assertEqual(job_fit.summarize([])["total"], 0)
+
+
+class CalibrationTests(unittest.TestCase):
+    @staticmethod
+    def row(label, key, **scores):
+        scores = scores or {"role": 90, "compensation": 90, "seniority": 90, "technical": 90}
+        return {"job_key": key, "user_label": label, "fit_total": 82,
+                "fit_categories": {name: {"score": score} for name, score in scores.items()}}
+
+    def test_proposal_is_bounded_conservative_and_never_applied(self):
+        profile = candidate_profile.defaults()
+        rows = [self.row("comp_low", f"c{n}") for n in range(40)] + [self.row("too_coding", f"t{n}") for n in range(40)]
+        before = copy.deepcopy((profile, rows))
+        proposal = job_fit.calibrate(rows, profile)
+        self.assertEqual((profile, rows), before)
+        self.assertFalse(proposal["applied"])
+        current, proposed = proposal["current_weights"], proposal["proposed_weights"]
+        self.assertEqual(sum(proposed.values()), 100)
+        self.assertEqual(current, candidate_profile.DEFAULT_WEIGHTS)
+        self.assertLessEqual(sum(max(0, proposed[n] - current[n]) for n in current), 3.0 + 1e-6)
+        self.assertLessEqual(proposed["role"] - current["role"], 2.0 + 1e-6)
+        self.assertLessEqual(proposed["compensation"] - current["compensation"], 2.0 + 1e-6)
+        self.assertGreater(proposed["role"], current["role"])
+        self.assertGreater(proposed["compensation"], current["compensation"])
+        for name, value in proposed.items():
+            self.assertGreaterEqual(value, max(1.0, 0.5 * candidate_profile.DEFAULT_WEIGHTS[name]) - 1e-6)
+            self.assertLessEqual(value, 2 * candidate_profile.DEFAULT_WEIGHTS[name] + 1e-6)
+        self.assertEqual(proposal["proposed_profile"]["weights"], proposed)
+        self.assertEqual(candidate_profile.validate(proposal["proposed_profile"]), proposal["proposed_profile"])
+        self.assertEqual(profile["weights"], candidate_profile.DEFAULT_WEIGHTS)
+        change = {item["path"]: item for item in proposal["profile_changes"]}["role_style.architecture_vs_coding"]
+        self.assertEqual(change["from"], 80)
+        self.assertTrue(80 < change["to"] <= 85)
+        json.dumps(proposal)
+
+    def test_repeated_proposals_stay_within_bounds(self):
+        profile = candidate_profile.defaults()
+        rows = [self.row("comp_low", f"c{n}") for n in range(50)]
+        for _ in range(12):
+            proposal = job_fit.calibrate(rows, profile)
+            profile = proposal["proposed_profile"]
+        self.assertLessEqual(profile["weights"]["compensation"], 2 * candidate_profile.DEFAULT_WEIGHTS["compensation"])
+        self.assertAlmostEqual(sum(profile["weights"].values()), 100, delta=0.05)
+        self.assertTrue(all(value >= 1 for value in profile["weights"].values()))
+
+    def test_needs_corroboration_and_accurate_rows_offset_complaints(self):
+        few = job_fit.calibrate([self.row("comp_low", "a"), self.row("comp_low", "b")])
+        self.assertEqual(few["changes"], [])
+        self.assertEqual(few["proposed_weights"], few["current_weights"])
+        self.assertTrue(any("No change proposed" in note for note in few["notes"]))
+        rows = [self.row("not_senior", f"n{n}") for n in range(3)] + [self.row("accurate", f"a{n}") for n in range(3)]
+        self.assertEqual(job_fit.calibrate(rows)["changes"], [])
+        self.assertEqual(job_fit.calibrate(rows)["rows_used"], 6)
+
+    def test_rows_that_were_not_generous_or_are_malformed_are_ignored(self):
+        rows = [self.row("comp_low", f"low{n}", compensation=20) for n in range(5)]
+        rows += [{"job_key": "odd", "user_label": "unheard_of"}, "garbage", None, {"user_label": "too_coding"}]
+        proposal = job_fit.calibrate(rows)
+        self.assertEqual(proposal["changes"], [])
+        reasons = {item["reason"] for item in proposal["ignored"]}
+        self.assertTrue(any("not generous" in reason for reason in reasons))
+        self.assertTrue(any("unsupported" in reason for reason in reasons))
+        self.assertEqual(len(proposal["ignored"]), 8)
+
+    def test_numeric_category_scores_and_empty_input_are_supported(self):
+        rows = [{"job_key": f"s{n}", "user_label": "not_senior", "fit_total": 80, "fit_categories": {"seniority": 95}}
+                for n in range(4)]
+        proposal = job_fit.calibrate(rows)
+        self.assertGreater(proposal["proposed_weights"]["seniority"], proposal["current_weights"]["seniority"])
+        self.assertEqual(job_fit.calibrate([])["changes"], [])
+        self.assertEqual(job_fit.calibrate(None)["changes"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

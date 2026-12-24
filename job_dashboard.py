@@ -25,19 +25,31 @@ import zipfile
 from zoneinfo import ZoneInfo
 
 import applied_jobs
+import application_lifecycle as lifecycle
 import ats_preflight
+import candidate_profile
+import career_analytics
 import chat_agent
 import dashboard_auth
+import feedback_loop
 import gmail_reader
 import job_product
 import job_recheck
+import lifecycle_sync
+import local_inference
 import market_intel
+import northstar_db
+import northstar_panels
 import northstar_ui
 import report_email
 import resume_brief
+import resume_engine
+import source_watermarks
 
 ROOT = Path(__file__).resolve().parent
 SESSION_DB = ROOT / "dashboard-sessions.sqlite3"
+NORTHSTAR_DB = northstar_db.DATABASE
+PROFILE_PATH = candidate_profile.PATH
 HOST = "127.0.0.1"
 PORT = 8765
 KEEPALIVE = ROOT / "dashboard-keepalive.lock"
@@ -45,6 +57,10 @@ CYCLE_STATUS = ROOT / "cycle-status.json"
 RESUME_DIRECTORY = ROOT / "resumes"
 WATCHLIST = ROOT / "watchlist.json"
 MAX_RESUME_UPLOAD = 10 * 1024 * 1024
+MAX_PROFILE_POST = 64 * 1024
+MAX_LIFECYCLE_POST = 8 * 1024
+USER_DETAIL_FIELDS = ("notes", "recruiter_name", "recruiter_email", "recruiter_notes", "outcome")
+LOCAL_ZONE = ZoneInfo("America/Chicago")
 EMAIL_REVIEW_SECONDS = 600
 RESUME_IMPORTS = {
     "approved-template": ("approved-govcio-template.docx", "Approved GovCIO formatting standard"),
@@ -163,9 +179,71 @@ def update_watchlist(latest, key, saved, path):
         gmail_reader.write_private_json(path, items)
 
 
-def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watchlist=None):
+def render_resume_versions(key, versions):
+    """Generated résumé versions for one posting, with download and comparison links."""
+    shell = '<div class="resume-versions" data-job="' + escape(key) + '" aria-live="polite">'
+    if not versions:
+        return shell + "</div>"
+    rows = []
+    for row in versions:
+        query = f"job_key={quote(key, safe='')}&amp;version={row['version']}"
+        status = {"ready_for_review": "Two pages verified", "unvalidated": "Page count not verified",
+                  "failed_validation": "Failed validation"}.get(row["status"], row["status"])
+        files = (f'<a href="/resume-file?{query}&amp;kind=docx">Word</a>'
+                 + (f' · <a href="/resume-file?{query}&amp;kind=pdf">PDF preview</a>' if row.get("pdf_path") else "")
+                 + f' · <a href="/resume-compare?{query}">Compare with master</a>')
+        rows.append(f'<li>v{row["version"]} · {escape(row["track"])} · {escape(status)} · '
+                    f'{escape(local_time(row["created_at"]))} · {files}</li>')
+    return (shell + '<details><summary>Generated résumés (' + str(len(versions)) + ')</summary>'
+            '<p class="muted">Review before use. Generating a résumé never marks a job as applied.</p><ul>'
+            + "".join(rows) + "</ul></details></div>")
+
+
+def render_resume_compare(audit, record):
+    """Side-by-side master versus tailored text from the saved audit record."""
+    esc = escape
+    rows = []
+    for item in resume_engine.side_by_side(audit):
+        if not item["changed"]:
+            continue
+        rows.append(f'<tr><th scope="row">{esc(item["slot"])}</th><td>{esc(item["master"])}</td>'
+                    f'<td class="changed">{esc(item["tailored"])}<small>Source: {esc(item["source"])}</small></td></tr>')
+    checks = audit.get("checks", {})
+    names = {"formatting_identical": "Word formatting identical to the master",
+             "invariant_text_identical": "Name, employers, titles, dates and education unchanged",
+             "every_claim_in_supplied_resumes": "Every changed line exists in your supplied résumés",
+             "no_divider_lines": "No divider lines", "exactly_two_pages": "Exactly two pages (rendered)"}
+    check_rows = "".join(f'<li>{"✔" if checks.get(key) else "✖"} {esc(label)}</li>' for key, label in names.items())
+    coverage = audit.get("coverage", {})
+    job = audit.get("job", {})
+    problems = "".join(f"<li>{esc(item)}</li>" for item in audit.get("problems", []))
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Résumé comparison</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{{font:15px/1.5 system-ui,sans-serif;margin:24px auto;max-width:1100px;padding:0 16px;color:#1b1f24;background:#fff}}
+table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #c9d1d9;padding:8px;vertical-align:top;text-align:left}}
+td.changed{{background:#e6f4ea}}small{{display:block;color:#57606a}}.muted{{color:#57606a}}.warn{{color:#9a4b00}}
+@media (prefers-color-scheme:dark){{body{{background:#0d1117;color:#e6edf3}}th,td{{border-color:#30363d}}
+td.changed{{background:#12351f}}small,.muted{{color:#9aa4af}}a{{color:#79c0ff}}}}</style></head><body>
+<h1>{esc(job.get("title"))} · {esc(job.get("company"))}</h1>
+<p class="muted">Version {esc(record.get("version"))} · track: {esc(audit.get("track"))} · master: {esc(audit.get("master", {}).get("file"))}
+· requisition {esc(job.get("job_key"))}. Not applied. Review before use.</p>
+<p class="warn">{esc(audit.get("headline_note"))}</p>
+<h2>Checks</h2><ul>{check_rows}</ul>{f'<h2>Problems</h2><ul>{problems}</ul>' if problems else ''}
+<h2>Posting terms</h2><ul><li>On the résumé: {esc(", ".join(coverage.get("in_resume", [])) or "none recognized")}</li>
+<li>In your career history but not on this résumé: {esc(", ".join(coverage.get("in_career_history_not_on_resume", [])) or "none")}</li>
+<li>Not evidenced anywhere in your supplied résumés (never added): {esc(", ".join(coverage.get("not_evidenced", [])) or "none")}</li></ul>
+<h2>Changed text</h2>{'<table><thead><tr><th>Slot</th><th>Master</th><th>Tailored</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table>' if rows else '<p>No text differs from the master.</p>'}
+<p><a href="/">Back to Northstar</a></p></body></html>"""
+
+
+def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watchlist=None, resume_state=None,
+           extras=None):
     cycle = cycle or {}
     watchlist = watchlist or {}
+    resume_state = resume_state or {}
+    extras = extras or {}
+    master_state = resume_state.get("masters", {})
+    resume_versions = resume_state.get("versions", {})
     esc = escape
     counts = report["counts"]
     sources = "".join(
@@ -212,10 +290,19 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
     imported = []
     for slot, (filename, label) in RESUME_IMPORTS.items():
         present = (RESUME_DIRECTORY / filename).is_file()
+        state = master_state.get(slot) or ("AVAILABLE" if present else "NEEDED")
+        pill = {"AVAILABLE": ("succeeded", "AVAILABLE"), "DERIVED": ("deferred", "DERIVED · REVIEW"),
+                "NEEDED": ("deferred", "NEEDED")}.get(state, ("deferred", "NEEDED"))
+        note = ""
+        if state == "DERIVED" and slot == "approved-template":
+            note = ('<p class="muted">No original GovCIO file was supplied. The format shown here was measured from '
+                    'your example résumés. Upload the original to replace it.</p>')
+        elif state == "DERIVED":
+            note = ('<p class="muted">Built from your supplied résumés; text copied verbatim, not independently '
+                    'verified. Review it, then replace or approve it.</p>')
         imported.append(
             f'<article class="resume-compare"><h4>{esc(label)}</h4>'
-            f'<p>Status: <span class="pill {"succeeded" if present else "deferred"}">'
-            f'{"AVAILABLE" if present else "NEEDED"}</span></p>'
+            f'<p>Status: <span class="pill {pill[0]}">{pill[1]}</span></p>{note}'
             f'<form class="resume-upload" data-slot="{esc(slot)}" data-replace="{"true" if present else "false"}">'
             f'<input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" '
             f'aria-label="Select {esc(label)}" required>'
@@ -306,16 +393,19 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'data-search="{esc(" ".join([job["title"], job["company"], job["location"], key, *job.get("recognized_keywords", [])]))}">'
             f'<summary><span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
             f'<span class="row-pay"><strong>{esc(pay_label)}{" base" if "low" in pay else ""}</strong><small>{esc(label)}'
-            f'{" · New" if job.get("new_since_previous_run") else ""}</small></span></summary>'
+            f'{" · New" if job.get("new_since_previous_run") else ""}</small>{northstar_panels.fit_badge(job)}</span></summary>'
             '<div class="job-evidence">'
             f'<p class="muted">{esc(job["location"])} · {esc(job["source"])} · {esc(key)}</p>'
-            f'{render_screening(job)}'
+            f'{northstar_panels.render_fit(job)}{render_screening(job)}'
             f'<div class="toolbar">{link}'
             f'<button type="button" class="button use-chat" data-job="{esc(key)}">Review in chat</button>'
             f'<button type="button" class="button watch-job" data-key="{esc(key)}" '
             f'data-save="{"false" if key in watchlist else "true"}">'
             f'{"Remove from watchlist" if key in watchlist else "Save to watchlist"}</button>'
-            f'<a class="button" href="/resume-brief?id={quote(key, safe="")}">Résumé brief</a></div>'
+            f'<a class="button" href="/resume-brief?id={quote(key, safe="")}">Résumé brief</a>'
+            f'<button type="button" class="button generate-resume" data-job="{esc(key)}">Generate tailored résumé</button></div>'
+            f'{render_resume_versions(key, resume_versions.get(key, []))}'
+            f'{northstar_panels.lifecycle_shell(key)}'
             f'<details><summary>Compare résumé evidence for this posting</summary>'
             f'<p class="muted">Literal text matches only; not a fit score or proof of experience.</p>'
             f'{resume_comparisons[key]}</details>'
@@ -348,20 +438,27 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
                     f'rel="noopener noreferrer">{esc(citation.get("title"))} · '
                     f'{esc(citation.get("company"))}</a></p>'
                 )
+    fit_counts = counts.get("fit") or {}
+    fit_line = (f"Fit recommendations: {fit_counts.get('apply', 0)} APPLY · {fit_counts.get('maybe', 0)} MAYBE · "
+                f"{fit_counts.get('needs_verification', 0)} need verification · {fit_counts.get('skip', 0)} SKIP · "
+                f"{fit_counts.get('already_applied', 0)} already applied." if fit_counts else "")
     report_link = '<a href="/report">Download readable search report</a>'
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light"><title>Northstar — Search desk</title>
-<style>{northstar_ui.DASHBOARD_STYLE}</style></head><body><div class="shell">
+<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}</style></head><body><div class="shell">
 <aside class="sidebar" aria-label="Northstar workspace">
 <a class="brand" href="#jobs"><span class="brand-mark" aria-hidden="true"></span><span class="brand-text">Northstar<small>Career workspace</small></span></a>
 <nav class="nav" aria-label="Workspace">
 <div class="nav-label">Workspace</div>
 <a href="#jobs"><span class="nav-icon" aria-hidden="true">⌂</span>Search desk</a>
+<a href="#pipeline"><span class="nav-icon" aria-hidden="true">▦</span>Pipeline</a>
 <a href="#watchlist"><span class="nav-icon" aria-hidden="true">◇</span>Watchlist<span class="nav-count">{len(watchlist)}</span></a>
 <a href="#chat"><span class="nav-icon" aria-hidden="true">⌁</span>Chat &amp; corrections</a>
 <a href="#resume-lab"><span class="nav-icon" aria-hidden="true">▤</span>Résumé studio</a>
+<a href="#profile"><span class="nav-icon" aria-hidden="true">☰</span>Profile</a>
 <div class="nav-label">Intelligence</div>
+<a href="#analytics"><span class="nav-icon" aria-hidden="true">◔</span>Analytics</a>
 <a href="#market-ats"><span class="nav-icon" aria-hidden="true">↗</span>Market &amp; ATS</a>
 <a href="#agents"><span class="nav-icon" aria-hidden="true">◎</span>Agents</a>
 <a href="#coverage"><span class="nav-icon" aria-hidden="true">≡</span>Sources</a>
@@ -393,7 +490,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <div class="distribution-track" role="img" aria-label="{len(cards['shortlist'])} shortlisted, {len(cards['needs_review'])} need verification, {len(cards['excluded'])} screened out">
 {''.join(f'<span class="distribution-segment {lane}" style="flex:{len(cards[lane])}"></span>' for lane in ("shortlist","needs_review","excluded") if cards[lane])}
 </div></div>
-<p class="evidence-note">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review.</p></section>
+<p class="evidence-note">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review. Open a posting for its explainable fit score and the checks still open. {esc(fit_line)}</p></section>
 <section id="jobs" class="section"><div class="toolbar"><h2>Employer postings</h2>{report_link}</div>
 <div class="filters" hidden>
 <label>Find a role, employer or skill<input id="job-query" type="search" placeholder="Title, company, location, skill or requisition"></label>
@@ -407,10 +504,13 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <details class="alert-group"><summary>Unverified alert links ({len(alert_cards)})</summary>
 <p class="muted">From Gmail, not direct LinkedIn or Indeed job-board results.</p>
 {''.join(alert_cards) or '<p>No extracted job-alert links are available.</p>'}</details></section>
+{extras.get("pipeline") or northstar_panels.render_pipeline([], {})}
 <section id="watchlist" class="section"><h2>Watchlist</h2>
 <p class="lead">Saved postings stay here even if a later search doesn't find them.</p>
 <p id="watch-result" role="status"></p>{f'<ul>{''.join(saved_rows)}</ul>' if saved_rows else '<p>No saved postings yet.</p>'}</section>
 <section id="agents" class="section"><h2>Agent operations</h2><p class="lead">The scheduled cadence is three times daily: 8 AM, noon and 5 PM Central. The Run search cycle action uses the same guarded workflow.</p>
+{extras.get("operations", "")}
+<h3>Live service status</h3>
 <p id="agent-live-status" class="lead" aria-live="polite">Loading live service status…</p>
 <div class="grid" id="agent-grid">{agent_cards or '<p>No cycle status has been recorded yet.</p>'}</div>
 <div class="card"><strong>Local model queue:</strong> {esc(model.get("completed", 0))} reviewed · {esc(model.get("reused", 0))} reused · {esc(model.get("remaining", 0))} still queued.
@@ -418,8 +518,10 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <section id="coverage" class="section"><h2>Search coverage</h2><div class="panel"><h3>Job families in retrieved postings</h3><ul>{families or "<li>Not available in this saved run.</li>"}</ul>
 <details><summary>Source health and known limits</summary><ul>{sources}</ul><ul>{warnings}</ul></details></div></section>
 {public_intel}
-<section id="resume-lab" class="section"><h2>Résumé studio</h2><div class="notice"><strong>Supplied examples are not verified master résumés.</strong>
-Each job has a downloadable tailoring brief based on the posting and your supplied evidence. Word résumés are blocked until the four master documents and approved GovCIO format can be verified. Files stay on this mini PC. Keyword evidence is not a fit score.</div>
+{extras.get("analytics") or northstar_panels.render_analytics(None)}
+{northstar_panels.profile_section()}
+<section id="resume-lab" class="section"><h2>Résumé studio</h2><div class="notice"><strong>Masters are derived from your supplied résumés, not independently verified.</strong>
+Every sentence in a generated résumé is copied from your own résumés; nothing new is written. Each tailored Word file keeps the master's exact formatting, is rendered to confirm two pages, and is saved with an audit record. Generating a résumé never marks a job as applied. Files stay on this mini PC. Keyword evidence is not a fit score.</div>
 <div class="grid">{''.join(imported)}</div>
 <details><summary>Local ATS layout preflight</summary>
 <p class="muted">Checks DOCX text and layout locally; never uploads a file to a vendor. This is not a parser simulation, a fit score, or a rendered page-count check.</p>
@@ -537,7 +639,18 @@ reviewForm.addEventListener('submit',async e=>{{
     out.append(link);out.className='success';
   }}catch(x){{out.textContent=x.message;out.className='error';}}finally{{button.disabled=false;}}
 }});
+document.querySelectorAll('.generate-resume').forEach(button=>button.addEventListener('click',async()=>{{
+  const holder=button.closest('.job-evidence').querySelector('.resume-versions');
+  button.disabled=true;const original=button.textContent;button.textContent='Generating and rendering…';
+  const note=document.createElement('p');note.setAttribute('role','status');holder.prepend(note);
+  try{{
+    const d=await postJSON('/api/resume-generate',{{job_key:button.dataset.job}});
+    if(d.status==='ready_for_review'||d.status==='unvalidated'){{note.textContent=d.message+' Reloading…';note.className='success';setTimeout(()=>{{location.hash='jobs';location.reload();}},900);}}
+    else{{note.textContent=d.message;note.className='error';}}
+  }}catch(x){{note.textContent=x.message;note.className='error';}}finally{{button.disabled=false;button.textContent=original;}}
+}}));
 document.querySelectorAll('.resume-upload').forEach(form=>form.addEventListener('submit',async e=>{{e.preventDefault();const file=form.querySelector('input[type=file]').files[0];const out=form.querySelector('.upload-result');if(!file)return;out.textContent='Validating local DOCX…';try{{const replace=form.dataset.replace==='true';if(replace&&!window.confirm('Replace this mini-PC source document with the selected file?')){{out.textContent='Not changed.';return;}}const headers={{'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}};if(replace)headers['X-Resume-Replace']='1';const r=await fetch('/api/resumes/'+encodeURIComponent(form.dataset.slot),{{method:'POST',headers,body:file}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Document import failed.');out.textContent=d.message;out.className='upload-result success';setTimeout(()=>window.location.reload(),900);}}catch(x){{out.textContent=x.message;out.className='upload-result error';}}}}));
+{northstar_panels.SCRIPT}
 </script></body></html>"""
 
 
@@ -660,6 +773,159 @@ def import_resume_docx(slot, data, replace=False):
     return filename
 
 
+def confirmed_application_keys():
+    """Requisitions you have confirmed as applied, from the ledger and your 'I already applied' reviews."""
+    ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+    reviews = applied_jobs.read_json(job_product.REVIEWS, {})
+    return applied_jobs.recorded_keys(ledger) | {
+        key for key, review in reviews.items() if isinstance(review, dict) and review.get("application") == "confirmed"}
+
+
+def saved_job(latest, key):
+    with latest.open(encoding="utf-8") as stream:
+        job = next((row for row in json.load(stream)["jobs"] if row.get("job_key") == key), None)
+    if job is None:
+        raise LookupError("That posting is not in the latest saved search.")
+    return job
+
+
+def application_payload(key, latest, db=None, message=""):
+    if not isinstance(key, str) or not key:
+        raise ValueError("Select one posting.")
+    db = db or NORTHSTAR_DB
+    if lifecycle.get_application(db, key) is None:
+        lifecycle_sync.ensure_tracked(saved_job(latest, key), db)
+    allowed, reason = lifecycle.can_apply(db, key, confirmed_application_keys())
+    return {
+        "application": lifecycle.get_application(db, key), "history": lifecycle.history(db, key),
+        "feedback": lifecycle.feedback_history(db, key, limit=20),
+        "can_apply": {"allowed": allowed, "reason": reason}, "message": message,
+        "labels": {"feedback": list(lifecycle.FEEDBACK_LABELS), "interview_kinds": list(lifecycle.INTERVIEW_KINDS)},
+    }
+
+
+def date_only(value):
+    if value in (None, ""):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+    except (TypeError, ValueError):
+        raise ValueError("Choose a valid date.") from None
+
+
+def local_datetime(value):
+    try:
+        moment = datetime.fromisoformat(value.strip())
+    except (AttributeError, ValueError):
+        raise ValueError("Choose the interview date and time.") from None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=LOCAL_ZONE)).isoformat()
+
+
+def apply_lifecycle_action(data, latest, db=None):
+    """Run one explicit user action from the application panel and return the refreshed state."""
+    if not isinstance(data, dict):
+        raise ValueError("Expected one lifecycle action.")
+    db = db or NORTHSTAR_DB
+    key, action = data.get("job_key"), data.get("action")
+    current = application_payload(key, latest, db)
+    note = data.get("reason") if isinstance(data.get("reason"), str) else ""
+    message = ""
+    if action == "applied":
+        if not current["can_apply"]["allowed"]:
+            raise lifecycle.TransitionNotAllowed(current["can_apply"]["reason"])
+        occurred = date_only(data.get("date"))
+        warning = ""
+        try:
+            job_recheck.update_job(key, "applied", note.strip()[:600], latest=latest)
+        except ValueError as exc:
+            warning = f" Screening could not mark this posting itself: {exc}"
+        lifecycle_sync.record_applied(key, reason=note or "You confirmed that you applied.", occurred_at=occurred, db=db)
+        message = "Recorded as applied. Northstar will not recommend this requisition again." + warning
+    elif action == "status":
+        status = data.get("status")
+        if status == "Applied":
+            raise ValueError("Use “I applied to this job” to record an application.")
+        lifecycle.set_status(db, key, status, actor="user", source="dashboard", reason=note,
+                             occurred_at=date_only(data.get("date")))
+        message = f"Status is now {status}."
+    elif action == "update":
+        fields = data.get("fields")
+        if not isinstance(fields, dict) or not fields or set(fields) - set(USER_DETAIL_FIELDS):
+            raise ValueError("Only notes, recruiter details and the outcome can be edited here.")
+        lifecycle.update_application(db, key, **fields)
+        message = "Details saved."
+    elif action == "add_interview":
+        lifecycle.add_interview(db, key, local_datetime(data.get("scheduled_for")), data.get("kind", "other"),
+                                data.get("note", ""))
+        message = "Interview recorded."
+    elif action == "cancel_interview":
+        if not any(item["id"] == data.get("interview_id") for item in current["application"]["interviews"]):
+            raise LookupError("That interview does not belong to this posting.")
+        lifecycle.cancel_interview(db, data["interview_id"])
+        message = "Interview cancelled; it stays in the record."
+    elif action == "feedback":
+        lifecycle.add_feedback(db, key, data.get("label"), data.get("note", ""), actor="user", source="dashboard")
+        message = "Feedback recorded for scoring calibration."
+    else:
+        raise ValueError("Choose a supported application action.")
+    return application_payload(key, latest, db, message)
+
+
+def profile_payload(path=None):
+    profile = candidate_profile.load(path or PROFILE_PATH)
+    return {"profile": profile, "fields": candidate_profile.describe(),
+            "fingerprint": candidate_profile.fingerprint(profile)}
+
+
+def rescore_saved_postings(latest):
+    try:
+        report = job_product.rescreen_saved(latest=latest)
+        return f" {len(report.get('jobs', []))} saved postings were re-scored."
+    except FileNotFoundError:
+        return ""
+    except RuntimeError:
+        return " A search is running, so the saved postings will be re-scored by the next cycle."
+
+
+def save_profile(data, latest, path=None):
+    profile = data.get("profile") if isinstance(data, dict) else None
+    clean = candidate_profile.save(profile, path or PROFILE_PATH)
+    return {"message": "Profile saved." + rescore_saved_postings(latest),
+            "fingerprint": candidate_profile.fingerprint(clean)}
+
+
+def panel_extras(report, db=None):
+    """Server-rendered operations, pipeline and analytics; each panel degrades on its own."""
+    db = db or NORTHSTAR_DB
+    guarded = (OSError, sqlite3.Error, ValueError, RuntimeError, KeyError, TypeError)
+    extras = {}
+    operations = source_watermarks.guarded(source_watermarks.operations_summary, db=db,
+                                           default={"unavailable": True})
+    try:
+        health = local_inference.health(db)
+    except guarded as exc:
+        print(f"Inference health unavailable: {type(exc).__name__}", file=sys.stderr)
+        health = None
+    extras["operations"] = northstar_panels.render_operations(operations, health)
+    try:
+        extras["pipeline"] = northstar_panels.render_pipeline(
+            lifecycle.list_applications(db, limit=500), career_analytics.funnel(db))
+    except guarded as exc:
+        print(f"Pipeline unavailable: {type(exc).__name__}", file=sys.stderr)
+        extras["pipeline"] = northstar_panels.render_pipeline([], {})
+    try:
+        proposal = feedback_loop.proposal(db)
+    except guarded:
+        proposal = None
+    try:
+        extras["analytics"] = northstar_panels.render_analytics(
+            career_analytics.career_analytics(db, jobs_report=report), proposal)
+    except guarded as exc:
+        print(f"Analytics unavailable: {type(exc).__name__}", file=sys.stderr)
+        extras["analytics"] = northstar_panels.render_analytics(None)
+    return extras
+
+
 def handler_for(sessions, latest=job_product.LATEST):
     csrf_token = secrets.token_urlsafe(32)
     used_email_reviews = {}
@@ -677,7 +943,7 @@ def handler_for(sessions, latest=job_product.LATEST):
             pass
 
         def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce=""):
-            data = body.encode("utf-8")
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
@@ -824,6 +1090,8 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
             except ValueError:
                 length = -1
             limit = (MAX_RESUME_UPLOAD if path.startswith("/api/resumes/") else
+                     MAX_PROFILE_POST if path == "/api/profile" else
+                     MAX_LIFECYCLE_POST if path == "/api/lifecycle" else
                      256 if path == "/api/session" else 4096)
             if not 0 <= length <= limit:
                 self.respond_json(413, {"error": "Request size is invalid."})
@@ -887,12 +1155,33 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     if not job:
                         self.respond(404, "That posting is not in the latest saved search.")
                     else:
-                        self.respond(200, resume_brief.build(job),
+                        self.respond(200, resume_brief.build(job, resume_engine.profile_family_tracks(PROFILE_PATH)),
                                      [("Content-Disposition", 'attachment; filename="northstar-tailoring-brief.md"')],
                                      "text/markdown; charset=utf-8")
                 except (OSError, ValueError, KeyError) as exc:
                     print(f"Dashboard could not build the tailoring brief: {type(exc).__name__}: {exc}", file=sys.stderr)
                     self.respond(503, "The saved evidence could not be loaded.")
+                return
+            if path in ("/resume-file", "/resume-compare"):
+                query = parse_qs(urlsplit(self.path).query)
+                key = query.get("job_key", [""])[0]
+                kind = "audit" if path == "/resume-compare" else query.get("kind", ["docx"])[0]
+                try:
+                    version = int(query.get("version", ["0"])[0])
+                    file, record = resume_engine.stored_file(key, version, kind)
+                    if kind == "audit":
+                        audit = json.loads(file.read_text(encoding="utf-8"))
+                        self.respond(200, render_resume_compare(audit, record), nonce=nonce)
+                    else:
+                        types = {"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                 "pdf": "application/pdf"}
+                        self.respond(200, file.read_bytes(),
+                                     [("Content-Disposition", f'attachment; filename="{file.name}"')], types[kind])
+                except (ValueError, LookupError):
+                    self.respond(404, "That résumé version or file does not exist.")
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"Résumé file unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond(503, "The résumé file could not be read.")
                 return
             if path == "/api/status":
                 try:
@@ -914,6 +1203,42 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     self.respond_json(503, {"error": f"Could not read agent status: {type(exc).__name__}."})
                 return
+            if path == "/api/application":
+                key = parse_qs(urlsplit(self.path).query).get("job_key", [""])[0]
+                try:
+                    self.respond_json(200, application_payload(key, latest))
+                except (lifecycle.LifecycleError, ValueError) as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except (OSError, sqlite3.Error, KeyError) as exc:
+                    print(f"Application record unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The application record could not be read."})
+                return
+            if path == "/fit-detail":
+                key = parse_qs(urlsplit(self.path).query).get("job_key", [""])[0]
+                try:
+                    if not key or len(key) > 300:
+                        raise ValueError("Select one posting.")
+                    job = saved_job(latest, key)
+                    if not isinstance(job.get("fit"), dict):
+                        raise LookupError("No fit score has been computed for this posting yet.")
+                    self.respond(200, northstar_panels.fit_breakdown(job), nonce=nonce)
+                except ValueError as exc:
+                    self.respond(400, escape(str(exc)))
+                except LookupError as exc:
+                    self.respond(404, escape(str(exc)))
+                except (OSError, KeyError) as exc:
+                    print(f"Fit breakdown unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond(503, "The score breakdown could not be read.")
+                return
+            if path == "/api/profile":
+                try:
+                    self.respond_json(200, profile_payload())
+                except (candidate_profile.ProfileError, OSError) as exc:
+                    print(f"Candidate profile unavailable: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The saved candidate profile could not be read."})
+                return
             if path == "/api/chat":
                 try:
                     self.respond_json(200, {"history": chat_agent.read_history()})
@@ -927,7 +1252,8 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 with latest.open(encoding="utf-8") as handle:
                     report = json.load(handle)
                 watchlist = applied_jobs.read_json(WATCHLIST, {})
-                self.respond(200, render(report, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist),
+                self.respond(200, render(report, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
+                                         resume_engine.dashboard_state(), panel_extras(report)),
                              nonce=nonce)
             except FileNotFoundError:
                 self.respond(503, "No completed search is available yet.")
@@ -1005,6 +1331,43 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     self.respond_json(503, {"error": f"Could not start search cycle: {type(exc).__name__}."})
                 return
+            if path == "/api/resume-generate":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    key = data.get("job_key") if isinstance(data, dict) else None
+                    if not isinstance(key, str) or not key:
+                        raise ValueError("Select one posting.")
+                    with latest.open(encoding="utf-8") as stream:
+                        job = next((row for row in json.load(stream)["jobs"] if row.get("job_key") == key), None)
+                    if job is None:
+                        raise LookupError("That posting is not in the latest saved search.")
+                    result = resume_engine.generate(job, family_tracks=resume_engine.profile_family_tracks(PROFILE_PATH))
+                    status = result["status"]
+                    if status in ("needs_input", "needs_master"):
+                        self.respond_json(409, {"error": result["message"]})
+                    elif status == "failed_validation":
+                        self.respond_json(409, {"error": "The résumé failed validation and was not offered: "
+                                                         + " ".join(result["problems"])})
+                    else:
+                        try:
+                            lifecycle_sync.resume_generated(job, result, NORTHSTAR_DB)
+                        except (lifecycle.LifecycleError, OSError, sqlite3.Error, KeyError) as exc:
+                            print(f"Lifecycle could not record the résumé: {type(exc).__name__}: {exc}", file=sys.stderr)
+                        note = ("two pages verified" if status == "ready_for_review"
+                                else "saved, but the page count could not be verified here")
+                        self.respond_json(200, {**{k: result[k] for k in ("status", "version", "track")},
+                                                "message": f"Résumé v{result['version']} ({result['track']}) created: {note}."})
+                except (ValueError, resume_engine.EngineError) as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except (OSError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as exc:
+                    print(f"Résumé generation failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The résumé could not be generated locally."})
+                return
             if path.startswith("/api/resumes/"):
                 slot = path.removeprefix("/api/resumes/")
                 if self.headers.get_content_type() != "application/octet-stream":
@@ -1034,6 +1397,37 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 except (OSError, ValueError) as exc:
                     self.respond_json(400, {"error": str(exc)})
                 return
+            if path in ("/api/lifecycle", "/api/profile", "/api/calibration"):
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected one JSON object.")
+                    if path == "/api/lifecycle":
+                        self.respond_json(200, apply_lifecycle_action(data, latest))
+                    elif path == "/api/profile":
+                        self.respond_json(200, save_profile(data, latest))
+                    else:
+                        feedback_loop.apply_proposal(data.get("fingerprint"), NORTHSTAR_DB, PROFILE_PATH)
+                        self.respond_json(200, {"message": "Calibration applied to your profile."
+                                                           + rescore_saved_postings(latest)})
+                except candidate_profile.ProfileError as exc:
+                    self.respond_json(400, {"error": "The profile was not saved: " + "; ".join(exc.errors[:6]),
+                                            "errors": exc.errors})
+                except (lifecycle.TransitionNotAllowed, lifecycle.ActorNotAllowed) as exc:
+                    self.respond_json(409, {"error": str(exc)})
+                except (lifecycle.LifecycleError, ValueError) as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except RuntimeError:
+                    self.respond_json(409, {"error": "Another search or review is active. Try again when it finishes."})
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"Dashboard could not complete {path}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The change could not be saved locally."})
+                return
             if path == "/api/review":
                 if self.headers.get_content_type() != "application/json":
                     self.respond_json(415, {"error": "JSON is required."})
@@ -1044,6 +1438,15 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                         raise ValueError("Expected one review action.")
                     result = job_recheck.update_job(data.get("job_key"), data.get("action"), data.get("note", ""),
                                                     latest=latest)
+                    if data.get("action") == "applied":
+                        try:
+                            lifecycle_sync.ensure_tracked(saved_job(latest, data["job_key"]), NORTHSTAR_DB)
+                            lifecycle_sync.record_applied(
+                                data["job_key"], reason=(data.get("note") or "").strip() or "You confirmed that you applied.",
+                                db=NORTHSTAR_DB)
+                        except (lifecycle.LifecycleError, LookupError, OSError, sqlite3.Error) as exc:
+                            print(f"Lifecycle could not record the application: {type(exc).__name__}: {exc}",
+                                  file=sys.stderr)
                     self.respond_json(200, result)
                 except ValueError as exc:
                     self.respond_json(400, {"error": str(exc)})

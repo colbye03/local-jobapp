@@ -1,0 +1,11 @@
+[Unit]
+Description=Northstar local backup (code, databases, résumés, schedule and model identity)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/job-search-agent
+ExecStart=%h/job-search-agent/.gmail-venv/bin/python -u %h/job-search-agent/backup_northstar.py backup --keep 14
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=900

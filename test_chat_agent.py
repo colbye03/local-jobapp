@@ -110,6 +110,11 @@ class ChatAgentTests(unittest.TestCase):
     def test_answers_with_the_local_offline_model_and_cleans_temporary_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
             output = json.dumps({"answer": "One saved lead is on HOLD.", "job_indices": [0]})
+            runtime, model = Path(directory) / "llama-completion", Path(directory) / "model.gguf"
+            runtime.write_text("x")
+            model.write_text("x")
+            prompts = Path(directory) / "prompts"
+            prompts.mkdir()
 
             def run(command, **kwargs):
                 prompt = Path(command[-1]).read_text(encoding="utf-8")
@@ -118,12 +123,16 @@ class ChatAgentTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=output, stderr="")
 
             with patch.object(chat_agent.subprocess, "run", side_effect=run) as mocked, \
-                 patch.object(chat_agent.model_review, "model_lock", return_value=nullcontext()):
-                answer, citations = chat_agent.answer("Show the data engineer lead", report(), directory)
+                 patch.object(chat_agent.local_inference, "model_lock", return_value=nullcontext()), \
+                 patch.object(chat_agent.local_inference, "server_state", return_value="down"), \
+                 patch.object(chat_agent.local_inference, "RUNTIME", runtime), \
+                 patch.object(chat_agent.local_inference, "MODEL", model), \
+                 patch.object(chat_agent.local_inference, "_record"):
+                answer, citations = chat_agent.answer("Show the data engineer lead", report(), prompts)
             self.assertEqual(answer, "One saved lead is on HOLD.")
             self.assertEqual(len(citations), 1)
             self.assertIn("--offline", mocked.call_args.args[0])
-            self.assertEqual(list(Path(directory).iterdir()), [])
+            self.assertEqual(list(prompts.iterdir()), [])
 
     @unittest.skipIf(os.name == "nt", "The deployment runs on Linux and enforces private mode 600.")
     def test_saves_a_bounded_private_chat_history(self):

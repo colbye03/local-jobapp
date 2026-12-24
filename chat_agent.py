@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 
+import local_inference
 import model_review
 import market_intel
 import gmail_reader
@@ -307,31 +308,12 @@ def answer(question, report, prompt_directory=ROOT, history=(), timeout=90, sele
         if selected_job_key:
             raise ValueError("The selected posting is no longer in the latest saved search.")
         return "No saved job-search report is available yet. Run a search cycle first.", []
-    fd, filename = tempfile.mkstemp(prefix=".chat-prompt-", dir=prompt_directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(make_prompt(question, report, selected, history))
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = str(model_review.LIBRARY) + (
-            ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
-        )
-        command = [
-            "nice", "-n", "10", str(model_review.RUNTIME), "-m", str(model_review.MODEL), "--offline",
-            "--no-conversation", "--no-display-prompt", "-t", "2", "-c", "4096", "-n", "220",
-            "--temp", "0.1", "--seed", "42", "-ngl", "0",
-            "--json-schema", json.dumps(SCHEMA, separators=(",", ":")), "-f", filename,
-        ]
-        with model_review.model_lock():
-            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
-        if result.returncode:
-            raise RuntimeError(f"Local chat model exited with status {result.returncode}.")
-        output = re.sub(r"\s*\[end of text\]\s*$", "", result.stdout).strip()
-        if not output:
-            raise RuntimeError("Local chat model returned an empty answer.")
-        answer_text, citations = validate_output(output[:2400], selected)
-        guarded = guard_unconnected_sources(answer_text, report)
-        return guarded, citations if guarded == answer_text else []
-    except subprocess.TimeoutExpired as exc:
+        result = local_inference.complete(
+            make_prompt(question, report, selected, history), SCHEMA, task="chat", profile="chat",
+            priority="interactive", timeout=timeout, prompt_directory=prompt_directory)
+    except local_inference.InferenceTimeout as exc:
         raise RuntimeError("Local chat answer timed out.") from exc
-    finally:
-        os.unlink(filename)
+    answer_text, citations = validate_output(result["text"][:2400], selected)
+    guarded = guard_unconnected_sources(answer_text, report)
+    return guarded, citations if guarded == answer_text else []

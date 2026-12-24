@@ -21,6 +21,9 @@
 /latest-search.md
 /local-llm-benchmark/
 /deploy_minipc.py
+/northstar-backups/
+/*.tar.gz
+/.partial-*
 
 # Generated and local tooling
 __pycache__/
