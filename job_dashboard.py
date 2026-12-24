@@ -32,6 +32,7 @@ import gmail_reader
 import job_product
 import job_recheck
 import market_intel
+import northstar_ui
 import report_email
 import resume_brief
 
@@ -215,7 +216,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'<article class="resume-compare"><h4>{esc(label)}</h4>'
             f'<p>Status: <span class="pill {"succeeded" if present else "deferred"}">'
             f'{"AVAILABLE" if present else "NEEDED"}</span></p>'
-            f'<form class="resume-upload" data-slot="{esc(slot)}">'
+            f'<form class="resume-upload" data-slot="{esc(slot)}" data-replace="{"true" if present else "false"}">'
             f'<input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" '
             f'aria-label="Select {esc(label)}" required>'
             f'<button class="button" type="submit">{"Replace" if present else "Add"} source document</button>'
@@ -350,53 +351,66 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
     report_link = '<a href="/report">Download readable search report</a>'
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light"><title>Northstar — Search Desk</title><style>
-:root{{color-scheme:light;--ink:#172123;--muted:#49595a;--rule:#cbd3cb;--paper:#fffdf8;--accent:#943d23;font:16px/1.5 system-ui,sans-serif;background:#f2efe6;color:var(--ink)}}
-*{{box-sizing:border-box}}[hidden]{{display:none!important}}body{{margin:0}}a{{color:var(--accent);text-underline-offset:.22em}}button,summary{{cursor:pointer}}:focus-visible{{outline:3px solid #1c6874;outline-offset:3px}}
-.shell{{max-width:1210px;margin:auto;padding:24px clamp(16px,4vw,54px)}}header,.toolbar{{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}}.header-actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}.header-actions p{{margin:0}}
-.brand{{font:bold 1.65rem Georgia,serif;letter-spacing:-.04em}}.muted,.lead,small,.footer{{color:var(--muted)}}.lead{{max-width:68ch}}
-.nav{{display:flex;gap:clamp(14px,3vw,32px);overflow:auto;border-bottom:1px solid var(--rule);margin:14px 0 0}}.nav a{{flex:none;padding:10px 0;color:var(--ink);text-decoration:none;font-weight:620}}.nav a:hover{{color:var(--accent);text-decoration:underline}}
-h1,h2{{font:normal clamp(2rem,5vw,4rem)/1 Georgia,serif;letter-spacing:-.045em;margin:.2em 0 .45em}}.section h2{{font-size:clamp(1.75rem,4vw,2.5rem)}}.eyebrow{{font:700 .74rem system-ui,sans-serif;text-transform:uppercase;letter-spacing:.14em;color:var(--accent)}}
-.hero{{padding:28px 0 0}}.metrics{{display:grid;grid-template-columns:repeat(4,1fr);border-block:1px solid var(--rule);margin:20px 0}}.metric{{padding:10px 12px;font-size:.84rem}}.metric+.metric{{border-left:1px solid var(--rule)}}.metric strong{{display:block;font:normal 2rem Georgia,serif}}
-.section{{scroll-margin-top:16px;margin:34px 0 48px}}.button{{display:inline-block;border:1px solid var(--rule);border-radius:4px;background:var(--paper);color:var(--ink);padding:8px 12px;text-decoration:none;font:inherit}}.button:hover{{border-color:var(--accent)}}.button.primary{{background:#213d3e;color:white;border-color:#213d3e;font-weight:650}}
-.panel,.card,.agent,.resume-compare,.chat-message,.notice{{border:1px solid var(--rule);background:var(--paper);padding:16px;margin:12px 0}}.notice{{border-left:3px solid var(--accent)}}.grid,.evidence-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:12px}}
-.pill{{display:inline-block;font-size:.72rem;font-weight:800;border:1px solid var(--rule);padding:3px 7px}}.pill.succeeded,.success{{color:#145342}}.pill.failed,.error,.exclusion{{color:#a12d20}}.pill.deferred{{color:#704817}}
-.filters{{display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px}}.filters label{{font-size:.85rem;font-weight:650}}.job-group{{border-top:1px solid var(--rule);padding-top:4px}}summary{{font-weight:650;padding:8px 0}}
-.job-row{{background:var(--paper);border-bottom:1px solid var(--rule)}}.job-row>summary{{display:grid;grid-template-columns:minmax(0,1fr) minmax(130px,24%) auto;gap:12px;align-items:center;padding:14px 15px;list-style:none}}.job-row>summary::-webkit-details-marker{{display:none}}.job-row>summary::after{{content:'+';color:var(--accent);font-size:1.3rem}}.job-row[open]>summary::after{{content:'−'}}.job-row>summary:hover{{background:#efeee3}}.job-row small{{display:block;margin-top:3px}}.row-pay{{font-variant-numeric:tabular-nums}}.job-evidence{{padding:0 16px 14px;overflow-wrap:anywhere}}
-.description{{white-space:pre-wrap;max-height:420px;overflow:auto}}.evidence-grid div{{padding:12px;background:#eaf0e9;border-left:2px solid #42706d}}.evidence-grid p{{margin:5px 0}}
-input,textarea,select{{width:100%;min-width:0;background:var(--paper);color:var(--ink);border:1px solid #889796;border-radius:4px;padding:9px;font:inherit}}textarea{{min-height:80px;resize:vertical}}label{{display:block;margin:10px 0 5px}}
-.chat-layout{{display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,24%);gap:14px}}.chat-message p{{margin:.35em 0;white-space:pre-wrap;overflow-wrap:anywhere}}.chat-side{{font-size:.9rem}}.citation{{margin:0 0 14px 18px}}.footer{{border-top:1px solid var(--rule);padding:18px 0}}
-@media(max-width:650px){{.chat-layout,.filters{{grid-template-columns:1fr}}.metrics{{grid-template-columns:repeat(2,1fr)}}.metric:nth-child(3){{border-left:0}}.metric:nth-child(n+3){{border-top:1px solid var(--rule)}}.job-row>summary{{grid-template-columns:minmax(0,1fr) auto;gap:4px 10px}}.row-pay{{grid-row:2}}.job-row>summary::after{{grid-column:2;grid-row:1/3}}}}
-</style></head><body><div class="shell">
-<header><div class="brand">Northstar</div>
-<div class="header-actions"><p class="lead">Latest run {esc(local_time(report["completed_at"]))}</p>
-<button class="button" id="sign-out" type="button">Sign out</button> <span id="sign-out-result" aria-live="polite"></span></div></header>
-<nav class="nav" aria-label="Workspace"><a href="#jobs">Postings</a><a href="#watchlist">Watchlist</a><a href="#chat">Chat &amp; corrections</a><a href="#resume-lab">Résumé studio</a><a href="#market-ats">Market &amp; ATS</a><a href="#agents">Agents</a><a href="#coverage">Sources</a><a href="/email-preview">Gmail</a></nav>
-<section id="overview" class="hero"><p class="eyebrow">Career search · Dallas/Fort Worth + Texas remote</p><h1>Search desk</h1>
+<meta name="color-scheme" content="dark light"><title>Northstar — Search desk</title>
+<style>{northstar_ui.DASHBOARD_STYLE}</style></head><body><div class="shell">
+<aside class="sidebar" aria-label="Northstar workspace">
+<a class="brand" href="#jobs"><span class="brand-mark" aria-hidden="true"></span><span class="brand-text">Northstar<small>Career workspace</small></span></a>
+<nav class="nav" aria-label="Workspace">
+<div class="nav-label">Workspace</div>
+<a href="#jobs"><span class="nav-icon" aria-hidden="true">⌂</span>Search desk</a>
+<a href="#watchlist"><span class="nav-icon" aria-hidden="true">◇</span>Watchlist<span class="nav-count">{len(watchlist)}</span></a>
+<a href="#chat"><span class="nav-icon" aria-hidden="true">⌁</span>Chat &amp; corrections</a>
+<a href="#resume-lab"><span class="nav-icon" aria-hidden="true">▤</span>Résumé studio</a>
+<div class="nav-label">Intelligence</div>
+<a href="#market-ats"><span class="nav-icon" aria-hidden="true">↗</span>Market &amp; ATS</a>
+<a href="#agents"><span class="nav-icon" aria-hidden="true">◎</span>Agents</a>
+<a href="#coverage"><span class="nav-icon" aria-hidden="true">≡</span>Sources</a>
+<a href="/email-preview"><span class="nav-icon" aria-hidden="true">✉</span>Gmail</a>
+</nav>
+<div class="sidebar-bottom"><strong><span class="local-dot" aria-hidden="true"></span>Local workspace</strong>Private data · on this mini PC</div>
+</aside>
+<div class="workspace">
+<header class="topbar">
+<div class="topbar-context"><strong id="view-title">Search desk</strong><small>Latest run · {esc(local_time(report["completed_at"]))}</small></div>
+<div class="header-actions">
+<form id="run-form"><input type="hidden" name="csrf" value="{esc(csrf_token)}"><button class="button primary" type="submit">↻ &nbsp;Run search cycle now</button><span id="run-result" aria-live="polite"></span></form>
+<button class="button quiet" id="theme-toggle" type="button" aria-pressed="false" hidden>Light mode</button>
+<button class="button quiet" id="sign-out" type="button">Sign out</button><span id="sign-out-result" aria-live="polite"></span>
+</div></header>
+<div class="content"><main class="main-content">
+<section id="overview" class="hero"><div class="hero-heading"><div>
+<h1>Search desk</h1>
 <p class="lead"><strong>{preferred}</strong> shortlisted Texas-remote or DFW-hybrid postings in the latest search.</p>
-<div class="metrics"><div class="metric"><strong>{counts.get("shortlist", 0)}</strong>evidence shortlist</div>
-<div class="metric"><strong>{counts.get("needs_review", counts["hold"])}</strong>need verification</div>
-<div class="metric"><strong>{counts.get("excluded", counts["skip_confirmed_application"])}</strong>screened out</div>
-<div class="metric"><strong>{len(report.get("job_alerts", []))}</strong>unverified alerts</div></div>
-<p class="muted">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review.</p></section>
+</div><span class="scope">Dallas–Fort Worth &nbsp;·&nbsp; Texas remote</span></div>
+<div class="metrics">
+<div class="metric shortlisted"><span class="metric-label">Evidence shortlist</span><strong>{counts.get("shortlist", 0)}</strong><small>Clear the evidence screen</small></div>
+<div class="metric review"><span class="metric-label">Need verification</span><strong>{counts.get("needs_review", counts["hold"])}</strong><small>Open eligibility checks</small></div>
+<div class="metric excluded"><span class="metric-label">Screened out</span><strong>{counts.get("excluded", counts["skip_confirmed_application"])}</strong><small>Excluded by evidence</small></div>
+<div class="metric alerts"><span class="metric-label">Unverified alerts</span><strong>{len(report.get("job_alerts", []))}</strong><small>Email leads to verify</small></div>
+</div>
+<div class="screening-distribution" aria-label="Employer posting evidence distribution">
+<div class="distribution-label"><strong>{len(report["jobs"])} employer postings</strong><span>{counts.get("new_since_previous_run", 0)} new in latest run</span></div>
+<div class="distribution-track" role="img" aria-label="{len(cards['shortlist'])} shortlisted, {len(cards['needs_review'])} need verification, {len(cards['excluded'])} screened out">
+{''.join(f'<span class="distribution-segment {lane}" style="flex:{len(cards[lane])}"></span>' for lane in ("shortlist","needs_review","excluded") if cards[lane])}
+</div></div>
+<p class="evidence-note">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review.</p></section>
 <section id="jobs" class="section"><div class="toolbar"><h2>Employer postings</h2>{report_link}</div>
 <div class="filters" hidden>
 <label>Find a role, employer or skill<input id="job-query" type="search" placeholder="Title, company, location, skill or requisition"></label>
 <label>Work arrangement<select id="job-arrangement"><option value="">Any arrangement</option><option value="remote">Texas-eligible remote</option><option value="hybrid">DFW hybrid</option><option value="onsite">DFW onsite</option><option value="unknown">Unknown or unspecified</option></select></label>
 <label>Review status<select id="job-lane"><option value="">All statuses</option><option value="shortlist">Shortlisted</option><option value="needs_review">Needs verification</option><option value="excluded">Screened out</option></select></label></div>
 <p id="job-filter-result" role="status"></p>
-<details class="job-group" open><summary>Employer shortlist ({len(cards['shortlist'])})</summary>
+<details class="job-group shortlist" open><summary>Employer shortlist ({len(cards['shortlist'])})</summary>
 {''.join(cards['shortlist']) or '<p>No posting currently clears the evidence screen.</p>'}</details>
-<details class="job-group"><summary>Needs verification ({len(cards['needs_review'])})</summary>{''.join(cards['needs_review'])}</details>
-<details class="job-group"><summary>Screened out ({len(cards['excluded'])})</summary>{''.join(cards['excluded'])}</details>
-<details><summary>Unverified alert links ({len(alert_cards)})</summary>
+<details class="job-group needs-review"><summary>Needs verification ({len(cards['needs_review'])})</summary>{''.join(cards['needs_review'])}</details>
+<details class="job-group excluded"><summary>Screened out ({len(cards['excluded'])})</summary>{''.join(cards['excluded'])}</details>
+<details class="alert-group"><summary>Unverified alert links ({len(alert_cards)})</summary>
 <p class="muted">From Gmail, not direct LinkedIn or Indeed job-board results.</p>
 {''.join(alert_cards) or '<p>No extracted job-alert links are available.</p>'}</details></section>
 <section id="watchlist" class="section"><h2>Watchlist</h2>
 <p class="lead">Saved postings stay here even if a later search doesn't find them.</p>
 <p id="watch-result" role="status"></p>{f'<ul>{''.join(saved_rows)}</ul>' if saved_rows else '<p>No saved postings yet.</p>'}</section>
-<section id="agents" class="section"><h2>Agent operations</h2><p class="lead">The scheduled cadence is three times daily: 8 AM, noon and 5 PM Central. Starting a cycle here runs the same guarded workflow.</p>
-<form id="run-form"><input type="hidden" name="csrf" value="{esc(csrf_token)}"><button class="button primary" type="submit">Run search cycle now</button><span id="run-result" aria-live="polite"></span></form>
+<section id="agents" class="section"><h2>Agent operations</h2><p class="lead">The scheduled cadence is three times daily: 8 AM, noon and 5 PM Central. The Run search cycle action uses the same guarded workflow.</p>
 <p id="agent-live-status" class="lead" aria-live="polite">Loading live service status…</p>
 <div class="grid" id="agent-grid">{agent_cards or '<p>No cycle status has been recorded yet.</p>'}</div>
 <div class="card"><strong>Local model queue:</strong> {esc(model.get("completed", 0))} reviewed · {esc(model.get("reused", 0))} reused · {esc(model.get("remaining", 0))} still queued.
@@ -428,8 +442,9 @@ Each job has a downloadable tailoring brief based on the posting and your suppli
 <button class="button" type="submit">Save and update</button> <span id="review-result" role="status"></span></form></div>
 <aside class="chat-side panel"><strong>Private local inference</strong><p>Qwen runs on the mini PC. Chat uses saved search results and source excerpts, not Gmail message bodies. Answers may be wrong; check linked evidence.</p>
 <p>Corrections recheck the exact employer posting when supported, save your note, and rerank the list. Chat cannot run commands, apply, or email.</p></aside></div></section>
-<footer class="footer">Northstar · local private job-search workspace · no external frontend services</footer></div>
+</main><footer class="footer">Northstar · Local job-search workspace · No external frontend services</footer></div></div></div>
 <script nonce="{esc(script_nonce)}">
+{northstar_ui.NAVIGATION_SCRIPT}
 const csrf={json.dumps(csrf_token)};
 const filters=document.querySelector('.filters');
 const query=document.getElementById('job-query'), arrangement=document.getElementById('job-arrangement'), lane=document.getElementById('job-lane');
@@ -467,7 +482,7 @@ const chatForm=document.getElementById('chat-form');
 const jobPicker=document.getElementById('chat-job');
 const question=document.getElementById('question');
 document.querySelectorAll('.use-chat').forEach(button=>button.addEventListener('click',()=>{{
-  jobPicker.value=button.dataset.job;location.hash='chat';question.focus({{preventScroll:true}});
+  jobPicker.value=button.dataset.job;location.hash='chat';selectWorkspace(true);question.focus({{preventScroll:true}});
 }}));
 async function postJSON(route,payload){{
   const r=await fetch(route,{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf}},body:JSON.stringify(payload)}});
@@ -522,7 +537,7 @@ reviewForm.addEventListener('submit',async e=>{{
     out.append(link);out.className='success';
   }}catch(x){{out.textContent=x.message;out.className='error';}}finally{{button.disabled=false;}}
 }});
-document.querySelectorAll('.resume-upload').forEach(form=>form.addEventListener('submit',async e=>{{e.preventDefault();const file=form.querySelector('input[type=file]').files[0];const out=form.querySelector('.upload-result');if(!file)return;out.textContent='Validating local DOCX…';try{{const replace=form.querySelector('button').textContent==='Replace';if(replace&&!window.confirm('Replace this mini-PC source document with the selected file?')){{out.textContent='Not changed.';return;}}const headers={{'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}};if(replace)headers['X-Resume-Replace']='1';const r=await fetch('/api/resumes/'+encodeURIComponent(form.dataset.slot),{{method:'POST',headers,body:file}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Document import failed.');out.textContent=d.message;out.className='upload-result success';setTimeout(()=>window.location.reload(),900);}}catch(x){{out.textContent=x.message;out.className='upload-result error';}}}}));
+document.querySelectorAll('.resume-upload').forEach(form=>form.addEventListener('submit',async e=>{{e.preventDefault();const file=form.querySelector('input[type=file]').files[0];const out=form.querySelector('.upload-result');if(!file)return;out.textContent='Validating local DOCX…';try{{const replace=form.dataset.replace==='true';if(replace&&!window.confirm('Replace this mini-PC source document with the selected file?')){{out.textContent='Not changed.';return;}}const headers={{'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}};if(replace)headers['X-Resume-Replace']='1';const r=await fetch('/api/resumes/'+encodeURIComponent(form.dataset.slot),{{method:'POST',headers,body:file}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Document import failed.');out.textContent=d.message;out.className='upload-result success';setTimeout(()=>window.location.reload(),900);}}catch(x){{out.textContent=x.message;out.className='upload-result error';}}}}));
 </script></body></html>"""
 
 
@@ -538,12 +553,12 @@ if(token){{
     .catch(e=>{{status.textContent=e.message;}});
 }}
 </script>""" if exchange else ""
-    return f"""<!doctype html><html lang="en"><meta charset="utf-8">
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Northstar sign-in</title>
-<style>body{{color-scheme:dark;background:#090d17;color:#e8edf7;font:1.1rem system-ui,sans-serif;max-width:36rem;margin:12vh auto;padding:24px}} p{{line-height:1.6}}</style>
-<h1>Northstar Job Search</h1>
+<style>{northstar_ui.SIGN_IN_STYLE}</style></head><body>
+<main class="sign-in"><span class="brand-mark" aria-hidden="true"></span><h1>Northstar Job Search</h1>
 <p id="connect-status" role="status">Open <strong>Northstar Job Search</strong> from the mini PC's Windows desktop to sign in without a password.</p>
-<p>This browser remembers your sign-in for {dashboard_auth.SESSION_DAYS} days.</p>{script}</html>"""
+<p class="footnote">This browser remembers your sign-in for {dashboard_auth.SESSION_DAYS} days.</p></main>{script}</body></html>"""
 
 
 def sign_in_link(sessions):
@@ -739,7 +754,10 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
 }});
 </script>
 <hr><h2>Message preview</h2>"""
-            self.respond(200, report_email.report_html(markdown, controls), nonce=nonce)
+            preview = report_email.report_html(markdown, controls).replace(
+                "</head>", f"<style>{northstar_ui.EMAIL_PREVIEW_STYLE}</style></head>", 1
+            )
+            self.respond(200, preview, nonce=nonce)
 
         def approve_email(self):
             if self.headers.get_content_type() != "application/json":
