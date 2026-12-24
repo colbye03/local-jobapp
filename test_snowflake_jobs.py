@@ -1,0 +1,47 @@
+import json
+import unittest
+
+import job_search_agent
+import snowflake_jobs
+
+
+class SnowflakeJobsTests(unittest.TestCase):
+    def test_sitemap_to_structured_posting_and_texas_filter(self):
+        url = "https://careers.snowflake.com/us/en/job/REQ123/Solutions-Architect"
+        sitemap = ('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                   f'<url><loc>{url}</loc></url></urlset>').encode()
+        posting = {
+            "@type": "JobPosting", "title": "Solutions Architect",
+            "description": "<p>Use SQL to build data platforms.</p>",
+            "identifier": {"value": "REQ123"},
+            "jobLocation": {"address": {"addressLocality": "Dallas",
+                                        "addressRegion": "TX", "addressCountry": "US"}},
+        }
+        page = ('<script type="application/ld+json">' + json.dumps(posting) + '</script>').encode()
+        found, coverage = snowflake_jobs.search(job_search_agent.ROLE, job_search_agent.plain,
+                                                fetch_url=lambda target: sitemap if target == snowflake_jobs.SITEMAP else page,
+                                                delay=0)
+        self.assertEqual(coverage["status"], "searched")
+        self.assertEqual(found[0]["location"], "Dallas, Texas (work arrangement requires verification)")
+        self.assertEqual(found[0]["requisition_id"], "REQ123")
+
+    def test_other_state_is_not_texas_and_unknown_remote_is_held(self):
+        job = {"jobLocation": {"address": {"addressLocality": "Arlington",
+                                           "addressRegion": "VA", "addressCountry": "US"}}}
+        self.assertEqual(snowflake_jobs.eligible_locations(job), [])
+        self.assertIn("requires verification", snowflake_jobs.eligible_locations({"jobLocationType": "TELECOMMUTE"})[0])
+
+    def test_malformed_posting_is_reported_as_partial(self):
+        url = "https://careers.snowflake.com/us/en/job/REQ123/Solutions-Architect"
+        sitemap = ('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                   f'<url><loc>{url}</loc></url></urlset>').encode()
+        found, coverage = snowflake_jobs.search(job_search_agent.ROLE, job_search_agent.plain,
+                                                fetch_url=lambda target: sitemap if target == snowflake_jobs.SITEMAP else b"no structured posting",
+                                                delay=0)
+        self.assertEqual(found, [])
+        self.assertEqual(coverage["status"], "partial")
+        self.assertEqual(len(coverage["issues"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

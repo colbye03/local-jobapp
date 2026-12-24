@@ -1,0 +1,31 @@
+# Private user and machine state
+/resumes/
+/gmail-*.json
+/*.json
+/*.jsonl
+/*.sqlite*
+/*.db
+/*-wal
+/*-shm
+/*.lock
+/*.log
+/*.docx
+/*.gguf
+/*.pem
+/*.key
+/*.pfx
+/.env*
+/.ssh/
+/job-search-specification.md
+/mini-pc-job-search-report.md
+/latest-search.md
+/local-llm-benchmark/
+/deploy_minipc.py
+
+# Generated and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/.gmail-venv/
+/.venv/
+/*.zip

@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Review possible application emails and record user-confirmed job links."""
+
+import argparse
+import base64
+import binascii
+import hashlib
+import html
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import gmail_reader
+
+ROOT = gmail_reader.ROOT
+INDEX = ROOT / "gmail-job-messages.json"
+CANDIDATES = ROOT / "application-candidates.json"
+COLLECT_CHECKPOINT = ROOT / "application-collect-checkpoint.json"
+LEDGER = ROOT / "applied-jobs.json"
+LINK = re.compile(r"https://[^\s<>\"']+", re.I)
+IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]+$")
+MAX_PART_BYTES = 1024 * 1024
+
+
+def job_key(url):
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+            return None
+        if parsed.port not in (None, 443):
+            return None
+        host = (parsed.hostname or "").lower()
+        parts = [unquote(part).lower() for part in parsed.path.strip("/").split("/") if part]
+    except ValueError:
+        return None
+    if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+        if len(parts) == 3 and parts[1] == "jobs" and all(IDENTIFIER.fullmatch(x) for x in (parts[0], parts[2])):
+            return f"greenhouse:{parts[0]}:{parts[2]}"
+    if host in {"databricks.com", "www.databricks.com"} and parts == [
+        "company", "careers", "open-positions", "job"
+    ]:
+        identifiers = parse_qs(parsed.query).get("gh_jid", [])
+        if len(identifiers) == 1 and re.fullmatch(r"[0-9]+", identifiers[0]):
+            return f"greenhouse:databricks:{identifiers[0]}"
+    if host in {"amazon.jobs", "www.amazon.jobs"} and len(parts) == 4 and parts[:2] == ["en", "jobs"]:
+        if re.fullmatch(r"[0-9]+", parts[2]) and IDENTIFIER.fullmatch(parts[3]):
+            return f"amazon:{parts[2]}"
+    if host == "careers.snowflake.com" and len(parts) == 5 and parts[:3] == ["us", "en", "job"]:
+        if IDENTIFIER.fullmatch(parts[3]) and IDENTIFIER.fullmatch(parts[4]):
+            return f"snowflake:{parts[3]}"
+    if host == "jobs.apple.com" and len(parts) == 4 and parts[:2] == ["en-us", "details"]:
+        if IDENTIFIER.fullmatch(parts[2]) and IDENTIFIER.fullmatch(parts[3]):
+            return f"apple:{parts[2]}"
+    if host == "jobs.lever.co" and len(parts) == 2 and all(IDENTIFIER.fullmatch(x) for x in parts):
+        return f"lever:{parts[0]}:{parts[1]}"
+    if host in {"remotive.com", "www.remotive.com"}:
+        if len(parts) == 3 and parts[0] == "remote-jobs" and all(IDENTIFIER.fullmatch(x) for x in parts[1:]):
+            return "remotive:" + ":".join(parts[1:])
+    return None
+
+
+class LinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            self.urls.extend(value for name, value in attrs if name.lower() == "href" and value)
+
+
+def message_links(payload):
+    urls = set()
+    skipped = False
+    stack = [payload]
+    while stack:
+        part = stack.pop()
+        stack.extend(part.get("parts", []))
+        if part.get("filename") or part.get("mimeType") not in {"text/plain", "text/html"}:
+            continue
+        body = part.get("body", {})
+        data = body.get("data")
+        if not data:
+            if body.get("attachmentId"):
+                skipped = True
+            continue
+        if len(data) > (MAX_PART_BYTES * 4 // 3 + 8):
+            skipped = True
+            continue
+        try:
+            text = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+        except (ValueError, binascii.Error):
+            skipped = True
+            continue
+        if part["mimeType"] == "text/html":
+            parser = LinkParser()
+            parser.feed(text)
+            urls.update(parser.urls)
+        urls.update(html.unescape(match.group(0).rstrip(".,;:!?)")) for match in LINK.finditer(text))
+    keys = sorted({key for url in urls if (key := job_key(url))})
+    return keys, skipped
+
+
+def read_json(path, default):
+    if not path.exists():
+        return default
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def collect_candidates(service, index, checkpoint_path=None, request_delay=0):
+    fingerprint = hashlib.sha256(
+        json.dumps(index, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if checkpoint_path and checkpoint_path.exists():
+        state = read_json(checkpoint_path, None)
+        if state.get("version") != 1 or state.get("index_fingerprint") != fingerprint:
+            raise ValueError("Saved application collection belongs to a different Gmail index.")
+    else:
+        state = {"version": 1, "index_fingerprint": fingerprint, "offset": 0, "candidates": []}
+    api = service.users().messages()
+    items = [item for item in index["messages"] if "possible_application" in item.get("categories", [])]
+    while state["offset"] < len(items):
+        item = items[state["offset"]]
+        if request_delay:
+            time.sleep(request_delay)
+        message = api.get(userId="me", id=item["id"], format="full").execute(num_retries=8)
+        keys, skipped = message_links(message.get("payload", {}))
+        state["candidates"].append({
+            "message_id": item["id"],
+            "subject": item.get("subject", ""),
+            "from": item.get("from", ""),
+            "date": item.get("date", ""),
+            "snippet": item.get("snippet", ""),
+            "job_keys": keys,
+            "incomplete_body": skipped,
+        })
+        state["offset"] += 1
+        if checkpoint_path:
+            gmail_reader.write_private_json(checkpoint_path, state)
+    return {
+        "candidates": state["candidates"],
+        "truncated_queries": index.get("truncated_queries", []),
+        "messages_with_skipped_parts": sum(item["incomplete_body"] for item in state["candidates"]),
+    }
+
+
+def candidate_keys(data):
+    return {
+        key
+        for item in data.get("candidates", [])
+        for key in item.get("job_keys", [])
+    }
+
+
+def recorded_keys(data):
+    return {entry["job_key"] for entry in data.get("confirmed", [])}
+
+
+def normalized(text):
+    return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+def possible_match(item, job):
+    key = job_key(job["url"])
+    if key and key in item.get("job_keys", []):
+        return True
+    title = normalized(job["title"])
+    company = normalized(job["company"])
+    evidence = " " + normalized(" ".join(item.get(field, "") for field in ("from", "subject", "snippet"))) + " "
+    if len(title.split()) < 2 or len(company.replace(" ", "")) < 4:
+        return False
+    return f" {title} " in evidence and f" {company} " in evidence
+
+
+def confirm(message_id, job, candidates, ledger):
+    key = job_key(job["url"])
+    if not key:
+        raise ValueError("Unsupported job URL; use a direct Greenhouse, Lever, or Remotive job URL.")
+    if not any(item["message_id"] == message_id and possible_match(item, job)
+               for item in candidates.get("candidates", [])):
+        raise ValueError("That job does not match the selected application email.")
+    if key in recorded_keys(ledger):
+        raise ValueError("That job is already recorded as confirmed.")
+    ledger.setdefault("confirmed", []).append({
+        "job_key": key,
+        "title": job["title"],
+        "company": job["company"],
+        "evidence_message_id": message_id,
+        "confirmed_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return ledger
+
+
+def main():
+    from google.auth.exceptions import GoogleAuthError
+    from googleapiclient.errors import Error as GoogleApiError
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--collect", action="store_true")
+    group.add_argument("--review", action="store_true")
+    group.add_argument("--confirm", metavar="MESSAGE_ID")
+    parser.add_argument("--job-url", help="Direct job URL for an explicitly confirmed application")
+    parser.add_argument("--title", help="Exact job title from the recommendation")
+    parser.add_argument("--company", help="Exact company name from the recommendation")
+    parser.add_argument("--limit", type=int, default=20)
+    args = parser.parse_args()
+    if args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.confirm and not all((args.job_url, args.title, args.company)):
+        parser.error("--confirm requires --job-url, --title, and --company")
+    if not args.confirm and any((args.job_url, args.title, args.company)):
+        parser.error("--job-url, --title, and --company require --confirm")
+    try:
+        if args.collect:
+            from googleapiclient.discovery import build
+
+            with gmail_reader.gmail_lock():
+                index = read_json(INDEX, None)
+                if index is None:
+                    raise FileNotFoundError("Run gmail_reader.py --scan first.")
+                service = build("gmail", "v1", credentials=gmail_reader.credentials_for_scan(),
+                                cache_discovery=False)
+                data = collect_candidates(service, index, COLLECT_CHECKPOINT, request_delay=0.25)
+                gmail_reader.write_private_json(CANDIDATES, data)
+                if COLLECT_CHECKPOINT.exists():
+                    COLLECT_CHECKPOINT.unlink()
+            print(f"Reviewed {len(data['candidates'])} possible application emails locally.")
+            print(f"Found {len(candidate_keys(data))} distinct supported job links; all require review.")
+            if data["truncated_queries"]:
+                print("The Gmail search was limited; application coverage is incomplete.")
+            if data["messages_with_skipped_parts"]:
+                print(f"Some body parts were skipped in {data['messages_with_skipped_parts']} messages.")
+        elif args.review:
+            data = read_json(CANDIDATES, None)
+            if data is None:
+                raise FileNotFoundError("Run applied_jobs.py --collect first.")
+            entries = data["candidates"]
+            for item in entries[:args.limit]:
+                print(f"\nMessage: {item['message_id']} | Date: {item['date']}")
+                print(f"From: {item['from']}\nSubject: {item['subject']}")
+                print(f"Excerpt: {item['snippet']}")
+                if item["job_keys"]:
+                    print("Possible job links: " + ", ".join(item["job_keys"]))
+            print(f"\nShowing {min(len(entries), args.limit)} of {len(entries)} possible application emails.")
+            print("Email matches are not proof of an application; confirm only after checking them.")
+        else:
+            data = read_json(CANDIDATES, None)
+            if data is None:
+                raise FileNotFoundError("Run applied_jobs.py --collect first.")
+            job = {"url": args.job_url, "title": args.title, "company": args.company}
+            ledger = confirm(args.confirm, job, data, read_json(LEDGER, {"confirmed": []}))
+            gmail_reader.write_private_json(LEDGER, ledger)
+            print("Confirmed application recorded locally.")
+    except (OSError, ValueError, KeyError, RuntimeError, GoogleAuthError, GoogleApiError) as exc:
+        print(f"Application review failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

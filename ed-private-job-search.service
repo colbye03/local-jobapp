@@ -1,0 +1,10 @@
+[Unit]
+Description=Private job-search agent cycle
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/job-search-agent
+ExecStart=%h/job-search-agent/.gmail-venv/bin/python -u %h/job-search-agent/job_cycle.py
+UMask=0077
+Nice=10
+TimeoutStartSec=3600

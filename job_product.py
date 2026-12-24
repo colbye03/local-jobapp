@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Persist private, evidence-labeled job-search runs on the mini PC."""
+
+import argparse
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import tempfile
+from urllib.parse import quote, urlsplit
+import zipfile
+from xml.etree import ElementTree
+
+import applied_jobs
+import gmail_reader
+import job_alerts
+import job_search_agent
+import job_validation
+import model_review
+
+ROOT = Path(__file__).resolve().parent
+DATABASE = ROOT / "search-history.sqlite3"
+LATEST = ROOT / "latest-search.json"
+LOCK = ROOT / "search.lock"
+REVIEWS = ROOT / "job-reviews.json"
+MAX_MODEL_REVIEWS_PER_CYCLE = 5
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def exclusive_run(path):
+    import fcntl
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another job search is already running.") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def open_database(path):
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            job_key TEXT PRIMARY KEY,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            report TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS model_reviews (
+            job_key TEXT PRIMARY KEY,
+            input_hash TEXT NOT NULL,
+            attempted_at TEXT NOT NULL,
+            quotes TEXT,
+            error TEXT
+        );
+    """)
+    return connection
+
+
+def review_fingerprint(job):
+    try:
+        stat = model_review.MODEL.stat()
+        model_revision = f"{stat.st_size}:{stat.st_mtime_ns}"
+    except FileNotFoundError:
+        model_revision = "model-not-found"
+    content = json.dumps({
+        "version": 1, "model": str(model_review.MODEL), "revision": model_revision,
+        "schema": model_review.SCHEMA, "prompt": model_review.make_prompt(job),
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def review_queue(connection, jobs):
+    cached = {row[0]: row[1:] for row in connection.execute(
+        "SELECT job_key, input_hash, attempted_at, quotes, error FROM model_reviews"
+    )}
+    pending = []
+    reused = 0
+    for job in jobs:
+        if job["disposition"] != "HOLD" or not job.get("description"):
+            continue
+        fingerprint = review_fingerprint(job)
+        entry = cached.get(job["job_key"])
+        if entry and entry[0] == fingerprint and entry[2]:
+            try:
+                job["model_selected_quotes"] = model_review.validate_output(entry[2], job)
+                reused += 1
+                continue
+            except ValueError:
+                pass
+        attempted_at = entry[1] if entry and entry[0] == fingerprint else ""
+        pending.append((attempted_at, job, fingerprint))
+    pending.sort(key=lambda item: item[0])
+    return pending, reused
+
+
+def markdown_text(value):
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = html.escape(text, quote=False)
+    return re.sub(r"([\\`*_{}\[\]<>#!|])", r"\\\1", text)
+
+
+def markdown_url(value):
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or any(ord(char) < 33 for char in value)):
+            return ""
+        return quote(value, safe=":/?&=%+;,~.-_")
+    except (TypeError, ValueError):
+        return ""
+
+
+def write_markdown(path, report):
+    counts = report["counts"]
+    lines = [
+        "# Private job-search screening",
+        "",
+        f"Completed: {markdown_text(report['completed_at'])}",
+        f"Scope: {markdown_text(report.get('run_scope', 'Saved search'))}",
+        "",
+        f"{counts.get('shortlist', 0)} shortlisted for review; {counts.get('needs_review', 0)} need more evidence; "
+        f"{counts.get('excluded', 0)} excluded, including {counts['skip_confirmed_application']} prior applications.",
+        "The shortlist is ordered by employer evidence, not a fit score or application recommendation.",
+        "",
+        "## Source coverage",
+        "",
+    ]
+    for name, info in report["source_coverage"].items():
+        issues = len(info.get("issues", []))
+        lines.append(f"- {markdown_text(name)}: {markdown_text(info.get('status'))}; "
+                     f"{info.get('matches', 0)} matches" + (f"; {issues} issue(s)" if issues else ""))
+        if info.get("error"):
+            lines.append(f"  - {markdown_text(info['error'])}")
+        for issue in info.get("issues", []):
+            lines.append(f"  - {markdown_text(issue)}")
+    lines.extend(["", "## Agent status", ""])
+    for stage in report.get("cycle_stages", []):
+        lines.append(f"- {markdown_text(stage.get('name'))}: {markdown_text(stage.get('status'))}"
+                     + (f" - {markdown_text(stage['detail'])}" if stage.get("detail") else ""))
+    model = report.get("model_agent")
+    if model:
+        lines.append(f"- Local model: {model['completed']} new reviews, {model.get('reused', 0)} reused, "
+                     f"{model.get('remaining', 0)} remaining; {len(model.get('failures', []))} failures.")
+    lines.extend(["", "## Job-family screening coverage", ""])
+    for family, info in report.get("job_family_coverage", {}).items():
+        lines.append(f"- {markdown_text(family)}: {info['matches']} discovered lead(s). "
+                     "This is not proof of comprehensive source coverage.")
+    lines.extend(["", "## Screening leads", ""])
+    for job in report["jobs"]:
+        lines.extend([
+            f"### {markdown_text(job['title'])} - {markdown_text(job['company'])}",
+            "",
+            f"- Status: {markdown_text(job['disposition'])}; application history: "
+            f"{markdown_text(job['application_status'])}",
+            f"- Location: {markdown_text(job.get('location'))}",
+            f"- Base pay: {markdown_text(job.get('salary_status'))}",
+            f"- Source: {markdown_text(job.get('source'))}",
+        ])
+        url = markdown_url(job.get("url"))
+        if url:
+            lines.append(f"- [Open job posting]({url})")
+        screened = job.get("validation")
+        if screened:
+            lines.append(f"- Screening bucket: {markdown_text(screened['lane'])}")
+            if screened["exclusion"]:
+                lines.append(f"- Excluded: {markdown_text(screened['exclusion'])}")
+            for category in ("location", "pay"):
+                evidence = screened[category]
+                lines.append(f"- {category.capitalize()}: {markdown_text(evidence['detail'])}"
+                             + (f" Evidence: {markdown_text(evidence['evidence'])}" if evidence["evidence"] else ""))
+            for requirement in screened["requirements"]["required"][:4]:
+                lines.append(f"- Employer qualification: {markdown_text(requirement)}")
+        for comparison in job.get("resume_evidence", []):
+            coverage = comparison.get("keyword_evidence_coverage", {})
+            percent = coverage.get("percent")
+            ratio = f"{coverage.get('matched', 0)}/{coverage.get('recognized', 0)}"
+            measured = "not measured" if percent is None else f"{percent}%"
+            missing = ", ".join(comparison.get("not_found_in_document", [])) or "none"
+            lines.append(
+                f"- Keyword evidence only — {markdown_text(comparison.get('document'))}: "
+                f"{ratio} recognized terms ({measured}); not a fit or qualification score. "
+                f"Terms not found in this document: {markdown_text(missing)}."
+            )
+        notes = job.get("model_selected_quotes")
+        if notes:
+            lines.append("- Model-selected excerpts are verbatim source text, not independently verified claims:")
+            for text in notes.get("job_quotes", []):
+                lines.append(f"  - Job: {markdown_text(text)}")
+            for text in notes.get("resume_quotes", []):
+                lines.append(f"  - Resume: {markdown_text(text)}")
+        lines.append("")
+    alerts = report.get("job_alerts", [])
+    lines.extend(["## Unverified job-alert email links", ""])
+    if not alerts:
+        lines.extend(["No direct links are available from the saved alert scan.", ""])
+    for item in alerts:
+        url = markdown_url(item.get("url"))
+        label = markdown_text(item.get("label") or item.get("source") or "Job alert")
+        lines.append(f"- [{label}]({url}) - HOLD, posting details and eligibility unverified." if url
+                     else f"- {label} - link unavailable.")
+    lines.extend(["", "## Important limitations", ""])
+    lines.extend(f"- {markdown_text(item)}" for item in report["coverage_limitations"])
+    fd, temporary = tempfile.mkstemp(prefix=".screening-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write("\n".join(lines) + "\n")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def apply_screening(job, candidate_data, ledger, review, checked_at):
+    application = job_search_agent.application_status(
+        job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
+        ledger.get("role_evidence", []),
+    )
+    if review.get("application") in {"confirmed", "user_not_applied"}:
+        application = review["application"]
+    job["application_status"] = application
+    job["validation"] = job_validation.screen(job, review)
+    pay = job["validation"]["pay"]
+    pay_range = f"${pay['low']:,}–${pay['high']:,} annual base. " if "low" in pay else ""
+    job["salary_status"] = pay_range + pay["detail"]
+    job["salary_excerpt"] = pay["evidence"]
+    job["disposition"] = "SKIP" if job["validation"]["exclusion"] else "HOLD"
+    job["screened_at"] = checked_at
+    if review:
+        job["user_review"] = {key: review[key] for key in ("flag", "note", "updated_at") if key in review}
+
+
+def update_screening_summary(report):
+    jobs = report["jobs"]
+    jobs.sort(key=job_validation.priority)
+    report["counts"].update({
+        "hold": sum(job["disposition"] == "HOLD" for job in jobs),
+        "skip_confirmed_application": sum(job["application_status"] == "confirmed" for job in jobs),
+        **{lane: sum(job["validation"]["lane"] == lane for job in jobs)
+           for lane in ("shortlist", "needs_review", "excluded")},
+    })
+
+
+def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, known_keys, alert_data=None,
+                   cycle_data=None, reviews=None):
+    candidates = candidate_data.get("candidates", [])
+    confirmed = applied_jobs.recorded_keys(ledger)
+    role_evidence = ledger.get("role_evidence", [])
+    results = []
+    for source_job in jobs:
+        job = dict(source_job)
+        key = applied_jobs.job_key(job["url"]) or job["url"]
+        job.update({
+            "job_key": key,
+            "new_since_previous_run": key not in known_keys,
+        })
+        apply_screening(job, candidate_data, ledger, (reviews or {}).get(key, {}), finished)
+        results.append(job)
+    successful = sum(
+        item.get("kind") != "family"
+        and (item.get("status") == "searched" or item.get("matches", 0) > 0)
+        for item in coverage.values()
+    )
+    family_coverage = {
+        name.removeprefix("Job family: "): {
+            "status": item["status"],
+            "matches": item.get("matches", 0),
+            "notice": item.get("notice", ""),
+        }
+        for name, item in coverage.items() if item.get("kind") == "family"
+    }
+    alert_leads = {}
+    for message in (alert_data or {}).get("messages", {}).values():
+        for link in message.get("links", []):
+            alert_leads[link["url"]] = {
+                **link, "email_subject": message.get("subject", ""), "email_date": message.get("date", ""),
+                "message_id": message["id"], "disposition": "HOLD",
+            }
+    report = {
+        "format_version": 1,
+        "started_at": started,
+        "completed_at": finished,
+        "status": "partial" if any(item.get("kind") != "family" and item.get("status") != "searched"
+                                   for item in coverage.values())
+                  else "screening",
+        "source_coverage": {name: item for name, item in coverage.items() if item.get("kind") != "family"},
+        "job_family_coverage": family_coverage,
+        "coverage_limitations": [
+            "The evidence shortlist is not an APPLY or MAYBE recommendation, a fit score, or a claim of complete coverage.",
+            "Direct LinkedIn and Indeed job-board searches are not connected. Gmail alert links are unverified leads, not complete board coverage.",
+            "Google and Meta dedicated searches are not yet integrated.",
+            "Apple uses bounded public careers searches; home-office designation and Texas eligibility require verification.",
+            "Snowflake uses a title-filtered public careers sitemap; completeness and remote eligibility require verification.",
+            "AWS uses bounded public search queries; source results may omit relevant roles.",
+            "Job-family counts classify retrieved titles only and do not demonstrate comprehensive family coverage.",
+            "Remote eligibility, posting activity, compensation, travel, interview expectations and qualifications require review.",
+            "The Gmail queries and application evidence are incomplete; an unmatched posting may still have been applied to.",
+            "Remotive listings are delayed by 24 hours and must retain attribution and their Remotive link.",
+        ],
+        "application_history": {
+            "candidate_messages": len(candidates),
+            "truncated_queries": candidate_data.get("truncated_queries", []),
+            "confirmed_requisitions": len(confirmed),
+            "role_level_evidence": len(role_evidence),
+            "recent_scan": candidate_data.get("recent_scan"),
+        },
+        "job_alerts": list(alert_leads.values()),
+        "alert_scan": (alert_data or {}).get("last_scan"),
+        "cycle_stages": (cycle_data or {}).get("stages", []),
+        "counts": {
+            "leads_after_source_filters_and_exact_deduplication": len(results),
+            "new_since_previous_run": sum(job["new_since_previous_run"] for job in results),
+            "sources_with_results_or_successful_response": successful,
+        },
+        "jobs": results,
+    }
+    update_screening_summary(report)
+    return report
+
+
+def save_report_update(report, latest, database):
+    with closing(open_database(database)) as connection, connection:
+        run_id = report.get("run_id")
+        if run_id is not None:
+            connection.execute(
+                "UPDATE runs SET report=? WHERE id=?",
+                (json.dumps(report, ensure_ascii=False), run_id),
+            )
+    gmail_reader.write_private_json(latest, report)
+    write_markdown(latest.with_suffix(".md"), report)
+
+
+def refresh_saved_resume_evidence(latest=LATEST, database=DATABASE, lock=LOCK):
+    """Refresh local keyword comparisons after a source resume is imported."""
+    os.umask(0o077)
+    with exclusive_run(lock):
+        with latest.open(encoding="utf-8") as handle:
+            report = json.load(handle)
+        paragraphs = job_search_agent.resume_paragraphs(ROOT / "resumes")
+        for job in report.get("jobs", []):
+            job["resume_evidence"] = job_search_agent.evidence_by_resume(job, paragraphs)
+        report["resume_comparison_updated_at"] = now()
+        save_report_update(report, latest, database)
+        return report
+
+
+def rescreen_saved(latest=LATEST, database=DATABASE, lock=LOCK):
+    """Reapply local evidence rules without contacting employers or Gmail."""
+    os.umask(0o077)
+    with exclusive_run(lock):
+        with latest.open(encoding="utf-8") as stream:
+            report = json.load(stream)
+        candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
+        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        reviews = applied_jobs.read_json(REVIEWS, {})
+        checked_at = now()
+        for job in report["jobs"]:
+            apply_screening(job, candidate_data, ledger, reviews.get(job["job_key"], {}), checked_at)
+        report["rescreened_at"] = checked_at
+        update_screening_summary(report)
+        save_report_update(report, latest, database)
+        return report
+
+
+def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False):
+    os.umask(0o077)
+    with exclusive_run(lock):
+        started = now()
+        with closing(open_database(database)) as connection:
+            cutoff = (datetime.fromisoformat(started) - timedelta(hours=24)).isoformat()
+            remotive_attempts = connection.execute("""
+                SELECT COUNT(*) FROM runs
+                WHERE started_at >= ?
+                  AND json_extract(report, '$.source_coverage.Remotive.status') IN ('searched', 'failed')
+            """, (cutoff,)).fetchone()[0]
+        remotive_deferred = (
+            "Employer-only refresh; no Remotive request." if employers_only else
+            "Four recent Remotive requests; deferred to respect the published usage guidance."
+            if remotive_attempts >= 4 else ""
+        )
+        jobs, coverage = job_search_agent.scan(remotive_deferred)
+        if not any(item.get("status") == "searched" or item.get("matches", 0) > 0
+                   for item in coverage.values()):
+            raise RuntimeError("No job source completed successfully; previous report preserved.")
+        candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
+        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        alert_data = applied_jobs.read_json(job_alerts.STORE, {"messages": {}})
+        cycle_data = applied_jobs.read_json(ROOT / "cycle-status.json", {"stages": []})
+        reviews = applied_jobs.read_json(REVIEWS, {})
+        alert_scan = alert_data.get("last_scan")
+        if alert_scan:
+            incomplete_bodies = sum(message.get("incomplete_body", False)
+                                    for message in alert_data.get("messages", {}).values())
+            coverage["Gmail: LinkedIn and Indeed alert emails"] = {
+                "status": "partial" if alert_scan["truncated_queries"] or incomplete_bodies else "searched",
+                "matches": sum(len(message.get("links", [])) for message in alert_data.get("messages", {}).values()),
+                "lookback": alert_scan["lookback"],
+                "last_scan": alert_scan["at"],
+                "issues": ([f"Incomplete alert queries: {', '.join(alert_scan['truncated_queries'])}"]
+                           if alert_scan["truncated_queries"] else [])
+                          + ([f"{incomplete_bodies} email bodies had skipped parts."] if incomplete_bodies else []),
+            }
+        for stage in cycle_data.get("stages", []):
+            if stage.get("name") == "gmail_alerts" and stage.get("status") in {"failed", "deferred"}:
+                status = coverage.setdefault("Gmail: LinkedIn and Indeed alert emails",
+                                             {"matches": 0, "issues": []})
+                status["status"] = "partial" if alert_scan else "failed"
+                status.setdefault("issues", []).append(
+                    f"Latest alert scan {stage['status']}: {stage.get('detail', 'No details')}"
+                )
+        with closing(open_database(database)) as connection, connection:
+            known = {row[0] for row in connection.execute("SELECT job_key FROM jobs")}
+            report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
+                                    cycle_data, reviews)
+            report["run_scope"] = "Employer-only refresh; saved Gmail evidence reused." if employers_only else "Scheduled workflow"
+            queue, reused = review_queue(connection, report["jobs"])
+            review_jobs = queue[:MAX_MODEL_REVIEWS_PER_CYCLE]
+            failures = []
+            completed = 0
+            for _, job, fingerprint in review_jobs:
+                try:
+                    quotes = model_review.review(job, ROOT)
+                    job["model_selected_quotes"] = model_review.validate_output(json.dumps(quotes), job)
+                    connection.execute(
+                        "INSERT OR REPLACE INTO model_reviews VALUES (?, ?, ?, ?, NULL)",
+                        (job["job_key"], fingerprint, now(), json.dumps(quotes, ensure_ascii=False)),
+                    )
+                    completed += 1
+                except (OSError, ValueError, RuntimeError) as exc:
+                    job["model_draft_error"] = f"{type(exc).__name__}: {exc}"
+                    failures.append(f"{job['job_key']}: {type(exc).__name__}: {exc}")
+                    connection.execute(
+                        "INSERT OR REPLACE INTO model_reviews VALUES (?, ?, ?, NULL, ?)",
+                        (job["job_key"], fingerprint, now(), job["model_draft_error"]),
+                    )
+            report["model_agent"] = {
+                "model": "Qwen2.5-3B-Instruct Q4_K_M",
+                "requested": len(review_jobs),
+                "completed": completed,
+                "reused": reused,
+                "remaining": len(queue) - len(review_jobs) + len(failures),
+                "failures": failures,
+                "notice": "Model-selected quotes are checked against source text and never change job dispositions.",
+            }
+            for job in report["jobs"]:
+                connection.execute(
+                    "INSERT INTO jobs(job_key, first_seen, last_seen) VALUES(?, ?, ?) "
+                    "ON CONFLICT(job_key) DO UPDATE SET last_seen=excluded.last_seen",
+                    (job["job_key"], started, report["completed_at"]),
+                )
+            cursor = connection.execute(
+                "INSERT INTO runs(started_at, completed_at, status, report) VALUES(?, ?, ?, ?)",
+                (started, report["completed_at"], report["status"],
+                 json.dumps(report, ensure_ascii=False)),
+            )
+            report["run_id"] = cursor.lastrowid
+            connection.execute("UPDATE runs SET report=? WHERE id=?",
+                               (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
+        gmail_reader.write_private_json(latest, report)
+        write_markdown(latest.with_suffix(".md"), report)
+        return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--run", action="store_true", help="Run one private screening pass")
+    modes.add_argument("--rescreen-saved", action="store_true", help="Reapply current rules to saved postings")
+    parser.add_argument("--employers-only", action="store_true", help="Refresh direct sources without querying Remotive")
+    args = parser.parse_args()
+    if args.employers_only and not args.run:
+        parser.error("--employers-only requires --run")
+    try:
+        report = rescreen_saved() if args.rescreen_saved else run(employers_only=args.employers_only)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile,
+            KeyError, ElementTree.ParseError) as exc:
+        print(f"Search failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 1
+    counts = report["counts"]
+    print(f"Saved screening run {report['run_id']}: {counts['shortlist']} shortlisted, "
+          f"{counts['needs_review']} need verification, {counts['excluded']} screened out.")
+    print("Coverage is incomplete. No applications were submitted.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

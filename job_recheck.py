@@ -1,0 +1,151 @@
+"""Recheck exact saved requisitions and persist user corrections."""
+
+import json
+import re
+import urllib.error
+import urllib.request
+from urllib.parse import urlencode, urlsplit
+
+import amazon_jobs
+import applied_jobs
+import gmail_reader
+import job_product
+import job_search_agent
+import snowflake_jobs
+
+FLAGS = {"flag_location": "location", "flag_pay": "base pay", "flag_requirements": "requirements"}
+ACTIONS = {"recheck", "applied", "not_applied", "clear_flag", *FLAGS}
+MAX_RESPONSE = 3_000_000
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def read_public(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "PersonalJobResearch/1.0"})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=12) as response:
+        raw = response.read(MAX_RESPONSE + 1)
+    if len(raw) > MAX_RESPONSE:
+        raise ValueError("Employer response exceeded the verification size limit.")
+    return raw
+
+
+def reread(job, fetch=read_public):
+    key = applied_jobs.job_key(job["url"])
+    if not key or key != job["job_key"]:
+        raise ValueError("No exact employer requisition is available for a direct recheck.")
+    parts = key.split(":")
+    source = parts[0]
+    try:
+        if source == "greenhouse" and parts[1] in job_search_agent.BOARDS and parts[2].isdigit():
+            board, number = parts[1:]
+            data = json.loads(fetch(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{number}"))
+            if str(data.get("id")) != number:
+                raise ValueError("The employer returned a different Greenhouse posting.")
+            fresh = job_search_agent.greenhouse_posting(data, board)
+        elif source == "amazon" and parts[1].isdigit():
+            number = parts[1]
+            params = urlencode({"base_query": number, "result_limit": 10, "offset": 0})
+            data = json.loads(fetch("https://www.amazon.jobs/en/search.json?" + params))
+            fresh = None
+            for row in data["jobs"]:
+                path = row.get("job_path") or ""
+                if amazon_jobs.JOB_PATH.fullmatch(path) and path.split("/")[3] == number:
+                    fresh = amazon_jobs.normalize(row, re.compile(r"."), job_search_agent.plain,
+                                                  include_ineligible=True)
+                    break
+            if fresh is None:
+                raise ValueError("Amazon's search did not return the exact requisition; status is unresolved.")
+        elif source == "snowflake" and snowflake_jobs.PATH.fullmatch(urlsplit(job["url"]).path):
+            url = "https://careers.snowflake.com" + urlsplit(job["url"]).path
+            data = snowflake_jobs.read_posting(url, fetch)
+            if str(data.get("title", "")).casefold().strip() != job["title"].casefold().strip():
+                raise ValueError("The employer page did not confirm the same job title.")
+            fresh = snowflake_jobs.normalized_posting(data, url, job_search_agent.plain)
+        else:
+            raise ValueError("This source does not support an exact automated recheck.")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in {404, 410} and source in {"greenhouse", "snowflake"}:
+            return {"posting_status": "closed", "checked_source": "Employer returned HTTP " + str(exc.code)}
+        raise
+    if applied_jobs.job_key(fresh["url"]) != key:
+        # Some Greenhouse boards publish a custom application URL; the matching board + ID above is authoritative.
+        if source != "greenhouse":
+            raise ValueError("Employer response did not match the saved requisition.")
+        fresh["url"] = job["url"]
+    if not fresh.get("title") or not fresh.get("description"):
+        raise ValueError("The employer did not provide the job title and full description.")
+    fresh.update(posting_status="listed", checked_source="Exact employer requisition rechecked")
+    return fresh
+
+
+def update_job(key, action, note, latest=job_product.LATEST, database=job_product.DATABASE,
+               lock=job_product.LOCK, reviews_path=job_product.REVIEWS):
+    if not isinstance(key, str) or not isinstance(action, str) or action not in ACTIONS:
+        raise ValueError("Choose a saved job and a supported review action.")
+    if not isinstance(note, str) or len(note) > 600 or (action in FLAGS and not note.strip()):
+        raise ValueError("Corrections need a note of 1–600 characters.")
+    with job_product.exclusive_run(lock):
+        with latest.open(encoding="utf-8") as stream:
+            report = json.load(stream)
+        job = next((row for row in report["jobs"] if row["job_key"] == key), None)
+        if job is None:
+            raise LookupError("That job is no longer in the latest saved search.")
+        if action in {"applied", "not_applied"} and applied_jobs.job_key(job["url"]) != key:
+            raise ValueError("Application status needs a recognized exact employer requisition.")
+        reviews = applied_jobs.read_json(reviews_path, {})
+        review = reviews.setdefault(key, {})
+        previous = review.get("note", "")
+        now = job_product.now()
+        updated_posting = False
+        if action == "recheck" or action in FLAGS:
+            try:
+                fresh = reread(job)
+                job.update(fresh)
+                if job["posting_status"] == "listed":
+                    job.pop("model_selected_quotes", None)
+                    job.pop("model_draft_error", None)
+                    try:
+                        paragraphs = job_search_agent.resume_paragraphs(job_product.ROOT / "resumes")
+                        job_search_agent.annotate_job(job, paragraphs)
+                    except (OSError, ValueError) as exc:
+                        job.update(resume_mentions={}, resume_evidence=[], keyword_coverage="not measured")
+                        job["resume_refresh_error"] = f"Could not refresh résumé evidence: {type(exc).__name__}"
+                status_message = job["checked_source"]
+                updated_posting = True
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                job["posting_status"] = "unverified"
+                job["checked_source"] = "Employer recheck did not complete."
+                status_message = f"Live employer verification unavailable: {exc}"
+        else:
+            status_message = "Saved locally; this does not submit or change an employer application."
+        if action in FLAGS:
+            review["flag"] = FLAGS[action]
+        elif action == "clear_flag":
+            review.pop("flag", None)
+        elif action in {"applied", "not_applied"}:
+            review["application"] = {"applied": "confirmed", "not_applied": "user_not_applied"}[action]
+        if note.strip():
+            review["note"] = note.strip()
+        review["updated_at"] = now
+        entry = {"action": action, "at": now, "note": note.strip() or previous}
+        review["history"] = [*review.get("history", []), entry][-20:]
+        candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
+        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        for record in report["jobs"]:
+            if record is job or "validation" not in record:
+                job_product.apply_screening(record, candidate_data, ledger, reviews.get(record["job_key"], {}),
+                                            now if record is job and (updated_posting or action == "recheck"
+                                                                      or action in FLAGS)
+                                            else record.get("screened_at", report["completed_at"]))
+        job_product.update_screening_summary(report)
+        gmail_reader.write_private_json(reviews_path, reviews)
+        job_product.save_report_update(report, latest, database)
+        return {
+            "message": status_message, "title": job["title"], "lane": job["validation"]["lane"],
+            "location": job["validation"]["location"]["detail"], "pay": job["salary_status"],
+            "posting": job["validation"]["posting"], "application": job["application_status"],
+        }
