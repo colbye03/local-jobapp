@@ -28,14 +28,11 @@ STATE_BY_KEY = {key.casefold(): name for name, abbreviation in STATES for key in
 _STATE_FULL = "|".join(re.escape(name) for name, _ in sorted(STATES, key=lambda pair: -len(pair[0])))
 _STATE_ABBR = "|".join(abbreviation for _, abbreviation in STATES)
 _STATE_TOKEN = re.compile(rf"(?i:\b(?:{_STATE_FULL})\b)|(?-i:\b(?:{_STATE_ABBR})\b)")
-_STATE_LIST = rf"(?:{_STATE_TOKEN.pattern})(?:\s*(?:,|/|;|and|or|&)\s*(?:{_STATE_TOKEN.pattern}))*"
+_STATE_LIST = rf"(?:{_STATE_TOKEN.pattern})(?:\s*(?:,\s*(?:(?:and|or)\s+)?|/|;|and|or|&)\s*(?:{_STATE_TOKEN.pattern}))*"
 _STATE_RESTRICTIONS = (
     re.compile(rf"\bonly\s+(?:available\s+)?(?:in|from|within|to)\s+(?P<states>{_STATE_LIST})", re.I),
     re.compile(rf"\b(?:remote(?:\s+work)?|employment|positions?|roles?)\s+(?:is|are)?\s*"
                rf"(?:only|limited|restricted)\s+(?:available\s+)?(?:to|in|from|within)\s+(?P<states>{_STATE_LIST})", re.I),
-    re.compile(rf"\b(?:available|eligible|open|hiring|recruiting)\s+(?:only\s+)?(?:to\s+)?"
-               rf"(?:residents?\s+of|candidates?\s+in|applicants?\s+in|in|from|within)\s+"
-               rf"(?P<states>{_STATE_LIST})", re.I),
     re.compile(rf"\b(?:must|requires?)\s+(?:currently\s+)?(?:live|reside|be based|be located)\s+"
                rf"in\s+(?P<states>{_STATE_LIST})", re.I),
     re.compile(rf"\b(?P<states>{_STATE_LIST})\s+(?:residents|candidates|applicants)\s+only\b", re.I),
@@ -45,6 +42,12 @@ _STATE_EXCLUSIONS = (
     re.compile(rf"\b(?:excluding|except(?:\s+for)?|not\s+(?:available|eligible|open)\s+(?:in|to)|"
                rf"(?:cannot|can.t|do\s+not|don.t)\s+hire\s+(?:in|from)|not\s+open\s+to)\s+"
                rf"(?:residents?\s+of\s+|candidates?\s+from\s+)?(?P<states>{_STATE_LIST})", re.I),
+    re.compile(rf"\b(?:applicants?|candidates?|residents?)\s+must\s+not\s+"
+               rf"(?:live|reside|be based|be located)\s+in\s+(?P<states>{_STATE_LIST})", re.I),
+)
+_STATE_AFFIRMATIVE = re.compile(
+    rf"\bresidents?\s+of\s+(?P<states>{_STATE_LIST})\s+"
+    r"(?:may|can|are eligible to)\s+apply\b", re.I,
 )
 _STATE_POST_EXCLUSION = re.compile(
     rf"\b(?P<state>{_STATE_TOKEN.pattern})(?:\s+(?:residents|candidates|applicants))?\s+"
@@ -63,7 +66,7 @@ TEXAS_REMOTE = re.compile(
 NATIONWIDE_REMOTE = re.compile(
     r"\b(?:remote(?:ly)?\s+(?:from|in|across)\s+anywhere\s+"
     r"(?:in\s+)?(?:the\s+)?(?:United States|U\.?S\.?A?)|"
-    r"remote\s+(?:work\s+)?in\s+all\s+50\s+states|"
+    r"remote\s+(?:work\s+)?(?:in|from)\s+all\s+50\s+(?:states|United States)|"
     r"work\s+(?:remotely\s+)?from\s+anywhere\s+in\s+(?:the\s+)?(?:United States|U\.?S\.?A?))\b", re.I,
 )
 TEXAS_EXCLUDED = re.compile(
@@ -197,15 +200,23 @@ def _state_exclusion(text, state):
         for match in pattern.finditer(str(text or "")):
             if target.search(match.group("states")):
                 return match
-    match = _STATE_POST_EXCLUSION.search(str(text or ""))
-    return match if match and target.fullmatch(match.group("state")) else None
+    for match in _STATE_POST_EXCLUSION.finditer(str(text or "")):
+        if target.fullmatch(match.group("state")):
+            return match
+    return None
 
 
 def _profile(profile):
-    try:
-        return candidate_profile.validate(profile)
-    except candidate_profile.ProfileError:
-        return candidate_profile.defaults()
+    return candidate_profile.load() if profile is None else candidate_profile.validate(profile)
+
+
+def _city_state_pair(text, cities, state):
+    if not cities:
+        return None
+    names = "|".join(re.escape(city) for city in sorted(cities, key=len, reverse=True))
+    city = rf"\b(?:{names})(?:-fort worth)?\b"
+    state_pattern = _state_pattern(state)
+    return re.search(rf"(?:{city}\s*,?\s+{state_pattern}|{state_pattern}\s*,?\s+{city})", text, re.I)
 
 
 def location_check(job, profile=None):
@@ -233,16 +244,19 @@ def location_check(job, profile=None):
     limitation = next((match for match in REMOTE_LIMIT.finditer(description)
                        if not re.match(rf"\s+{_state_pattern(home_state)}\b",
                                        description[match.end():], re.I)), None)
-    no_remote = re.search(r"\b(?:no remote (?:work|option)|not (?:a |eligible for )?remote)\b", description, re.I)
+    no_remote = re.search(r"\b(?:no remote (?:work|option|arrangement)|not (?:a |eligible for )?remote)\b",
+                          description, re.I)
     workplace = str(job.get("workplace_type", "")).lower()
     metro_cities = _metro_cities(profile, home_state)
-    metro_pattern = r"\b(?:" + "|".join(re.escape(city) for city in sorted(metro_cities, key=len, reverse=True)) + r")\b"
-    local_city = re.search(metro_pattern, location, re.I) if metro_cities else None
-    home_state_in_location = re.search(_state_pattern(home_state), location)
+    location_parts = re.split(r";|\n", location)
+    local_parts = [part for part in location_parts if _city_state_pair(part, metro_cities, home_state)]
     allowed_home = next((item for item in restrictions if home_state in item["states"]), None)
+    affirmative = next((match for match in _STATE_AFFIRMATIVE.finditer(description)
+                        if home_state in _state_names(match.group("states"))), None)
     positive = bool(remote or nationwide or job.get("plain_us_remote") or allowed_home
-                    or (local_city and home_state_in_location))
-    conflicting_evidence = explicit_exclusion or restricted_out or (no_remote and positive)
+                    or affirmative or local_parts)
+    remote_claim = remote or nationwide or job.get("plain_us_remote") or workplace == "remote"
+    conflicting_evidence = explicit_exclusion or restricted_out or (no_remote if remote_claim else None)
     if conflicting_evidence:
         evidence = conflicting_evidence.group() if hasattr(conflicting_evidence, "group") \
             else conflicting_evidence["evidence"]
@@ -271,12 +285,18 @@ def location_check(job, profile=None):
                     or workplace == "remote" else "unspecified",
                     "evidence": allowed_home["evidence"],
                     "detail": f"Employer's eligible-state restriction explicitly includes {home_state}."}
-        if workplace == "remote" and re.search(r"\b(?:United States|U\.?S\.?)\b", location, re.I):
+        if affirmative and (re.search(r"\bremote\b", location + " " + description, re.I)
+                            or workplace == "remote"):
+            return {"status": "verified", "eligibility": "verified_eligible", "arrangement": "remote",
+                    "evidence": affirmative.group(),
+                    "detail": f"Employer explicitly allows {home_state} residents to apply remotely."}
+        if (workplace == "remote" or re.search(r"\bremote\b", location, re.I)) and re.search(
+                r"(?i:\bUnited States\b|\bU\.S\.?\b)|\bUS\b", location):
             return {"status": "unclear", "eligibility": "likely_eligible", "arrangement": "remote",
                     "evidence": location,
                     "detail": f"U.S. remote listing may include {home_state}, but the employer's eligible-state evidence is not explicit."}
-    for part in re.split(r";|\n", location):
-        if local_city and local_city.group() in part and home_state_in_location:
+    for part in location_parts:
+        if part in local_parts:
             onsite = re.search(r"\bon[\s-]?site\b|\bin[\s-]office\b", part, re.I)
             hybrid = re.search(r"\bhybrid\b", part, re.I) or re.search(
                 r"\bhybrid (?:work (?:model|schedule|arrangement)|schedule|role|position|arrangement)\b"
@@ -301,6 +321,12 @@ def location_check(job, profile=None):
                     "detail": {"onsite": "DFW listed; onsite, for selective review.",
                                "hybrid": "DFW listed with hybrid wording; confirm office days.",
                                "unspecified": "DFW office listed; remote/hybrid terms not stated."}[arrangement]}
+    outside_states = _state_names(location) - {home_state}
+    onsite_required = (re.search(r"\bon[\s-]?site\b|\bin[\s-]office\b", location, re.I)
+                       or workplace == "on-site")
+    if outside_states and home_state not in _state_names(location) and onsite_required and no_remote:
+        return {"status": "excluded", "eligibility": "verified_ineligible", "evidence": location,
+                "detail": f"Employer requires onsite attendance outside {home_state} and offers no remote option."}
     if location and re.search(r"\b(?:remote|United States|U\.?S\.?)\b", location, re.I):
         return {"status": "unclear", "eligibility": "eligibility_unknown", "evidence": location,
                 "detail": f"No explicit {home_state}-remote or configured metro eligibility found; a remote label alone does not qualify."}
@@ -318,6 +344,11 @@ def _pay_region(description, match, home_state):
     line_end = description.find("\n", match.end())
     line_end = len(description) if line_end < 0 else line_end
     line = description[line_start:line_end]
+    offset = match.start() - line_start
+    boundaries = list(re.finditer(r"(?<=[.!?;])\s+(?=[A-Z])", line))
+    start = max((boundary.end() for boundary in boundaries if boundary.end() <= offset), default=0)
+    end = min((boundary.start() for boundary in boundaries if boundary.start() >= offset), default=len(line))
+    line = line[start:end]
     matches = [match for match in _STATE_TOKEN.finditer(line) if STATE_BY_KEY.get(match.group().casefold())]
     if len({STATE_BY_KEY[match.group().casefold()] for match in matches}) > 1:
         return "ambiguous", "", "Multiple state labels occur in the salary line."
@@ -348,20 +379,21 @@ def base_pay_check(job, location, profile=None):
     profile = _profile(profile)
     home_state = _home_state(profile)
     settings = profile["compensation"]
-    pay = {}
+    pay = {} if home_state else {"detail": "Candidate home state is not a recognized U.S. state."}
     matches = []
     nonmatching_regions = []
-    if job.get("employer_posting") and job.get("source", "").startswith("Amazon Jobs"):
+    if home_state and job.get("employer_posting") and job.get("source", "").startswith("Amazon Jobs"):
         heading = re.search(r"\bbase salary range for this (?:position|role) is listed below\b", description, re.I)
         if heading:
             bands = description[heading.end():heading.end() + 6000]
             for match in AWS_CITY_PAY.finditer(bands):
                 city = match["city"].casefold()
                 metro_cities = _metro_cities(profile, home_state)
-                if ((any(re.fullmatch(city_pattern, city, re.I) for city_pattern in metro_cities)
-                     and re.search(_state_pattern(home_state), job.get("location", ""), re.I)
-                     and re.search(rf"\b{re.escape(city)}\b", job["location"], re.I))
-                        or (location.get("arrangement") == "remote" and city.startswith(("virtual", "remote")))):
+                if home_state == "Texas" and (
+                    (city in {value.casefold() for value in metro_cities}
+                     and _city_state_pair(job.get("location", ""), [city], home_state))
+                    or (location.get("arrangement") == "remote" and city.startswith(("virtual", "remote")))
+                ):
                     matches.append((whole_dollars(match["low"]), whole_dollars(match["high"]), match.group()))
             if not matches and AWS_OTHER_BANDS.search(bands):
                 pay["detail"] = "Employer publishes geographic bands but none matched a verified Texas option."
@@ -402,7 +434,7 @@ def base_pay_check(job, location, profile=None):
         else:
             pay.update(status="meets", detail=f"Published annual base band starts at or above ${settings['minimum_base']:,}.")
     else:
-        pay.update(status="unverified", evidence="")
+        pay.update(status="unverified", evidence="", target_status="unknown")
         pay.setdefault("detail", f"Multiple base ranges; the applicable {home_state} band could not be isolated." if ranges
                        else f"Geographic pay band(s) found for other regions only ({', '.join(sorted({name for name, _ in nonmatching_regions}))}); no {home_state} band was verified."
                        if nonmatching_regions else "No unambiguous annual U.S. base range. OTE and total compensation do not count.")
@@ -488,7 +520,8 @@ def screen(job, review=None, profile=None):
             "shortlist" if (posting == "listed" and location["status"] == "verified"
                             and pay["status"] == "meets"
                             and (arrangement in {"remote", "hybrid"}
-                                 or arrangement == "onsite" and pay.get("high", 0) >= 200_000)
+                                 or arrangement == "onsite"
+                                 and pay.get("high", 0) >= profile["compensation"]["priority_base"])
                             and not flag and not requirements["travel_flag"] and requirements["required"])
             else "needs_review")
     return {"lane": lane, "location": location, "pay": pay, "requirements": requirements,
@@ -510,5 +543,5 @@ def priority(job):
         arrangement,
         0 if low >= priority_base else 1 if low >= target else 2 if low >= (minimum + target) / 2
         else 3 if low >= minimum else 4 if high >= target else 5 if high >= minimum else 6,
-        -high, job["title"],
+        -high, job["company"], job["title"],
     )

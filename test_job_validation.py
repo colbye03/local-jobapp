@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 import job_product
 import job_recheck
 import job_validation
+import candidate_profile
 
 
 def employer_job(**changes):
@@ -23,6 +24,27 @@ def employer_job(**changes):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_validation_uses_saved_profile_and_rejects_invalid_profile(self):
+        profile = candidate_profile.defaults()
+        profile["compensation"]["target_base"] = 220000
+        profile["compensation"]["priority_base"] = 230000
+        job = employer_job(location="Remote - Texas",
+                           description="Texas annual base salary: $195,000-$210,000.")
+        with patch.object(candidate_profile, "load", return_value=profile):
+            self.assertEqual(job_validation.screen(job)["pay"]["target_status"], "below")
+        with self.assertRaises(candidate_profile.ProfileError):
+            job_validation.screen(job, profile={"location": {"home_state": 123}})
+
+    def test_unknown_home_state_keeps_location_and_pay_unverified(self):
+        profile = candidate_profile.defaults()
+        profile["location"]["home_state"] = "Atlantis"
+        result = job_validation.screen(employer_job(), profile=profile)
+        self.assertEqual(result["location"]["eligibility"], "eligibility_unknown")
+        self.assertEqual(result["pay"]["status"], "unverified")
+        self.assertEqual(result["pay"]["region_status"], "unknown")
+        self.assertEqual(result["pay"]["target_status"], "unknown")
+        self.assertNotEqual(result["lane"], "shortlist")
+
     def test_aws_reads_dallas_base_band_not_other_cities_or_equity(self):
         job = employer_job(
             source="Amazon Jobs: AWS",
@@ -64,11 +86,19 @@ class ValidationTests(unittest.TestCase):
         tx = employer_job(location="Remote - Texas")
         self.assertEqual(job_validation.location_check(tx)["arrangement"], "remote")
         excluded = employer_job(location=tx["location"], description="Available in the U.S., excluding NY and Texas.")
-        self.assertEqual(job_validation.location_check(excluded)["eligibility"], "conflicting_evidence")
+        excluded_location = job_validation.location_check(excluded)
+        self.assertEqual(excluded_location["status"], "unclear")
+        self.assertEqual(excluded_location["eligibility"], "conflicting_evidence")
         self.assertNotEqual(job_validation.screen(excluded)["lane"], "shortlist")
         for description in ("Remote in Texas is not available.",
                             "Texas residents are not eligible for this remote role.",
-                            "TX applicants cannot apply."):
+                            "TX applicants cannot apply.",
+                            "Residents of Texas may not apply.",
+                            "California residents are not eligible. Texas residents are not eligible.",
+                            "Florida residents cannot apply; Texas residents cannot apply.",
+                            "Remote applicants must not reside in California, Nevada, or Texas.",
+                            "No remote work is available for this position.",
+                            "This remote position is not available in Texas."):
             with self.subTest(description=description):
                 result = job_validation.screen(employer_job(location="Remote - Texas",
                                                             description=description + " Base salary $190,000 - $220,000."))
@@ -99,6 +129,81 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(texas["pay"]["target_status"], "below")
         self.assertIn("Texas", texas["pay"]["evidence"])
 
+    def test_sentences_isolate_salary_region_without_guessing_mixed_bands(self):
+        cases = (
+            ("Eligible states: TX, FL, CO. Base salary for Texas: $175,000 to $185,000 annually. "
+             "Base salary for Florida: $220,000 to $240,000 annually.",
+             "candidate_region", 175000, 185000, "below"),
+            ("Texas annual base salary: $195,000-$220,000. "
+             "California annual base salary: $225,000-$260,000.",
+             "candidate_region", 195000, 220000, "meets"),
+            ("Available only to California and New York residents. "
+             "Florida base salary is $195,000 to $230,000 annually.",
+             "other_region_only", 0, 0, "unknown"),
+            ("Texas and California annual base salary: $195,000-$220,000.",
+             "unknown", 0, 0, "unknown"),
+            ("Annual base salary: $190,000-$220,000. Contract hourly rate: $100-$120.",
+             "unknown", 0, 0, "unknown"),
+        )
+        for description, region, low, high, target in cases:
+            with self.subTest(description=description):
+                result = job_validation.screen(employer_job(location="Remote - Texas", description=description))
+                pay = result["pay"]
+                self.assertEqual(pay["region_status"], region)
+                self.assertEqual((pay.get("low", 0), pay.get("high", 0)), (low, high))
+                self.assertEqual(pay["target_status"], target)
+
+    def test_explicit_residency_nationwide_and_onsite_location_evidence(self):
+        cases = (
+            ("US Remote", "Residents of Texas, Arizona and Ohio may apply.", "verified_eligible"),
+            ("US Remote", "Residents of California, Arizona, and Texas may apply.", "verified_eligible"),
+            ("US Remote", "Remote applicants must not reside in Texas or California.", "verified_ineligible"),
+            ("US Remote", "Remote work from all 50 United States is permitted.", "verified_eligible"),
+            ("Remote - US", "Eligible state list is undisclosed.", "likely_eligible"),
+            ("Tampa, Florida (Onsite)", "This position requires onsite attendance in Tampa, Florida. "
+             "No remote arrangement is offered.", "verified_ineligible"),
+            ("Remote - Texas", "Remote applicants must not reside in Texas or California.", "conflicting_evidence"),
+        )
+        for location, description, expected in cases:
+            with self.subTest(location=location, description=description):
+                result = job_validation.location_check(employer_job(location=location, description=description))
+                self.assertEqual(result["eligibility"], expected)
+
+    def test_product_availability_does_not_verify_remote_work_eligibility(self):
+        job = employer_job(location="Remote - US",
+                           description="Our products are available in Texas. "
+                                       "The role is remote with eligible states undisclosed.")
+        result = job_validation.screen(job)
+        self.assertNotEqual(result["location"]["status"], "verified")
+        self.assertNotEqual(result["lane"], "shortlist")
+
+    def test_local_onsite_and_no_remote_are_not_conflicting(self):
+        job = employer_job(location="Dallas, Texas (Onsite)",
+                           description="This is not a remote position.")
+        result = job_validation.location_check(job)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["arrangement"], "onsite")
+
+    def test_city_and_state_must_belong_to_the_same_location(self):
+        job = employer_job(location="Arlington, Virginia (Onsite); Austin, Texas",
+                           workplace_type="on-site",
+                           source="Amazon Jobs: AWS",
+                           description="The base salary range for this position is listed below.\n"
+                                       "USA, TX, Arlington - 190,000.00 - 220,000.00 USD annually")
+        result = job_validation.screen(job)
+        self.assertNotEqual(result["location"]["status"], "verified")
+        self.assertEqual(result["pay"]["status"], "unverified")
+        job["location"] = "United States, Texas, Dallas; United States, Washington, Redmond"
+        self.assertEqual(job_validation.location_check(job)["status"], "verified")
+
+    def test_texas_amazon_band_not_applied_to_another_home_state(self):
+        profile = candidate_profile.defaults()
+        profile["location"]["home_state"] = "Florida"
+        job = employer_job(location="Remote, Florida", source="Amazon Jobs: AWS",
+                           description="The base salary range for this position is listed below.\n"
+                                       "USA, TX, Virtual Location - 190,000.00 - 220,000.00 USD annually")
+        self.assertEqual(job_validation.screen(job, profile=profile)["pay"]["status"], "unverified")
+
     def test_shortlist_requires_a_confirmed_floor_and_respects_arrangement_preference(self):
         original = employer_job()
         cases = (
@@ -113,6 +218,14 @@ class ValidationTests(unittest.TestCase):
                 result = job_validation.screen({**original, "location": location, "description":
                                                original["description"].replace("$190,000 to $225,000", band)})
                 self.assertEqual(result["lane"], expected)
+
+    def test_onsite_shortlist_respects_saved_priority_threshold(self):
+        profile = candidate_profile.defaults()
+        profile["compensation"]["priority_base"] = 230000
+        job = employer_job(location="Dallas, TX (Onsite)")
+        result = job_validation.screen(job, profile=profile)
+        self.assertEqual(result["lane"], "needs_review")
+        self.assertTrue(any("$230,000" in blocker for blocker in result["blockers"]))
 
     def test_greenhouse_nested_html_preserves_required_section_and_shortlist_is_not_a_recommendation(self):
         body = "&lt;p&gt;Annual base salary $190,000 - $215,000.&lt;/p&gt;&lt;h2&gt;What we look for&lt;/h2&gt;" \
@@ -158,13 +271,15 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(job_product.prepare_report([job], {}, {}, {}, "start", "end", set(),
                                                         reviews=corrections)["counts"]["skip_confirmed_application"], 1)
 
-    def test_priority_ignores_the_employer_name(self):
+    def test_priority_uses_the_employer_name_as_a_stable_tiebreaker(self):
         def priority_of(company):
             job = employer_job(company=company)
             job["validation"] = job_validation.screen(job)
             return job_validation.priority(job)
 
-        self.assertEqual(priority_of("Aardvark Data"), priority_of("Zebra Analytics"))
+        first, second = priority_of("Aardvark Data"), priority_of("Zebra Analytics")
+        self.assertEqual(first[:-2], second[:-2])
+        self.assertLess(first, second)
 
     def test_priority_ranks_texas_remote_and_dfw_hybrid_ahead_of_other_locations_and_higher_pay_ahead(self):
         def priority_of(**changes):
