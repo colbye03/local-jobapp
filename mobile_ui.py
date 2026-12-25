@@ -292,6 +292,11 @@ STYLE = r"""
   .kv{grid-template-columns:minmax(0,1fr);gap:2px}
   .kv strong{margin-bottom:8px}
 
+  /* Résumé and source links: touch-sized pills in place of sentence fragments. */
+  .m-links .m-sep{display:none}
+  .m-links .m-sep.m-lead{display:block;height:0;overflow:hidden;visibility:hidden}
+  .m-links>a{display:inline-flex;align-items:center;min-height:44px;margin:3px 8px 3px 0;padding:0 14px;border:1px solid var(--line-strong);border-radius:10px;
+    background:var(--surface-2);font-size:.9rem;font-weight:620;text-decoration:none;overflow-wrap:anywhere}
   /* Watchlist, agents, résumés, profile. */
   #watchlist>ul>li{padding:14px;border-radius:16px}
   #watchlist>ul>li button,#watchlist>ul>li a.button{width:100%;margin:6px 0 0}
@@ -812,9 +817,35 @@ SCRIPT = pwa.REGISTRATION_SCRIPT + r"""
   }
   const labelTables = scope => $$('table.data', scope).forEach(labelTable);
   labelTables(document);
+
+  // ---- Résumé and source links are sentence fragments on desktop; phones get touch-sized pills -------------
+  // The " · " separators are wrapped, not removed, so desktop text and layout stay exactly as they were.
+  const RESUME_LINK = 'a[href^="/resume-file"],a[href^="/resume-compare"],a[href^="/application-agent-resume"]';
+  const linkOnly = holder => [...holder.childNodes].every(node =>
+    node.nodeType === 3 ? /^[\s·]*$/.test(node.textContent) : node.nodeType === 1 && node.tagName === 'A');
+  function pillLinks(scope) {
+    $$('li > a, p > a', scope).forEach(link => {
+      const holder = link.parentElement;
+      if (holder.classList.contains('m-links') || !(link.matches(RESUME_LINK) || linkOnly(holder))) return;
+      holder.classList.add('m-links');
+      for (const item of [...holder.children].filter(child => child.tagName === 'A')) {
+        const before = item.previousSibling;
+        const match = before && before.nodeType === 3 ? /\s*·\s*$/.exec(before.textContent) : null;
+        if (!match) continue;
+        const separator = el('span', {class: 'm-sep'});
+        separator.textContent = match[0];
+        if (item === holder.querySelector(':scope > a') && before.textContent.slice(0, match.index).trim()) separator.classList.add('m-lead');
+        before.textContent = before.textContent.slice(0, match.index);
+        before.after(separator);
+      }
+    });
+  }
+  pillLinks(main);
   new MutationObserver(records => {
     for (const record of records) for (const node of record.addedNodes) {
-      if (node.nodeType === 1) { if (node.matches('table.data')) labelTable(node); else labelTables(node); }
+      if (node.nodeType !== 1) continue;
+      if (node.matches('table.data')) labelTable(node); else labelTables(node);
+      pillLinks(node);
     }
   }).observe(main, {childList: true, subtree: true});
 

@@ -5,7 +5,9 @@ skip when neither is available. They prove layout and behaviour in an engine; th
 physical iPhone or Android phone.
 """
 
+import html
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -329,6 +331,33 @@ class Interaction(BrowserCase):
         self.assertEqual([entry["method"] for entry in seen], ["POST"])
         self.assertTrue(seen[0]["csrf"], "the existing CSRF header is still sent")
         self.assertIs(seen[0]["body"]["saved"], True)
+
+    def test_resume_links_become_touch_sized_actions_with_unchanged_targets(self):
+        _, page = self.open("iphone-15")
+        before = self.fixture.page(self.fixture.sign_in())
+        expected = sorted(set(html.unescape(href) for href in re.findall(r'href="(/resume-(?:file|compare)\?[^"]+)"', before)))
+        self.assertEqual(len(expected), 3, expected)
+        page.locator(".job-row").first.locator(":scope > summary").click()
+        page.wait_for_selector(".job-row[open] .m-detail-bar")
+        page.locator(".job-row[open] summary", has_text="Generated résumés").click()
+        links = page.locator(".job-row[open] li.m-links > a")
+        self.assertEqual(links.count(), 3)
+        self.assertEqual(sorted(links.evaluate_all("nodes => nodes.map(n => n.getAttribute('href'))")), expected)
+        for box in links.evaluate_all("nodes => nodes.map(n => { const b = n.getBoundingClientRect(); return [b.width, b.height]; })"):
+            self.assertGreaterEqual(min(box), 43.5)
+        self.assertFalse(page.locator(".job-row[open] li.m-links .m-sep").first.is_visible())
+        self.show(page, "market-ats")
+        for height in page.evaluate("[...document.querySelectorAll('#market-ats p.m-links > a')].map(n => n.getBoundingClientRect().height)"):
+            self.assertGreaterEqual(height, 43.5)
+
+    def test_resume_link_text_is_unchanged_on_desktop(self):
+        _, page = self.open("desktop")
+        page.locator(".job-row").first.locator(":scope > summary").click()
+        page.locator(".job-row[open] summary", has_text="Generated résumés").click()
+        item = page.locator(".job-row[open] li.m-links")
+        self.assertRegex(item.inner_text(), r"CST · Word · PDF preview · Compare with master$")
+        self.assertTrue(page.locator(".job-row[open] li.m-links .m-sep").first.is_visible())
+        self.assertLess(item.locator("a").first.bounding_box()["height"], 30)
 
     def test_card_tables_label_every_cell(self):
         _, page = self.open("iphone-15")
