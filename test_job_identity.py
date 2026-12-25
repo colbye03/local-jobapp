@@ -51,6 +51,10 @@ class NormalisationTests(unittest.TestCase):
 
 
 class IdentityKeyTests(unittest.TestCase):
+    def test_requisition_prefixes_are_ignored_and_short_ids_are_not_trusted(self):
+        self.assertEqual({ji.requisition_key(v) for v in ("R-12345", "REQ-12345", "Requisition 12345", "12345")},
+                         {"12345"})
+        self.assertEqual((ji.requisition_key("7"), ji.requisition_key(""), ji.requisition_key(None)), ("", "", ""))
     def test_same_role_on_linkedin_indeed_and_an_ats_share_a_key(self):
         linkedin = job("LinkedIn", title="Sr. Data Architect (Remote)", location="Remote")
         indeed = job("Indeed", company="ACME, Inc.", title="Senior Data Architect - Remote", location="Remote - US")

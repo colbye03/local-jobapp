@@ -56,7 +56,7 @@ US_WIDE = re.compile(r"\b(?:united states|usa|u\.s\.a?\.?|nationwide|us)\b|\bthe
 TRACKING = re.compile(r"^(?:utm_.*|gclid|fbclid|trk|trkinfo|tracking.*|refid|ref|src|source|lipi|mc_.*|from|"
                       r"campaign|medium|referrer|rcm|eid)$", re.I)
 EMPLOYER_RANK = {"direct employer": 0, "aggregator": 1, "email alert": 2}
-REQUISITION_PREFIX = re.compile(r"^(?:requisition|req)", re.I)
+REQUISITION_PREFIX = re.compile(r"^(?:requisition|req|r(?=\d))", re.I)
 # Fields a dropped copy may fill in on the kept copy when the kept copy lacks them.
 FILLABLE = ("requisition_id", "employer_id", "ats", "board", "employer_posting_url", "apply_url", "posted",
             "structured_pay", "department", "workplace", "location", "updated", "company")
