@@ -1,0 +1,249 @@
+# Northstar on your phone
+
+Northstar is a Progressive Web App (PWA). The same dashboard that runs on the mini PC can be installed on an iPhone or
+Android phone, reached privately over your own Tailscale network, at home or away. There is one backend, one SQLite
+database and one local model; the phone is only a screen and keyboard.
+
+> **Status: implemented and tested in a browser, not yet deployed.** Everything below under
+> [Production setup](#production-setup-requires-approval) changes the mini PC's networking and must be approved before it
+> is done. Nothing in this repository enables it: with no configuration the dashboard behaves exactly as before and
+> accepts only `127.0.0.1` / `localhost`. Phone installation has **not** been validated on a physical iOS or Android
+> device, and remote connectivity has **not** been tested through a real tailnet; see [Limitations](#limitations).
+
+## Design
+
+```mermaid
+flowchart LR
+    Phone["Phone<br/>Tailscale app + Northstar PWA"] -- "WireGuard (tailnet only)" --> TS["Tailscale on Windows<br/>tailscale serve · HTTPS :443"]
+    TS -- "http://127.0.0.1:8765<br/>+ X-Forwarded-* / Tailscale-User-*" --> Dash["Northstar dashboard<br/>(WSL, loopback only)"]
+    Dash --> DB[("SQLite")]
+    Dash -- "server-side only" --> LLM["Local model<br/>127.0.0.1:8081 (keyed)"]
+```
+
+* The dashboard still listens only on `127.0.0.1:8765`. Tailscale Serve is a reverse proxy on the same machine that
+  accepts HTTPS from devices in your tailnet and forwards to that loopback port.
+* The inference server (`8081`) and both SQLite databases are never proxied, never published, and never reachable from
+  the phone. The phone talks to the dashboard, and the dashboard calls the model exactly as it does today.
+* The web address is the same at home and away: `https://<mini-pc>.<tailnet>.ts.net`. On home Wi-Fi, Tailscale
+  connects the phone to the mini PC directly when it can, and relays only when it must. No router port forwarding.
+* HTTPS is required. Browsers only allow installation and service workers on secure origins, and the sign-in cookie is
+  `Secure`.
+
+### Options considered
+
+| Option | Verdict |
+|---|---|
+| **Tailscale Serve on the Windows host, proxying to `127.0.0.1:8765`** | **Recommended.** Tailnet-only, real HTTPS certificate, no new listener, no firewall rule, no router change. |
+| Tailscale inside WSL | Not recommended. A second node tied to WSL's lifecycle and networking, and WSL still has to be kept running. |
+| Tailscale Funnel, Cloudflare Tunnel, ngrok, router port forwarding | **Rejected.** Each exposes the application to the public internet. |
+| Bind the dashboard to the LAN or tailnet address | Rejected. Widens the listener, adds certificate handling to the app and the Windows firewall. |
+| Plain tailnet IP over HTTP | Rejected. WireGuard encrypts the traffic, but browsers will not install a PWA or run its service worker without HTTPS. |
+
+Tailscale references (check them again at setup time; commands and console wording change):
+[Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) ·
+[Enabling HTTPS](https://tailscale.com/docs/how-to/set-up-https-certificates)
+
+## Security model
+
+| Concern | How it is handled |
+|---|---|
+| No public exposure | The listener is loopback-only. Serve is tailnet-only. Funnel is never used and must be verified off. |
+| HTTPS | Certificate issued for the machine's `*.ts.net` name by Tailscale; `Strict-Transport-Security` is sent only on private-host responses; the session cookie is `Secure`. |
+| Authentication | Unchanged: a one-use link valid for 3 minutes is exchanged for a 30-day `HttpOnly; Secure; SameSite=Strict` cookie. **Tailscale identity headers never create a session.** |
+| Host / Origin / CSRF | A private request is accepted only under a `*.ts.net` host that **you configured**, and only if the proxy context is consistent (HTTPS, matching `X-Forwarded-Host`, a single tailnet source address, no unexpected proxy headers). A *loopback* request that carries any forwarding header is rejected, so a local process cannot impersonate the proxy. The expected `Origin` is derived from the accepted Host, never from a header. CSRF tokens and the existing session checks are unchanged. |
+| Optional account allowlist | `tailscale_users` limits access to named Tailscale logins, in addition to the application sign-in. |
+| Résumé downloads and private career data | Same authenticated, `Cache-Control: no-store` routes as on desktop. The service worker never handles them. |
+| Data on the phone | The service worker keeps an **exact allowlist of public assets** (icons, mark, offline page) and nothing else. It never stores pages, API responses, chat, approvals or downloads. No IndexedDB and no offline copy of your jobs. `localStorage` holds only the theme choice. Signing out clears the cookie. |
+| Offline | Opening the app offline shows a notice, never a stale private page. Writes attempted offline fail visibly with "Nothing was saved or sent." and are never queued or replayed. |
+| Lost phone | `job_dashboard.py --revoke-sessions` ends every browser session; remove the device from the Tailscale admin console. |
+
+The operating system can still snapshot the screen for the app switcher, and a downloaded résumé lives in the phone's
+file storage until you delete it. Use a device passcode, and delete downloaded résumés you no longer need.
+
+## What works on the phone
+
+The phone layout is a native-style shell (app bar, bottom tabs for **Search · Saved · Pipeline · Chat · More**, and a
+**More** sheet) over the same views as desktop. At 850 px and narrower the phone layout applies; wider screens keep the
+desktop layout unchanged. Tablets in portrait use the phone layout.
+
+| Capability | Where |
+|---|---|
+| Current results, fit scores and qualification evidence | **Search**; tap a posting for a full-screen detail with *Why this score* |
+| Filtering | Search box, status chips and **Filters** (work arrangement) |
+| Watchlist | **Saved** tab; *Save to watchlist* on any posting |
+| Tailored résumés: review and download | Posting detail, and **Résumés** under **More** |
+| Application and interview status | **Pipeline** |
+| Chat with Northstar | **Chat** (composer stays above the tab bar) |
+| Scheduled searches and source health | **Schedule & agents** and **Source health** under **More** |
+| Dismiss, archive, restore, clear results | Provided by the result-management change; the phone layout reuses its controls (touch-sized, confirmation and undo preserved) |
+| Review and approve application drafts | Provided by the application-review change (**Application review** under **More**). The phone never submits an application: approval is not "Applied", and real submission stays disabled until that feature enables it |
+
+If the two features in the last rows are not merged into your installation, those controls simply do not appear; the
+mobile layout detects them rather than depending on them.
+
+## Production setup (requires approval)
+
+Every step in this section changes the mini PC or your tailnet and **must be approved before it is run**. Do it after
+the initial reliability window, never in the middle of a search cycle. Nothing here is automated by this repository.
+
+### Prerequisites
+
+* The mini PC is signed in to a Tailscale account you control, or you are willing to create a free personal tailnet.
+* The phone can install the Tailscale app and sign in to the same tailnet.
+* WSL and the dashboard are kept running as they are today (the dashboard unit is enabled and linger is on).
+* Windows reaches WSL's loopback listener through WSL's `localhost` forwarding. `Start-Northstar.ps1` already relies on
+  this when it opens the dashboard in the Windows browser. To confirm, from Windows PowerShell:
+  `curl.exe -s -o NUL -w "%{http_code}" http://127.0.0.1:8765/connect` should print `200`.
+
+### 1. Tailnet settings (admin console)
+
+1. **Rename the machine** to something that reveals nothing about you (for example `northstar-pc`).
+   HTTPS certificates are logged in public Certificate Transparency ledgers, which publish the machine name.
+2. On the **DNS** page, enable **MagicDNS**, then under **HTTPS Certificates** choose **Enable HTTPS**.
+3. In the access policy, allow only your own phone(s) to reach the mini PC, and only on TCP 443. Adapt this example to
+   your tailnet's device names; do not paste it blindly:
+   ```json
+   {"action": "accept", "src": ["my-phone"], "dst": ["northstar-pc:443"]}
+   ```
+4. Make sure the policy does **not** grant the `funnel` node attribute to the mini PC.
+5. Turn on multi-factor authentication at your identity provider, and consider disabling key expiry for the mini PC
+   so it does not drop off the tailnet.
+
+### 2. Install Tailscale on Windows
+
+Install Tailscale on the **Windows host** (not inside WSL), sign in, and enable *Run unattended* so it keeps working
+when nobody is signed in. No Windows Firewall rule is added or needed: Serve connects to the dashboard over loopback.
+**Do not open port 8765 or 8081 in the firewall.**
+
+### 3. Tell Northstar which private host to trust
+
+Create `private-access.json` in the application folder (`~/job-search-agent`). It is owner-only and git-ignored:
+
+```json
+{"hosts": ["northstar-pc.tail1234.ts.net"], "tailscale_users": ["you@example.com"]}
+```
+
+```sh
+chmod 600 ~/job-search-agent/private-access.json
+systemctl --user restart ed-private-job-dashboard.service
+```
+
+`hosts` holds the exact MagicDNS name (up to four); `tailscale_users` is optional (up to eight Tailscale logins; it
+does not work for tagged devices, which carry no identity headers). The same values can instead come from the
+`NORTHSTAR_TRUSTED_HOSTS` and `NORTHSTAR_TAILSCALE_USERS` environment variables. An invalid file stops the dashboard
+from starting, rather than silently falling back to a different policy. Restarting the dashboard is a production
+change and needs approval.
+
+### 4. Start Serve (tailnet only)
+
+From an administrator PowerShell on Windows:
+
+```powershell
+tailscale serve --bg --https=443 http://127.0.0.1:8765
+tailscale serve status
+tailscale funnel status
+```
+
+`serve status` must show the tailnet URL proxying to `http://127.0.0.1:8765` and `funnel status` must show nothing
+public. Never run `tailscale funnel`.
+
+### 5. Install and sign in on the phone
+
+Follow [Install on iPhone](#install-on-iphone-ios) or [Install on Android](#install-on-android) below. To create the
+one-use sign-in link on the mini PC (in Ubuntu):
+
+```sh
+cd ~/job-search-agent && .gmail-venv/bin/python job_dashboard.py --phone-link
+```
+
+The link is valid for 3 minutes, works once, and should not be shared or pasted into chat or email.
+
+### Verify
+
+* From the phone with Tailscale **on**: the address loads the Northstar sign-in page over HTTPS.
+* From the phone with Tailscale **off**, or from any device outside the tailnet: the address does not load.
+* `https://<host>:8081/` and `https://<host>:8765/` do not respond.
+* A signed-out request to `/api/profile` returns `401`, and so do the résumé download routes (`/resume-file`).
+* `python check_northstar_mobile.py` on a developer machine (synthetic data) still passes.
+
+### Roll back
+
+```powershell
+tailscale serve reset
+```
+
+Then delete `private-access.json`, restart the dashboard unit, and run `job_dashboard.py --revoke-sessions`.
+With no private host configured the dashboard is back to loopback-only.
+
+## Install on iPhone (iOS)
+
+Use **Safari**, the route this layout and its install guidance are built around.
+
+1. Install **Tailscale** from the App Store and sign in to your tailnet. Leave it connected.
+2. In Safari open `https://<mini-pc>.<tailnet>.ts.net/`. You will see the Northstar sign-in page.
+3. Tap **Share** → **Add to Home Screen** → **Add**. The Northstar star icon appears on the Home Screen.
+4. Open **Northstar** from the Home Screen.
+5. On the mini PC run `job_dashboard.py --phone-link`, copy the link to the phone (a private note to yourself, for
+   example), and paste it into the **Sign-in link** box in the app, then tap **Sign in**.
+
+A Home Screen app keeps its own cookies, separate from Safari. That is why the link is pasted into the installed app
+rather than opened in Safari. After sign-in, **More** also shows the *Add to Home Screen* instructions on iOS until the
+app is installed.
+
+## Install on Android
+
+Use **Chrome**.
+
+1. Install **Tailscale** from Google Play and sign in to your tailnet. Consider Android's *Always-on VPN* setting for
+   it so the phone stays connected.
+2. In Chrome open `https://<mini-pc>.<tailnet>.ts.net/`.
+3. Sign in first: tap the one-use link from `--phone-link`, or paste it into the **Sign-in link** box.
+4. Open **More → Install Northstar on this device**. If the button is not offered, use Chrome's menu →
+   **Install app** / **Add to Home screen**.
+5. Open **Northstar** from the launcher. If it asks you to sign in again (installed apps may not share the browser's
+   cookies), paste a fresh `--phone-link` link into the **Sign-in link** box.
+
+## Using it
+
+* **Sign out:** **More → Sign out of this device**. This ends the session on the mini PC and clears the cookie.
+* **Opening the app offline:** you get an offline notice and a **Try again** link. No job data is stored on the phone.
+* **Session length:** 30 days, as on desktop. Re-pair with `--phone-link` when it expires.
+* **Lost or replaced phone:** run `--revoke-sessions` on the mini PC and remove the phone from the Tailscale admin console.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| The address will not load | Tailscale is off on the phone, the mini PC or Tailscale is asleep or signed out, or `tailscale serve status` shows nothing. |
+| *Invalid host* or *This request did not arrive through the private HTTPS proxy* | The machine's name is not in `private-access.json`, or the request did not come through Serve (for example a direct connection to port 8765). |
+| *This Tailscale account is not allowed to open Northstar* | The signed-in Tailscale login is not in `tailscale_users`. |
+| Pairing link rejected | It expired (3 minutes) or was already used; issue a new one. |
+| Install option missing | The page is not served over HTTPS, or the browser is not Safari (iOS) or Chrome-family (Android). |
+| Repeatedly returned to sign-in | The session expired or was revoked. |
+
+## Limitations
+
+* **No physical device validation.** The layout, navigation, install metadata, service worker, pairing and storage
+  behaviour were exercised in desktop Chromium emulating iPhone, Android and tablet viewports and user agents. Home
+  Screen installation on a real iPhone or Android phone, iOS Home-Screen storage isolation, file downloads from an
+  installed iOS app, Tailscale reachability from a phone and the real certificate chain have **not** been verified.
+* **Tailscale is not installed, and no tailnet, ACL, certificate or Serve configuration has been verified**; the steps
+  above are a recommended design checked against Tailscale's current documentation, not a tested deployment.
+* Offline mode is a notice only. There is deliberately no offline job list, and nothing is queued.
+* Push notifications, background sync and badges are not implemented: they would require storing or sending private
+  data outside the mini PC.
+* The OS app switcher may capture the screen. Downloaded résumés stay in phone storage until deleted.
+* Tailscale Serve identity headers are unavailable for tagged devices, so `tailscale_users` cannot restrict them.
+
+## For developers
+
+```sh
+python -m unittest test_private_access test_pwa test_mobile_ui          # policy, service worker, structure
+python -m unittest test_mobile_browser                                  # real browser; skips without Playwright
+python check_northstar_mobile.py out/                                   # screenshots of every view at every size
+```
+
+The browser tests need `pip install playwright` and an installed Edge or Chrome; they are skipped otherwise, so CI
+without a browser still passes. All of them use synthetic data and a throwaway loopback server.
+Phone code lives in `mobile_ui.py`; installation metadata and the service worker in `pwa.py`; the private-host policy
+in `private_access.py`.
