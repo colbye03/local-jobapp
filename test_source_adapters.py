@@ -1,5 +1,7 @@
 import io
 import json
+import sys
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -142,13 +144,17 @@ class AdapterContractTests(unittest.TestCase):
             limiter.wait()
         self.assertEqual(clock.slept, [1.5, 1.5])
 
-    def test_the_broad_tier_is_capped_and_the_cap_is_reported(self):
+    def test_nothing_is_capped_below_the_safety_valve_and_the_valve_is_reported(self):
         rows = {"jobs": [{"id": number, "title": f"Data Platform Consultant {number}", "location": {"name": "Remote"},
                           "absolute_url": f"https://boards.greenhouse.io/databricks/jobs/{number}",
                           "content": "Consulting work"} for number in range(1, 8)]}
-        jobs, coverage = self.greenhouse().search(context(lambda url: rows, broad_limit=3))
+        jobs, coverage = self.greenhouse().search(context(lambda url: rows))
+        self.assertEqual((len(jobs), coverage["Greenhouse: databricks"]["capped"]), (7, 0))
+        jobs, coverage = self.greenhouse().search(context(lambda url: rows, safety_limit=3))
+        entry = coverage["Greenhouse: databricks"]
         self.assertEqual(len(jobs), 3)
-        self.assertEqual(coverage["Greenhouse: databricks"]["title_capped"], 4)
+        self.assertEqual((entry["capped"], entry["rejected"]["safety limit"], entry["status"]), (4, 4, "partial"))
+        self.assertTrue(any("safety limit" in issue for issue in entry["issues"]))
 
     def test_legacy_wrappers_tag_source_type_and_survive_exceptions(self):
         def good(ctx):
@@ -163,6 +169,91 @@ class AdapterContractTests(unittest.TestCase):
         self.assertEqual(coverage["X"]["failed_requests"], 0)
         jobs, coverage = source_adapters.LegacyAdapter("X", source_adapters.AGGREGATOR, bad).search(context(None))
         self.assertEqual((jobs, coverage["X"]["status"], coverage["X"]["source_type"]), ([], "failed", "aggregator"))
+
+
+RICH_DESCRIPTION = ("You will design cloud data solutions and reference architectures on Azure with Databricks, Spark, "
+                    "SQL and Python, and run customer-facing technical workshops as a trusted advisor.")
+
+
+def board_rows(*postings):
+    return {"jobs": [{"id": number, "title": title, "location": {"name": location},
+                      "absolute_url": f"https://boards.greenhouse.io/acme/jobs/{number}", "content": content,
+                      "departments": [{"name": department}] if department else []}
+                     for number, (title, location, content, department) in enumerate(postings, 1)]}
+
+
+class TriageTests(unittest.TestCase):
+    def search(self, rows, **options):
+        adapter = source_adapters.GreenhouseAdapter("acme", job_search_agent.greenhouse_posting)
+        return adapter.search(context(lambda url: rows, **options))
+
+    def test_an_unusual_title_with_strong_description_evidence_is_retained_and_explained(self):
+        rows = board_rows(("Customer Value Partner", "Remote - United States", RICH_DESCRIPTION, ""),
+                          ("Customer Value Partner", "Remote - United States", "Own the weekly newsletter.", ""))
+        jobs, coverage = self.search(rows)
+        entry = coverage["Greenhouse: acme"]
+        self.assertEqual([job["title"] for job in jobs], ["Customer Value Partner"])
+        self.assertEqual(jobs[0]["title_match"], "broad")
+        self.assertTrue(any(reason.startswith("description mentions") for reason in jobs[0]["discovery"]["reasons"]))
+        self.assertEqual((entry["retrieved"], entry["evaluated"], entry["matches"], entry["filtered_title"]),
+                         (2, 2, 1, 1))
+        self.assertEqual(entry["rejected"], {"no role or skill evidence": 1})
+
+    def test_a_non_target_title_is_rejected_unless_the_description_overrules_it(self):
+        rows = board_rows(("Account Executive", "Remote", "Carry a sales quota.", ""),
+                          ("Marketing Architect", "Remote", RICH_DESCRIPTION, ""),
+                          ("Hardware Architect Intern", "Remote", "Lab work.", ""))
+        jobs, coverage = self.search(rows)
+        self.assertEqual([job["title"] for job in jobs], ["Marketing Architect"])
+        self.assertEqual(coverage["Greenhouse: acme"]["rejected"], {"non-target title": 2})
+
+    def test_the_department_counts_as_evidence(self):
+        rows = board_rows(("Consultant", "Remote", "Work with customers.", "Professional Services"),
+                          ("Consultant", "Remote", "Work with customers.", "Legal"))
+        jobs, _ = self.search(rows)
+        scores = {job["discovery"]["reasons"][-1].split("'")[1]: job["discovery"]["score"] for job in jobs
+                  if "department" in job["discovery"]["reasons"][-1]}
+        self.assertGreater(scores["Professional Services"], scores["Legal"])
+
+    def test_location_rejections_are_counted_with_their_reason_and_employers_are_counted(self):
+        rows = board_rows(("Data Architect", "Berlin", "Design data platforms.", ""),
+                          ("Data Architect", "Remote - United States", "Design data platforms.", ""))
+        jobs, coverage = self.search(rows)
+        entry = coverage["Greenhouse: acme"]
+        self.assertEqual((len(jobs), entry["filtered_location"], entry["rejected"]), (1, 1, {"location not eligible": 1}))
+        self.assertEqual(entry["employers"], {"acme": 2})
+
+    def test_triage_follows_the_candidate_plan_not_a_fixed_title_list(self):
+        import candidate_search_plan
+        rows = board_rows(("Kubernetes Operations Lead", "Remote - United States", "Run the on-call rota.", ""))
+        self.assertEqual(self.search(rows)[0], [])
+        profile = candidate_search_plan.candidate_profile.defaults()
+        plan = candidate_search_plan.build(profile, families={"Operations": (r"\bkubernetes operations lead\b",)})
+        jobs, _ = self.search(rows, plan=plan)
+        self.assertEqual([job["discovery"]["families"] for job in jobs], [["Operations"]])
+
+    def test_ordering_and_retention_do_not_depend_on_the_employer(self):
+        rows = board_rows(("Data Architect", "Remote - United States", RICH_DESCRIPTION, ""),
+                          ("Solutions Architect", "Remote - United States", RICH_DESCRIPTION, ""))
+        first, _ = self.search(rows)
+        renamed = source_adapters.GreenhouseAdapter("othername", job_search_agent.greenhouse_posting)
+        second, _ = renamed.search(context(lambda url: rows))
+        self.assertEqual([(job["title"], job["discovery"]["score"]) for job in first],
+                         [(job["title"], job["discovery"]["score"]) for job in second])
+
+    def test_legacy_wrappers_triage_and_record_rejections_per_coverage_entry(self):
+        def call(ctx):
+            jobs = [{"title": "Senior Solutions Architect", "url": "https://x.example/1", "company": "X",
+                     "location": "Remote", "source": "X: one", "description": "d"},
+                    {"title": "Office Coordinator", "url": "https://x.example/2", "company": "X",
+                     "location": "Remote", "source": "X: two", "description": "Order supplies."}]
+            return jobs, {"X: one": {"status": "searched", "matches": 1}, "X: two": {"status": "searched", "matches": 1}}
+        adapter = source_adapters.LegacyAdapter("X", source_adapters.DIRECT_EMPLOYER, call, names=["X: one", "X: two"])
+        jobs, coverage = adapter.search(context(None))
+        self.assertEqual([job["title"] for job in jobs], ["Senior Solutions Architect"])
+        self.assertEqual((coverage["X: two"]["matches"], coverage["X: two"]["evaluated"], coverage["X: two"]["rejected"]),
+                         (0, 1, {"no role or skill evidence": 1}))
+        self.assertEqual(coverage["X: one"]["rejected"], {})
 
 
 def microsoft_fetch(pages, details):
@@ -223,6 +314,32 @@ class MicrosoftTests(unittest.TestCase):
         self.assertEqual(len(jobs), 11)
         self.assertEqual(len([url for url in fetch.seen if "position_details" in url]), 11)
         self.assertEqual(coverage["Microsoft careers"]["pages_checked"], 4)
+
+    def test_neutral_titles_are_opened_within_a_bounded_detail_budget_and_counted(self):
+        rows = [ms_row(1970000300 + n, f"Customer Value Partner {n}") for n in range(6)]
+        details = {str(row["id"]): {**row, "jobDescription": "Design Azure and Databricks reference architectures with "
+                                                             "Spark, SQL and Python in customer-facing workshops."}
+                   for row in rows}
+        fetch = microsoft_fetch([rows], details)
+        adapter = microsoft_jobs.MicrosoftAdapter(queries=("q",))
+        adapter.neutral_detail_limit = 4
+        jobs, coverage = adapter.search(context(fetch))
+        entry = coverage["Microsoft careers"]
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual(len([url for url in fetch.seen if "position_details" in url]), 4)
+        self.assertEqual(entry["rejected"], {"detail budget reached": 2})
+        self.assertEqual(entry["employers"], {"Microsoft": 6})
+
+    def test_default_queries_are_extended_from_the_candidate_plan_within_its_budget(self):
+        import candidate_search_plan
+        context_with_plan = context(None, plan=candidate_search_plan.build(budget=14))
+        queries = microsoft_jobs.MicrosoftAdapter().search_queries(context_with_plan)
+        self.assertEqual(queries[:len(microsoft_jobs.QUERIES)], microsoft_jobs.QUERIES)
+        self.assertEqual(len(queries), 14)
+        self.assertEqual(len({query.casefold() for query in queries}), len(queries))
+        self.assertEqual(microsoft_jobs.MicrosoftAdapter().search_queries(context(None)), microsoft_jobs.QUERIES)
+        self.assertEqual(microsoft_jobs.MicrosoftAdapter(queries=("only",)).search_queries(context_with_plan),
+                         ("only",))
 
     def test_a_posting_that_cannot_be_read_does_not_fail_the_source(self):
         rows = [ms_row(1970000001, "Cloud Solution Architect"), ms_row(1970000002, "Data Architect")]
@@ -356,6 +473,186 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(coverage["LinkedIn direct"]["source_type"], "email alert")
         self.assertTrue(jobs and all(job["source_type"] == "direct employer" for job in jobs))
         self.assertEqual({job["title_match"] for job in jobs}, {"strong", "broad"})
+
+
+HOOKS = ("employer_registry", "ats_adapters", "job_identity", "employer_validation")
+
+
+def fake_module(name, **members):
+    module = types.ModuleType(name)
+    module.__dict__.update(members)
+    return module
+
+
+class CrashingAdapter:
+    name, source_type = "Crash: board", source_adapters.DIRECT_EMPLOYER
+
+    def search(self, context):
+        raise RuntimeError("an adapter bug")
+
+
+def remotive_rows(*titles):
+    return {"jobs": [{"title": title, "company_name": f"Company {number}", "candidate_required_location": "USA",
+                      "url": f"https://remotive.com/remote-jobs/{number}", "description": RICH_DESCRIPTION,
+                      "publication_date": "2026-12-20T00:00:00"} for number, title in enumerate(titles, 1)]}
+
+
+class ScanHookTests(unittest.TestCase):
+    """``scan`` through its optional hooks: contract modules owned elsewhere are always faked, never imported."""
+
+    def run_scan(self, rows_by_board, modules=None, details=None, boards=None, remotive=None):
+        def fetch(url):
+            if "remotive.com" in url and remotive is not None:
+                return remotive
+            if "/boards/" in url:
+                board = url.split("/boards/")[1].split("/")[0]
+                if board in rows_by_board:
+                    return rows_by_board[board]
+            raise http_error(404)
+
+        def quiet(*args, **kwargs):
+            return [], {"status": "searched", "matches": 0, "issues": []}
+
+        clock = Clock()
+        with unittest.mock.patch.dict(sys.modules, {**dict.fromkeys(HOOKS), **(modules or {})}), \
+             unittest.mock.patch.object(job_search_agent.amazon_jobs.time, "sleep"), \
+             unittest.mock.patch.object(job_search_agent, "BOARDS", boards or tuple(rows_by_board)), \
+             unittest.mock.patch.object(job_search_agent, "resume_paragraphs",
+                                        return_value=[("resume.docx", "Azure Databricks data architecture")]), \
+             unittest.mock.patch.object(job_search_agent, "adapter_context",
+                                        side_effect=lambda fetch_function=None: context(fetch, clock)), \
+             unittest.mock.patch.object(job_search_agent.lever_jobs, "search", return_value=([], {})), \
+             unittest.mock.patch.object(job_search_agent.snowflake_jobs, "search", side_effect=quiet), \
+             unittest.mock.patch.object(job_search_agent.apple_jobs, "search", side_effect=quiet):
+            return job_search_agent.scan("" if remotive is not None else "No Remotive request.", fetch,
+                                         details=details)
+
+    def acme_rows(self):
+        return board_rows(("Senior Solutions Architect", "Remote - United States", RICH_DESCRIPTION, ""),
+                          ("Data Architect", "Remote - United States", RICH_DESCRIPTION, ""))
+
+    def test_without_the_contract_modules_exact_urls_deduplicate_and_nothing_is_validated(self):
+        details = {}
+        jobs, coverage = self.run_scan({"acme": self.acme_rows(), "acme2": self.acme_rows()}, details=details)
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(sorted(jobs[0]["discovery_sources"]), ["Greenhouse: acme", "Greenhouse: acme2"])
+        self.assertEqual([(r["reason"], r["dropped_source"]) for r in details["duplicates"]],
+                         [("same posting URL", "Greenhouse: acme2")] * 2)
+        self.assertEqual(details["validation"], {"available": False})
+        self.assertEqual(details["registry"], {"entries": 0, "enabled": 0, "extra_sources": 0})
+        self.assertEqual(details["plan"]["origin"][:8], "defaults")
+
+    def test_cross_source_identity_replaces_exact_url_deduplication(self):
+        calls = []
+
+        def deduplicate(jobs):
+            calls.append(len(jobs))
+            record = {"key": "k", "kept_source": jobs[0]["source"], "dropped_source": jobs[1]["source"],
+                      "reason": "same requisition", "company": "Acme", "title": jobs[1]["title"]}
+            return jobs[:1], [record]
+
+        details = {}
+        jobs, _ = self.run_scan({"acme": self.acme_rows()}, details=details,
+                                modules={"job_identity": fake_module("job_identity", deduplicate=deduplicate)})
+        self.assertEqual((calls, len(jobs)), ([2], 1))
+        self.assertEqual(details["duplicates"][0]["reason"], "same requisition")
+
+    def test_a_failing_identity_module_falls_back_to_exact_urls(self):
+        def broken(jobs):
+            raise ValueError("bad key")
+
+        jobs, _ = self.run_scan({"acme": self.acme_rows()},
+                                modules={"job_identity": fake_module("job_identity", deduplicate=broken)})
+        self.assertEqual(len(jobs), 2)
+
+    def test_registry_sources_are_added_once_and_a_crashing_source_does_not_stop_the_others(self):
+        def registry_adapters(entries=None):
+            return [source_adapters.GreenhouseAdapter("acme", job_search_agent.greenhouse_posting),
+                    source_adapters.GreenhouseAdapter("zeta", job_search_agent.greenhouse_posting),
+                    CrashingAdapter()]
+
+        details = {}
+        modules = {"ats_adapters": fake_module("ats_adapters", registry_adapters=registry_adapters),
+                   "employer_registry": fake_module("employer_registry", load=lambda: [
+                       {"id": "greenhouse:zeta", "enabled": True}, {"id": "lever:old", "enabled": False}])}
+        jobs, coverage = self.run_scan({"acme": self.acme_rows(), "zeta": self.acme_rows()}, details=details,
+                                       modules=modules, boards=("acme",))
+        self.assertEqual(coverage["Greenhouse: zeta"]["status"], "searched")
+        self.assertEqual(coverage["Crash: board"]["status"], "failed")
+        self.assertIn("RuntimeError", coverage["Crash: board"]["error"])
+        self.assertEqual(details["registry"], {"entries": 2, "enabled": 1, "extra_sources": 2})
+        self.assertEqual(coverage["Greenhouse: acme"]["retrieved"], 2)
+        self.assertEqual({source for job in jobs for source in job["discovery_sources"]},
+                         {"Greenhouse: acme", "Greenhouse: zeta"})
+
+    def test_validation_marks_a_verified_aggregator_copy_and_never_drops_one_that_cannot_be_verified(self):
+        seen = {}
+
+        def validate(jobs, entries, fetch_postings, now=None):
+            seen["titles"] = [job["title"] for job in jobs]
+            seen["board"] = [job["title"] for job in fetch_postings({"coverage_name": "Greenhouse: acme"})]
+            jobs[0]["employer_verified"] = True
+            jobs[1]["verification"] = {"state": "unverified", "reason": "posting may have closed"}
+            return jobs, {"verified": 1, "unverified": 1}
+
+        details = {}
+        modules = {"employer_validation": fake_module("employer_validation", validate=validate)}
+        jobs, _ = self.run_scan({"acme": self.acme_rows()}, details=details, modules=modules,
+                                remotive=remotive_rows("Cloud Architect", "Platform Architect"))
+        remote = [job for job in jobs if job["source"].startswith("Remotive")]
+        self.assertEqual(len(remote), 2)
+        self.assertEqual(sorted(seen["titles"]), ["Cloud Architect", "Platform Architect"])
+        self.assertEqual(sorted(seen["board"]), ["Data Architect", "Senior Solutions Architect"])
+        self.assertEqual(sorted(bool(job.get("employer_posting")) for job in remote), [False, True])
+        self.assertTrue(all(job.get("employer_posting") for job in jobs if job["source"].startswith("Greenhouse")))
+        self.assertEqual((details["validation"]["verified"], details["validation"]["checked"]), (1, 2))
+
+    def test_a_validation_failure_or_a_shrunken_result_keeps_every_job(self):
+        def broken(jobs, entries, fetch_postings, now=None):
+            raise RuntimeError("lookup failed")
+
+        def drops(jobs, entries, fetch_postings, now=None):
+            return jobs[:1], {}
+
+        for validate in (broken, drops):
+            details = {}
+            jobs, _ = self.run_scan({"acme": self.acme_rows()}, details=details,
+                                    modules={"employer_validation": fake_module("employer_validation",
+                                                                                validate=validate)},
+                                    remotive=remotive_rows("Cloud Architect", "Platform Architect"))
+            self.assertEqual(len(jobs), 4)
+            self.assertIn("error", details["validation"])
+
+    def test_ordering_ignores_the_employer_name(self):
+        same = self.acme_rows()
+        first, _ = self.run_scan({"aaa": same, "zzz": same}, boards=("aaa", "zzz"))
+        second, _ = self.run_scan({"aaa": same, "zzz": same}, boards=("zzz", "aaa"))
+        self.assertEqual([job["title"] for job in first], [job["title"] for job in second])
+        # Identical postings keep source order; an alphabetical employer tiebreak would have reordered them.
+        solo = {"aaa": board_rows(("Cloud Architect", "Remote - United States", RICH_DESCRIPTION, "")),
+                "zzz": board_rows(("Cloud Architect", "Remote - United States", RICH_DESCRIPTION, ""))}
+        solo["zzz"]["jobs"][0]["absolute_url"] = "https://boards.greenhouse.io/zzz/jobs/1"
+        forward, _ = self.run_scan(solo, boards=("aaa", "zzz"))
+        backward, _ = self.run_scan(solo, boards=("zzz", "aaa"))
+        self.assertEqual([job["company"] for job in forward], ["aaa", "zzz"])
+        self.assertEqual([job["company"] for job in backward], ["zzz", "aaa"])
+
+    def test_aws_terms_are_the_shared_plan_queries_merged_in_without_reducing_coverage(self):
+        import candidate_search_plan
+        terms = job_search_agent.amazon_terms(candidate_search_plan.build())
+        self.assertTrue(set(job_search_agent.amazon_jobs.SEARCH_TERMS) <= set(terms))
+        self.assertEqual(len(terms), len({term.casefold() for term in terms}))
+        self.assertGreater(len(terms), len(job_search_agent.amazon_jobs.SEARCH_TERMS))
+        self.assertEqual(job_search_agent.amazon_terms(candidate_search_plan.build(budget=3)),
+                         job_search_agent.amazon_jobs.SEARCH_TERMS)
+
+    def test_the_legacy_title_floor_follows_the_plan_and_only_drops_clear_non_targets(self):
+        import candidate_search_plan
+        floor = job_search_agent.TitleFilter(candidate_search_plan.build())
+        self.assertTrue(floor.search("Customer Value Partner"))
+        self.assertTrue(floor.search("Staff Data Platform Architect"))
+        self.assertFalse(floor.search("Account Executive"))
+        self.assertTrue(job_search_agent.TitleFilter().search("Senior Solutions Architect"))
 
 
 if __name__ == "__main__":

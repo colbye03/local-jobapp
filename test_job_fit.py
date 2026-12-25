@@ -717,5 +717,153 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(job_fit.calibrate(None)["changes"], [])
 
 
+def posting(requirement, title="Principal Solutions Architect"):
+    return make_job(title=title, description=(
+        "About the role\nWe are hiring a Principal Solutions Architect for customer data platform work.\n\n"
+        f"Requirements:\n- Hands-on experience with {requirement}.\n- 8+ years of experience in data architecture.\n"
+        f"- Excellent communication with customers.\n\nCompensation\n{BAND}\n"
+        + "Our teams design reliable data solutions for customers. " * 4))
+
+
+def corpus_with(*sentences):
+    base = [{"text": "Led customer-facing architecture workshops for large data programs.",
+             "source": "synthetic-base.docx", "kind": "resume"}]
+    return base + [{"text": text, "source": "synthetic-extra.docx", "kind": "resume"} for text in sentences]
+
+
+def technical(job, corpus, profile=None):
+    if profile is None:  # no declared skills, so only corpus evidence counts
+        profile = candidate_profile.defaults()
+        profile["technical_strengths"] = {}
+    return job_fit.evaluate(job, profile, corpus)["categories"]["technical"]
+
+
+def assumed(category):
+    return {entry["text"].split(":")[0]: entry["text"] for entry in category["assumptions"]}
+
+
+class TransferableSkillTests(unittest.TestCase):
+    PAIRS = (  # (the posting asks for, the corpus evidences) with sentences that add no other related skill
+        ("fabric", "Synapse Analytics", "Built Synapse Analytics workloads for retail clients."),
+        ("snowflake", "redshift", "Administered Amazon Redshift clusters for retail clients."),
+        ("databricks", "bigquery", "Modelled reporting in Google BigQuery for retail clients."),
+        ("fabric", "azure data factory", "Orchestrated Data Factory loads for retail clients."),
+        ("fabric", "aws glue", "Maintained AWS Glue jobs for retail clients."),
+        ("kafka", "event hubs", "Ingested telemetry through Azure Event Hubs for retail clients."),
+        ("terraform", "bicep", "Wrote Bicep templates for retail clients."),
+        ("kubernetes", "aks", "Operated AKS clusters for retail clients."),
+        ("mlflow", "azure machine learning", "Operated Azure ML workspaces for retail clients."),
+    )
+
+    def test_the_brief_examples_earn_labelled_transferable_evidence_and_never_verified(self):
+        for wanted, via, sentence in self.PAIRS:
+            with self.subTest(wanted=wanted, via=via):
+                category = technical(posting(wanted), corpus_with(sentence))
+                label = assumed(category).get(wanted, "")
+                self.assertIn("transferable via " + job_fit.canonical(via), label)
+                self.assertIn("not a direct match", label)
+                self.assertNotIn(wanted, {entry["text"].split(":")[0] for entry in category["verified"]})
+                entry = next(item for item in category["data"]["transferable"] if item["skill"] == wanted)
+                self.assertEqual(entry["via"], job_fit.canonical(via))
+                self.assertLess(entry["strength"], 0.6)
+
+    def test_transferable_evidence_ranks_between_a_gap_and_direct_evidence(self):
+        job = posting("Snowflake")
+        gap = technical(job, corpus_with("Organised the annual customer conference."))
+        moved = technical(job, corpus_with("Administered Amazon Redshift clusters for retail clients."))
+        direct = technical(job, corpus_with("Built Snowflake models for retail clients."))
+        self.assertLess(gap["score"], moved["score"])
+        self.assertLess(moved["score"], direct["score"])
+        self.assertEqual(gap["data"]["transferable"], [])
+        self.assertEqual(direct["data"]["transferable"], [])
+        self.assertIn("snowflake", {entry["text"].split(":")[0] for entry in direct["verified"]})
+        self.assertTrue(any(entry["text"].startswith("snowflake") for entry in gap["gaps"]))
+
+    def test_edges_are_directional_and_discounted_below_related_skills(self):
+        self.assertEqual(job_fit.TRANSFERABLE["fabric"]["synapse"], job_fit.CLOSE)
+        self.assertEqual(job_fit.TRANSFERABLE["synapse"]["fabric"], job_fit.ADJACENT)
+        self.assertNotIn("event hubs", job_fit.TRANSFERABLE.get("fabric", {}))
+        for wanted, sources in job_fit.TRANSFERABLE.items():
+            for have, strength in sources.items():
+                self.assertIn(wanted, job_fit.SKILL_KIND)
+                self.assertIn(have, job_fit.SKILL_KIND)
+                self.assertNotIn(have, job_fit.RELATED[wanted], "a related skill would always outrank the edge")
+                self.assertTrue(0 < strength < 0.6, (wanted, have))
+        moved = technical(posting("Synapse"), corpus_with("Built Fabric lakehouse pipelines for retail clients."))
+        self.assertEqual(moved["data"]["transferable"][0]["strength"], job_fit.ADJACENT)
+
+    def test_direct_evidence_is_never_downgraded_and_does_not_report_a_transfer(self):
+        category = technical(posting("Terraform"), corpus_with("Wrote Terraform modules and Bicep templates."))
+        self.assertIn("terraform", {entry["text"].split(":")[0] for entry in category["verified"]})
+        self.assertEqual(category["data"]["transferable"], [])
+        self.assertNotIn("terraform", assumed(category))
+
+    def test_a_stronger_declared_skill_wins_but_a_weaker_one_does_not(self):
+        job, corpus = posting("Terraform"), corpus_with("Wrote Bicep templates for retail clients.")
+        for level, label in (("hands_on", "no corpus excerpt"), ("conceptual", "transferable via bicep")):
+            profile = candidate_profile.defaults()
+            profile["technical_strengths"]["terraform"] = level
+            self.assertIn(label, assumed(technical(job, corpus, profile))["terraform"], level)
+
+    def test_an_unrelated_corpus_gives_no_transfer(self):
+        category = technical(posting("Kafka"), corpus_with("Wrote Bicep templates for retail clients."))
+        self.assertEqual(category["data"]["transferable"], [])
+        self.assertNotIn("kafka", assumed(category))
+
+
+class RecommendationThresholdTests(unittest.TestCase):
+    thresholds = candidate_profile.defaults()["thresholds"]
+
+    def test_the_minimum_is_a_named_constant_of_70_that_a_profile_may_override(self):
+        self.assertEqual(job_fit.MIN_RECOMMEND_FIT, 70)
+        self.assertEqual(job_fit.MIN_RECOMMEND_FIT, candidate_profile.DEFAULT_MIN_FIT)
+        self.assertEqual(self.thresholds["min_fit"], job_fit.MIN_RECOMMEND_FIT)
+        self.assertEqual(evaluate()["thresholds"]["min_fit"], 70)
+        unset = {key: value for key, value in self.thresholds.items() if key != "min_fit"}
+        self.assertEqual(job_fit.classify(69, unset)[0], "SKIP")
+        self.assertEqual(job_fit.classify(70, unset)[0], "APPLY")
+        self.assertEqual(evaluate(profile=profile_with(thresholds={"min_fit": 65}))["thresholds"]["min_fit"], 65)
+
+    def test_old_classes_map_onto_the_threshold_for_every_score(self):
+        blocker = [{"code": "history_unverified"}]
+        for total in range(101):
+            below = total < 70
+            self.assertEqual(job_fit.classify(total, self.thresholds)[0] == "SKIP", below, total)
+            self.assertIn(job_fit.classify(total, self.thresholds, capped=True)[0], {"SKIP"} if below else {"MAYBE"})
+            held = job_fit.classify(total, self.thresholds, blockers=blocker)
+            self.assertEqual(held, ("SKIP", None) if below else ("NEEDS VERIFICATION", "APPLY"), total)
+            self.assertEqual(job_fit.classify(total, self.thresholds, status="confirmed")[0], "ALREADY APPLIED")
+
+    def test_a_shortlisted_posting_is_not_an_apply_without_the_score(self):
+        text = ("Responsibilities:\n- Operate forklifts and manage warehouse inventory daily.\n"
+                "- Maintain shipping manifests and loading dock schedules.\nRequirements:\n"
+                "- Experience with warehouse logistics and inventory control.\n- Forklift certification.\n"
+                + BAND + "\n" + "Our retail logistics teams work in shifts. " * 6)
+        job = make_job(title="Warehouse Operations Associate", description=text)
+        self.assertEqual(job["validation"]["lane"], "shortlist")
+        result = evaluate(job)
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertLess(result["total"], job_fit.MIN_RECOMMEND_FIT)
+
+    def test_generic_remote_is_not_proof_of_texas_eligibility(self):
+        result = evaluate(make_job(location="Remote"))
+        self.assertNotEqual(result["recommendation"], "APPLY")
+        self.assertIn("location_unverified", codes(result["blockers"]))
+
+    def test_the_pay_floor_still_excludes_even_a_high_scoring_posting(self):
+        result = evaluate(make_job(description=description("Annual base salary is $150,000 to $165,000 USD.")))
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertIn("pay_below_minimum", codes(result["exclusions"]))
+
+    def test_the_fit_score_does_not_depend_on_the_employer(self):
+        names = ("Databricks", "Zed Analytics", "Amazon Web Services", "Meta")
+        results = [evaluate(make_job(company=name)) for name in names]
+        self.assertEqual(len({result["total"] for result in results}), 1)
+        self.assertEqual(len({result["categories"]["growth"]["score"] for result in results}), 1)
+        self.assertFalse(any("preferred-employer" in " ".join(result["why"]) for result in results))
+        plain = profile_with(companies={"preferred": []})
+        self.assertEqual(evaluate(profile=plain)["total"], evaluate()["total"])
+
+
 if __name__ == "__main__":
     unittest.main()

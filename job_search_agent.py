@@ -2,7 +2,9 @@
 """On-demand, read-only job discovery and résumé keyword evidence."""
 
 import argparse
+import importlib
 import json
+import logging
 import re
 import sys
 import urllib.error
@@ -15,11 +17,15 @@ import applied_jobs
 import amazon_jobs
 import apple_jobs
 import ashby_jobs
+import candidate_search_plan
 import microsoft_jobs
 import snowflake_jobs
 import job_validation
 import lever_jobs
 import source_adapters
+
+LOGGER = logging.getLogger("northstar.discovery")
+VALIDATION_BOARD_LIMIT = 25  # employer boards read only to validate an aggregator copy, per run
 
 ROOT = Path(__file__).resolve().parent
 BOARDS = (
@@ -196,11 +202,29 @@ def title_tier(title):
 
 
 class TitleFilter:
-    """Lets the existing source modules keep the broad tier too; the adapter layer tags and caps it."""
+    """The permissive floor the legacy source modules apply before reading a posting in full.
 
-    @staticmethod
-    def search(title):
-        return title_tier(title) is not None
+    A title is dropped only when it carries a clear non-target token and nothing in the candidate's plan relates it to
+    the work; the full title, department and description triage runs afterwards in ``source_adapters``.
+    """
+
+    def __init__(self, plan=None):
+        self.plan = plan
+
+    def search(self, title):
+        plan = self.plan or default_plan()
+        keep, relevance = plan.triage(title)
+        return keep or not relevance.negative
+
+
+_DEFAULT_PLAN = []
+
+
+def default_plan():
+    """The plan built from built-in defaults, created once."""
+    if not _DEFAULT_PLAN:
+        _DEFAULT_PLAN.append(candidate_search_plan.build(families=ROLE_FAMILIES))
+    return _DEFAULT_PLAN[0]
 
 
 def location_decision(location, workplace=""):
@@ -238,26 +262,42 @@ def adapter_context(fetch=None):
     return source_adapters.Context(fetch or fetch_json, plain, title_tier, location_decision)
 
 
+def amazon_terms(plan):
+    """The AWS search terms merged with the shared plan queries, up to the plan's depth for this source."""
+    terms = list(amazon_jobs.SEARCH_TERMS)
+    limit = max(len(terms), plan.budget_for("Amazon Jobs: AWS"))
+    present = {term.casefold() for term in terms}
+    for term in plan.queries_for("Amazon Jobs: AWS"):
+        if len(terms) >= limit:
+            break
+        if term.casefold() not in present:
+            terms.append(term)
+            present.add(term.casefold())
+    return tuple(terms)
+
+
 def adapters(remotive_deferred=""):
     """Every source that discovers postings, as ``(adapter or None, deferred-coverage)``."""
     sources = [source_adapters.GreenhouseAdapter(board, greenhouse_posting) for board in BOARDS]
     sources.append(source_adapters.LegacyAdapter(
         "Lever", source_adapters.DIRECT_EMPLOYER,
-        lambda context: lever_jobs.search(TitleFilter, lambda value: location_decision(value) != "reject", plain),
+        lambda context: lever_jobs.search(TitleFilter(context.active_plan()),
+                                          lambda value: location_decision(value) != "reject", plain),
         names=[f"Lever: {board}" for board in lever_jobs.BOARDS]))
     sources.append(source_adapters.RemotiveAdapter(remotive_posting))
 
     def amazon(context):
-        found, status = amazon_jobs.search(context.fetch, TitleFilter, plain)
+        plan = context.active_plan()
+        found, status = amazon_jobs.search(context.fetch, TitleFilter(plan), plain, terms=amazon_terms(plan))
         return found, {"Amazon Jobs: AWS": {"status": "searched" if not status["issues"] else "partial",
                                             "matches": len(found), **status}}
 
     def snowflake(context):
-        found, status = snowflake_jobs.search(TitleFilter, plain)
+        found, status = snowflake_jobs.search(TitleFilter(context.active_plan()), plain)
         return found, {"Snowflake careers": status}
 
     def apple(context):
-        found, status = apple_jobs.search(TitleFilter, plain)
+        found, status = apple_jobs.search(TitleFilter(context.active_plan()), plain)
         return found, {"Apple careers": status}
 
     sources += [
@@ -445,36 +485,180 @@ def annotate_job(job, paragraphs):
     job["keyword_coverage"] = f"{len(matches)}/{len(recognized)}" if recognized else "not measured"
 
 
-def scan(remotive_deferred="", fetch=None):
+def optional_module(name):
+    """A sibling module owned by another workstream, or ``None`` when it is absent or cannot be imported."""
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
+            LOGGER.warning("%s could not be loaded: %s is missing.", name, exc.name)
+        return None
+    except Exception as exc:  # a broken optional module must never stop discovery
+        LOGGER.warning("%s could not be loaded (%s).", name, type(exc).__name__)
+        return None
+
+
+def names_of(adapter):
+    return list(getattr(adapter, "names", None) or [adapter.name])
+
+
+def registry_entries():
+    module = optional_module("employer_registry")
+    if module is None:
+        return []
+    try:
+        return list(module.load())
+    except Exception as exc:
+        LOGGER.warning("The employer registry could not be read (%s).", type(exc).__name__)
+        return []
+
+
+def registry_sources(existing, entries):
+    """Registry-driven adapters not already present, so a registry-aware ``adapters()`` is never doubled."""
+    module = optional_module("ats_adapters")
+    if module is None:
+        return []
+    try:
+        extra = list(module.registry_adapters(entries or None))
+    except Exception as exc:
+        LOGGER.warning("Registry adapters could not be built (%s).", type(exc).__name__)
+        return []
+    known = {name for adapter in existing for name in names_of(adapter)}
+    fresh = []
+    for adapter in extra:
+        if known.isdisjoint(names_of(adapter)):
+            known.update(names_of(adapter))
+            fresh.append(adapter)
+    return fresh
+
+
+def failed_source(adapter, exc):
+    source_type = getattr(adapter, "source_type", source_adapters.DIRECT_EMPLOYER)
+    return [], {name: {"status": "failed", "matches": 0, "retrieved": 0, "filtered_title": 0,
+                       "filtered_location": 0, "pages_checked": 0, "failed_requests": 1, "duration_seconds": 0,
+                       "source_type": source_type, "issues": [], "error": f"{type(exc).__name__}: {exc}"}
+                for name in names_of(adapter)}
+
+
+def run_source(adapter, context):
+    """One source is its own failure domain: whatever it raises, the others still run."""
+    try:
+        return adapter.search(context)
+    except Exception as exc:
+        LOGGER.warning("%s failed (%s).", adapter.name, type(exc).__name__)
+        return failed_source(adapter, exc)
+
+
+def legacy_deduplicate(jobs):
+    """Exact-URL de-duplication, used until the cross-source identity module is present."""
+    kept, records = {}, []
+    for job in jobs:
+        key = applied_jobs.job_key(job["url"]) or job["url"]
+        if key in kept:
+            previous = kept[key]
+            if job["source"] not in previous["source"]:
+                previous["source"] += "; " + job["source"]
+            if job["source"] not in previous["discovery_sources"]:
+                previous["discovery_sources"].append(job["source"])
+            records.append({"key": key, "kept_source": previous["discovery_sources"][0],
+                            "dropped_source": job["source"], "reason": "same posting URL",
+                            "company": job.get("company", ""), "title": job.get("title", ""),
+                            "families": list((job.get("discovery") or {}).get("families", []))})
+        else:
+            job.setdefault("discovery_sources", [job["source"]])
+            kept[key] = job
+    return list(kept.values()), records
+
+
+def deduplicate(jobs):
+    """``(unique jobs, duplicate records)``; cross-source identity when available, exact URL otherwise."""
+    module = optional_module("job_identity")
+    if module is not None:
+        try:
+            unique, records = module.deduplicate(jobs)
+            return list(unique), list(records)
+        except Exception as exc:
+            LOGGER.warning("Cross-source de-duplication failed (%s); using exact URLs.", type(exc).__name__)
+    return legacy_deduplicate(jobs)
+
+
+def posting_fetcher(context, scanned, limit=VALIDATION_BOARD_LIMIT):
+    """``fetch_postings(entry)`` for employer validation: boards already read this run are reused, others are budgeted."""
+    cache = {}
+
+    def fetch(entry):
+        name = entry.get("coverage_name") or entry.get("id") or ""
+        if name in cache:
+            return cache[name]
+        found = [job for job in scanned if job.get("source") == name]
+        if not found:
+            module = optional_module("ats_adapters")
+            if module is None or len(cache) >= limit:
+                raise OSError("employer board lookup budget reached" if module else "no adapter for this employer")
+            found, _ = module.adapter_for(entry).search(context)
+        cache[name] = found
+        return found
+
+    return fetch
+
+
+def validate_jobs(jobs, entries, context, scanned):
+    """Resolve aggregator copies to the employer's own posting; a job is never dropped for failing to verify."""
+    module = optional_module("employer_validation")
+    if module is None:
+        return jobs, {"available": False}
+    pending = [index for index, job in enumerate(jobs) if not job.get("employer_posting")]
+    if not pending:
+        return jobs, {"available": True, "checked": 0}
+    try:
+        checked, stats = module.validate([jobs[index] for index in pending], entries,
+                                         posting_fetcher(context, scanned))
+        checked = list(checked)
+        if len(checked) != len(pending):
+            raise ValueError("employer validation changed the number of jobs")
+    except Exception as exc:
+        LOGGER.warning("Employer validation failed (%s); postings stay unverified.", type(exc).__name__)
+        return jobs, {"available": True, "error": type(exc).__name__}
+    result = list(jobs)
+    for index, job in zip(pending, checked):
+        if job.get("employer_verified") is True:
+            job["employer_posting"] = True  # the employer's own posting was found, so it is treated as one
+        result[index] = job
+    return result, {"available": True, "checked": len(pending), **dict(stats or {})}
+
+
+def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
+    """Discover postings from every source.
+
+    ``details``, when given, receives the run's plan, duplicates and hooks. ``windows`` maps a source name to its own
+    recovery plan so date-capable sources can resume from that source's last successful run.
+    """
     paragraphs = resume_paragraphs(ROOT / "resumes")
     context = adapter_context(fetch)
+    context.plan = candidate_search_plan.load(paragraphs, ROLE_FAMILIES)
+    context.windows = dict(windows or {})
+    entries = registry_entries()
+    sources = adapters(remotive_deferred)
+    built_in = len(sources)
+    sources += registry_sources(sources, entries)
     jobs = []
     coverage = {}
-    for adapter in adapters(remotive_deferred):
+    for adapter in sources:
         if remotive_deferred and adapter.name == "Remotive":
             coverage["Remotive"] = {"status": "deferred", "matches": 0, "issues": [remotive_deferred],
                                     "source_type": source_adapters.AGGREGATOR}
             continue
-        found, source_coverage = adapter.search(context)
+        found, source_coverage = run_source(adapter, context)
         jobs.extend(found)
         coverage.update(source_coverage)
     for source, reason in NOT_CONNECTED.items():
         coverage[source] = {"status": "not connected", "matches": 0, "reason": reason,
                             "source_type": source_adapters.EMAIL_ALERT
                             if source in {"LinkedIn direct", "Indeed direct"} else source_adapters.DIRECT_EMPLOYER}
-    deduplicated = {}
-    for job in jobs:
-        key = applied_jobs.job_key(job["url"]) or job["url"]
-        if key in deduplicated:
-            previous = deduplicated[key]
-            if job["source"] not in previous["source"]:
-                previous["source"] += "; " + job["source"]
-        else:
-            deduplicated[key] = job
+    unique, duplicates = deduplicate(jobs)
+    validated, validation = validate_jobs([job for job in unique if job.get("url")], entries, context, jobs)
     results = []
-    for job in deduplicated.values():
-        if not job["url"]:
-            continue
+    for job in validated:
         annotate_job(job, paragraphs)
         results.append(job)
     pay_order = {
@@ -484,8 +668,10 @@ def scan(remotive_deferred="", fetch=None):
         "Unknown — verify annual USD base pay": 3,
         "Below $170K minimum (verify)": 4,
     }
+    # Never by employer: pay evidence, résumé evidence, then the discovery relevance score decide the order.
     results.sort(key=lambda job: (
-        pay_order[job["salary_status"]], -len(job["resume_mentions"]), job["company"], job["title"]
+        pay_order[job["salary_status"]], -len(job["resume_mentions"]),
+        -(job.get("discovery") or {}).get("score", 0), job["title"].casefold()
     ))
     for family in ROLE_FAMILIES:
         coverage[f"Job family: {family}"] = {
@@ -494,6 +680,10 @@ def scan(remotive_deferred="", fetch=None):
             "matches": sum(family in job["job_families"] for job in results),
             "notice": "Count includes discovered matching leads only; it does not prove comprehensive source coverage.",
         }
+    if details is not None:
+        details.update(plan=context.plan.describe(), duplicates=duplicates, validation=validation,
+                       registry={"entries": len(entries), "enabled": sum(bool(e.get("enabled")) for e in entries),
+                                 "extra_sources": len(sources) - built_in})
     return results, coverage
 
 

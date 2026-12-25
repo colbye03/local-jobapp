@@ -7,7 +7,6 @@ previous postings. Adapters share rate limiting, bounded retries with exponentia
 location tiering, posting validation and freshness tracking.
 """
 
-import re
 import socket
 import time
 import urllib.error
@@ -22,8 +21,16 @@ REQUIRED_JOB_FIELDS = ("source", "source_type", "company", "title", "location", 
                        "title_match")
 REQUIRED_COVERAGE_FIELDS = ("status", "matches", "retrieved", "filtered_title", "filtered_location",
                             "pages_checked", "failed_requests", "duration_seconds", "source_type", "issues")
-BROAD_WORDS = ("data", "ai", "cloud", "azure", "solutions", "platform", "analytics", "customer", "principal",
-               "staff", "senior", "lead", "architect")
+SAFETY_LIMIT = 2000        # a runaway guard, not a quota: it is employer-neutral and is always reported as ``capped``
+NEUTRAL_DETAIL_LIMIT = 40  # sources that need a detail request open at most this many neutral titles per run
+EMPLOYER_COUNT_LIMIT = 100  # per-employer retrieved counts kept in one source's coverage entry
+REJECT_TITLE = "non-target title"
+REJECT_RELEVANCE = "no role or skill evidence"
+REJECT_LOCATION = "location not eligible"
+REJECT_INCOMPLETE = "incomplete posting"
+REJECT_UNREADABLE = "unreadable posting"
+REJECT_DETAIL_BUDGET = "detail budget reached"
+REJECT_CAPPED = "safety limit"
 
 
 class Transient(OSError):
@@ -31,19 +38,38 @@ class Transient(OSError):
 
 
 class Context:
-    """What an adapter needs from the application, so adapters never import the screening module."""
+    """What an adapter needs from the application, so adapters never import the screening module.
+
+    ``plan`` is the candidate-driven ``candidate_search_plan.SearchPlan``; without one the built-in defaults are used,
+    so triage never depends on whether a profile was loaded. ``windows`` maps a source's coverage name to its own
+    missed-run recovery plan (``source_watermarks.recovery_windows``); a source that can filter by date asks
+    ``window_start`` rather than assuming the last run succeeded.
+    """
 
     def __init__(self, fetch, plain, title_tier, location_decision, *, sleep=time.sleep, clock=time.monotonic,
-                 broad_limit=20, attempts=3, backoff=2.0):
+                 safety_limit=SAFETY_LIMIT, attempts=3, backoff=2.0, plan=None, windows=None):
         self.fetch = fetch
         self.plain = plain
         self.title_tier = title_tier
         self.location_decision = location_decision
         self.sleep = sleep
         self.clock = clock
-        self.broad_limit = broad_limit
+        self.safety_limit = safety_limit
         self.attempts = attempts
         self.backoff = backoff
+        self.plan = plan
+        self.windows = windows or {}
+
+    def active_plan(self):
+        if self.plan is None:
+            import candidate_search_plan
+            self.plan = candidate_search_plan.build()
+        return self.plan
+
+    def window_start(self, source, default=None):
+        """Start of the recovery window for ``source``; ``default`` when the source has no checkpoint yet."""
+        plan = self.windows.get(source)
+        return plan["start"] if plan else default
 
 
 class RateLimiter:
@@ -70,15 +96,27 @@ def retry_after_seconds(headers):
         return 0.0
 
 
-def broad_rank(title):
-    words = set(re.findall(r"[a-z]+", title.lower()))
-    return sum(word in words for word in BROAD_WORDS)
+def discovery_record(relevance):
+    """The explainable relevance kept on a posting, so a reader can see why it was retained."""
+    return {"score": relevance.score, "families": list(relevance.families), "reasons": relevance.reasons[:5]}
+
+
+def apply_safety_limit(jobs, limit):
+    """Drop the lowest-relevance postings beyond ``limit``; returns ``(kept, dropped)``. Employer-neutral."""
+    if len(jobs) <= limit:
+        return jobs, []
+    ranked = sorted(range(len(jobs)), key=lambda index: (-(jobs[index].get("discovery") or {}).get("score", 0), index))
+    keep = set(ranked[:limit])
+    return ([job for index, job in enumerate(jobs) if index in keep],
+            [job for index, job in enumerate(jobs) if index not in keep])
 
 
 class Stats:
     def __init__(self):
-        self.retrieved = self.filtered_title = self.filtered_location = self.title_capped = 0
-        self.failed_requests = self.pages = 0
+        self.retrieved = self.filtered_title = self.filtered_location = self.capped = self.evaluated = 0
+        self.failed_requests = self.pages = self.neutral_details = 0
+        self.rejected = {}
+        self.employers = {}
         self.issues = []
         self.complete = False
         self.newest = ""
@@ -87,15 +125,29 @@ class Stats:
         if len(self.issues) < 10:
             self.issues.append(message)
 
+    def reject(self, reason):
+        self.rejected[reason] = self.rejected.get(reason, 0) + 1
+        if reason in (REJECT_TITLE, REJECT_RELEVANCE):
+            self.filtered_title += 1
+        elif reason == REJECT_LOCATION:
+            self.filtered_location += 1
+
 
 class SourceAdapter:
-    """Subclasses implement ``pages``, ``raw_title``, ``raw_location`` and ``normalize``."""
+    """Subclasses implement ``pages``, ``raw_title``, ``raw_location`` and ``normalize``.
+
+    Discovery is permissive: a posting is rejected only for a recorded reason (a clear non-target title, no role or
+    skill evidence in the title, department and description, an ineligible location or an unreadable record). There is
+    no per-employer quota; qualification and fit scoring happen later.
+    """
 
     name = ""
     source_type = DIRECT_EMPLOYER
     min_interval = 0.5
     max_pages = 3
     backoff_base = None
+    needs_detail = False                        # True when ``normalize`` must make a request to read the description
+    neutral_detail_limit = NEUTRAL_DETAIL_LIMIT
 
     # -- interface -----------------------------------------------------------------------------------------------
     def pages(self, context, stats):
@@ -109,6 +161,13 @@ class SourceAdapter:
         raise NotImplementedError
 
     def raw_workplace(self, raw):
+        return ""
+
+    def raw_company(self, raw):
+        """The employer a raw record belongs to, when the listing names one (used for per-employer counts)."""
+        return ""
+
+    def raw_department(self, raw):
         return ""
 
     def normalize(self, raw, context):
@@ -146,53 +205,82 @@ class SourceAdapter:
         self.limiter = RateLimiter(self.min_interval, context.clock, context.sleep)
         started = context.clock()
         stats = Stats()
-        strong, broad = [], []
+        jobs = []
         try:
             for page in self.pages(context, stats):
                 stats.pages += 1
                 for raw in page:
-                    self.consider(raw, context, stats, strong, broad)
+                    self.consider(raw, context, stats, jobs)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             stats.failed_requests += 1
             stats.issue(f"{type(exc).__name__}: {exc}")
-        broad.sort(key=lambda job: (-broad_rank(job["title"]), job["title"]))
-        stats.title_capped = max(0, len(broad) - context.broad_limit)
-        jobs = strong + broad[:context.broad_limit]
+        jobs, dropped = apply_safety_limit(jobs, context.safety_limit)
+        if dropped:
+            stats.capped = len(dropped)
+            stats.rejected[REJECT_CAPPED] = stats.rejected.get(REJECT_CAPPED, 0) + len(dropped)
+            stats.issue(f"The safety limit of {context.safety_limit} postings dropped the {len(dropped)} least "
+                        "relevant.")
         for job in jobs:
             stamp = str(job.get("updated") or "")
             if stamp and stamp > stats.newest:
                 stats.newest = stamp
         return jobs, {self.name: self.coverage(jobs, stats, context.clock() - started)}
 
-    def consider(self, raw, context, stats, strong, broad):
+    def raw_gate(self, title, context, stats):
+        """Before a detail request: reject a clear non-target title and bound how many neutral titles are opened."""
+        keep, relevance = context.active_plan().triage(title)
+        if keep:
+            return True
+        if relevance.negative:
+            stats.reject(REJECT_TITLE)
+            return False
+        if stats.neutral_details >= self.neutral_detail_limit:
+            stats.reject(REJECT_DETAIL_BUDGET)
+            return False
+        stats.neutral_details += 1
+        return True
+
+    def consider(self, raw, context, stats, jobs):
         stats.retrieved += 1
         title = self.raw_title(raw)
         if not isinstance(title, str):
             stats.issue("A posting without a readable title was omitted.")
+            stats.rejected[REJECT_UNREADABLE] = stats.rejected.get(REJECT_UNREADABLE, 0) + 1
             return
-        tier = context.title_tier(title)
-        if tier is None:
-            stats.filtered_title += 1
+        employer = self.raw_company(raw)
+        if employer:
+            stats.employers[employer] = stats.employers.get(employer, 0) + 1
+        if self.needs_detail and not self.raw_gate(title, context, stats):
             return
         decision = context.location_decision(self.raw_location(raw), self.raw_workplace(raw))
         if decision == "reject":
-            stats.filtered_location += 1
+            stats.reject(REJECT_LOCATION)
             return
         try:
             posting = self.normalize(raw, context)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             stats.failed_requests += 1
+            stats.rejected[REJECT_UNREADABLE] = stats.rejected.get(REJECT_UNREADABLE, 0) + 1
             stats.issue(f"A matching posting could not be read: {type(exc).__name__}: {exc}")
             return
         problems = self.validate(posting)
         if problems:
+            stats.rejected[REJECT_INCOMPLETE] = stats.rejected.get(REJECT_INCOMPLETE, 0) + 1
             stats.issue(f"A matching posting was incomplete ({', '.join(problems)}).")
             return
+        stats.evaluated += 1
+        keep, relevance = context.active_plan().triage(
+            posting.get("title") or title, posting.get("description", ""),
+            posting.get("department") or self.raw_department(raw))
+        if not keep:
+            stats.reject(REJECT_TITLE if relevance.negative else REJECT_RELEVANCE)
+            return
         posting.setdefault("source", self.name)
-        posting.update(source_type=self.source_type, title_match=tier)
+        posting.update(source_type=self.source_type, title_match=context.title_tier(title) or "broad",
+                       discovery=discovery_record(relevance))
         if decision == "verify":
             posting["location_review"] = True
-        (strong if tier == "strong" else broad).append(posting)
+        jobs.append(posting)
 
     def coverage(self, jobs, stats, seconds):
         if not stats.pages:
@@ -203,11 +291,17 @@ class SourceAdapter:
             status = "partial"
         entry = {
             "status": status, "matches": len(jobs), "processed": len(jobs), "retrieved": stats.retrieved,
-            "filtered_title": stats.filtered_title, "filtered_location": stats.filtered_location,
-            "title_capped": stats.title_capped, "pages_checked": stats.pages,
+            "evaluated": stats.evaluated, "filtered_title": stats.filtered_title,
+            "filtered_location": stats.filtered_location, "capped": stats.capped,
+            "rejected": dict(sorted(stats.rejected.items())), "pages_checked": stats.pages,
             "failed_requests": stats.failed_requests, "duration_seconds": round(seconds, 2),
             "source_type": self.source_type, "issues": stats.issues[:10],
         }
+        if stats.employers:
+            ranked = sorted(stats.employers.items(), key=lambda item: (-item[1], item[0]))
+            entry["employers"] = dict(sorted(ranked[:EMPLOYER_COUNT_LIMIT]))
+            if len(ranked) > EMPLOYER_COUNT_LIMIT:
+                entry["employers_omitted"] = len(ranked) - EMPLOYER_COUNT_LIMIT
         if stats.newest:
             entry["newest_posting"] = stats.newest
         if status == "failed":
@@ -219,7 +313,11 @@ class SourceAdapter:
 
 
 class LegacyAdapter:
-    """Wraps an existing module that returns ``(jobs, {coverage name: entry})`` behind the common contract."""
+    """Wraps an existing module that returns ``(jobs, {coverage name: entry})`` behind the common contract.
+
+    The module reads the postings (its own title filter is only a permissive floor); the same candidate-driven triage
+    as ``SourceAdapter`` then judges each returned posting and records every rejection by reason.
+    """
 
     def __init__(self, name, source_type, call, names=None):
         self.name, self.source_type, self.call = name, source_type, call
@@ -236,22 +334,48 @@ class LegacyAdapter:
                              "issues": [], "error": f"{type(exc).__name__}: {exc}"} for name in self.names}
             return [], failed
         seconds = round(context.clock() - started, 2)
-        strong, broad = [], []
+        plan = context.active_plan()
+        fallback = next(iter(coverage), self.name)
+        seen = {name: 0 for name in coverage}
+        rejected = {name: {} for name in coverage}
+        kept = []
         for job in jobs:
-            tier = context.title_tier(job.get("title", "")) or "broad"
-            job.update(source_type=self.source_type, title_match=tier)
+            owner = job.get("source") if job.get("source") in coverage else fallback
+            seen[owner] = seen.get(owner, 0) + 1
+            keep, relevance = plan.triage(job.get("title", ""), job.get("description", ""),
+                                          job.get("department", ""))
+            if not keep:
+                reason = REJECT_TITLE if relevance.negative else REJECT_RELEVANCE
+                rejected.setdefault(owner, {})[reason] = rejected.setdefault(owner, {}).get(reason, 0) + 1
+                continue
+            job.update(source_type=self.source_type, title_match=context.title_tier(job.get("title", "")) or "broad",
+                       discovery=discovery_record(relevance))
             job.setdefault("updated", "")
-            (strong if tier == "strong" else broad).append(job)
-        broad.sort(key=lambda job: (-broad_rank(job["title"]), job["title"]))
-        capped = max(0, len(broad) - context.broad_limit)
-        kept = strong + broad[:context.broad_limit]
-        for entry in coverage.values():
+            kept.append(job)
+        kept, dropped = apply_safety_limit(kept, context.safety_limit)
+        for job in dropped:
+            owner = job.get("source") if job.get("source") in coverage else fallback
+            rejected.setdefault(owner, {})[REJECT_CAPPED] = rejected.setdefault(owner, {}).get(REJECT_CAPPED, 0) + 1
+        for name, entry in coverage.items():
             entry.setdefault("source_type", self.source_type)
             entry.setdefault("duration_seconds", seconds)
             entry.setdefault("issues", [])
             entry.setdefault("failed_requests", 0 if entry.get("status") in {"searched", "deferred"} else 1)
-            if capped:
-                entry["title_capped"] = capped
+            reasons = rejected.get(name, {})
+            removed = sum(reasons.values())
+            entry["evaluated"] = seen.get(name, 0)
+            entry["rejected"] = dict(sorted(reasons.items()))
+            entry["capped"] = reasons.get(REJECT_CAPPED, 0)
+            entry["filtered_title"] = int(entry.get("filtered_title") or 0) + sum(
+                count for reason, count in reasons.items() if reason in (REJECT_TITLE, REJECT_RELEVANCE))
+            if removed and entry.get("status") != "failed":
+                for field in ("matches", "processed"):
+                    if field in entry:
+                        entry[field] = max(0, int(entry[field] or 0) - removed)
+            if entry["capped"]:
+                entry["issues"].append(f"The safety limit dropped the {entry['capped']} least relevant postings.")
+                if entry.get("status") == "searched":
+                    entry["status"] = "partial"
         return kept, coverage
 
 
@@ -276,6 +400,15 @@ class GreenhouseAdapter(SourceAdapter):
 
     def raw_location(self, raw):
         return (raw.get("location") or {}).get("name", "")
+
+    def raw_company(self, raw):
+        return self.board
+
+    def raw_department(self, raw):
+        departments = raw.get("departments")
+        if isinstance(departments, list) and departments and isinstance(departments[0], dict):
+            return str(departments[0].get("name") or "")
+        return ""
 
     def normalize(self, raw, context):
         return self.posting(raw, self.board)
@@ -304,6 +437,9 @@ class RemotiveAdapter(SourceAdapter):
     def raw_location(self, raw):
         eligibility = raw.get("candidate_required_location", "")
         return "Remote - " + eligibility if eligibility else "Remote"
+
+    def raw_company(self, raw):
+        return str(raw.get("company_name") or "")
 
     def normalize(self, raw, context):
         return self.posting(raw)

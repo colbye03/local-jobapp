@@ -311,5 +311,5 @@ def priority(job):
         arrangement,
         0 if low >= 200_000 else 1 if low >= TARGET_BASE else 2 if low >= 180_000
         else 3 if low >= MIN_BASE else 4 if high >= TARGET_BASE else 5 if high >= MIN_BASE else 6,
-        -high, job["company"], job["title"],
+        -high, job["title"],
     )
