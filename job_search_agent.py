@@ -562,7 +562,8 @@ def legacy_deduplicate(jobs):
                 previous["discovery_sources"].append(job["source"])
             records.append({"key": key, "kept_source": previous["discovery_sources"][0],
                             "dropped_source": job["source"], "reason": "same posting URL",
-                            "company": job.get("company", ""), "title": job.get("title", "")})
+                            "company": job.get("company", ""), "title": job.get("title", ""),
+                            "families": list((job.get("discovery") or {}).get("families", []))})
         else:
             job.setdefault("discovery_sources", [job["source"]])
             kept[key] = job
@@ -626,11 +627,16 @@ def validate_jobs(jobs, entries, context, scanned):
     return result, {"available": True, "checked": len(pending), **dict(stats or {})}
 
 
-def scan(remotive_deferred="", fetch=None, *, details=None):
-    """Discover postings from every source. ``details``, when given, receives the run's plan, duplicates and hooks."""
+def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
+    """Discover postings from every source.
+
+    ``details``, when given, receives the run's plan, duplicates and hooks. ``windows`` maps a source name to its own
+    recovery plan so date-capable sources can resume from that source's last successful run.
+    """
     paragraphs = resume_paragraphs(ROOT / "resumes")
     context = adapter_context(fetch)
     context.plan = candidate_search_plan.load(paragraphs, ROLE_FAMILIES)
+    context.windows = dict(windows or {})
     entries = registry_entries()
     sources = adapters(remotive_deferred)
     built_in = len(sources)
