@@ -8,7 +8,7 @@ Reference deployment: a GMKtec M6 Ultra mini PC, Ubuntu on WSL, CPU-only inferen
 
 ```sh
 pip install -r requirements-gmail.txt
-python -m unittest discover -v     # 656 tests; 13 skipped on Windows
+python -m unittest discover -v     # 674 tests; 13 skipped on Windows
 ```
 
 * The suite passes on Python 3.14 (Windows, and Linux on the mini PC) and on Python 3.12 (Linux, clean virtual environment with only `requirements-gmail.txt`). On Windows with Python 3.12 (not a supported target), two dashboard tests fail: one is a confirmed missing `os.fchmod` (Windows only gained it in Python 3.13); the other is a dropped HTTP connection in the dashboard test that was not investigated further.
@@ -64,6 +64,14 @@ The candidate-driven discovery integration is present in the `discovery-redesign
 
 **P0 correctness fixes in this branch:** contradictory remote-location evidence is marked conflicting and cannot produce an unconditional recommendation; eligible/excluded state lists and regional salary bands are parsed deterministically; below-target compensation defaults to MAYBE and can be changed in the candidate profile; carried-forward postings require freshness verification; successful-source checkpoints wait for durable results and report writes. Focused regressions and the full local suite pass. These changes are **not live-verified or deployed**, so do not treat them as operationally validated on the mini PC.
 
+**Deployment clarification, 2026-12-25:** only the narrow Snowflake location-label and explicit state-restriction correction has been deployed from this branch. The broader discovery redesign and remaining P0 changes are still staging-only. Production remains Qwen2.5 3B Q4_K_M, four CPU threads, 4,096 context and the existing 4,500 MiB service cap.
+
+**Additional staging-only employer-evidence corrections:** travel percentages now handle punctuation, ranges, decimals and conflicting no-travel statements; inline "strong plus" qualifications are not treated as mandatory; personal-attributes headings end the required-qualification section; workplace-equity and bonus-skill labels are not compensation. Four manually labeled development-field probes from original Databricks, Egen and Cloudflare postings improved from 0/4 to 4/4. This small, non-independent sample is not a holdout, recommendation-accuracy estimate or architecture score. The private 304-job deployed re-score changed eight coarse location statuses but no recommendations; saved reports and application records were not rewritten.
+
+**Staging-only inference deadline correction:** priority yielding, server readiness and generation share one request budget. The authenticated loopback HTTP client interrupts slow headers and trickling response bodies at its absolute deadline and does not follow redirects or use proxies. A connected server's health timeout cannot launch a second model process. Metrics and cache SQLite lock waits use the remaining budget and report failures explicitly; ordinary database callers keep their existing 30-second default. These are bounded regression tests with fake loopback servers and temporary databases, not measured production improvements or hard real-time guarantees for filesystem I/O. The latest complete Windows suite passed 674 tests with 13 skips; these newest changes have not been rerun on Linux or deployed.
+
+**Reliability protocol update:** the initial observational window is 48 hours, with an interim report after 24 hours and a final report after 48 hours, preserving the original start time. Controlled failure/recovery tests are separate from passive production observation; monitoring continues afterward. Broader Phase 2 measurements and independently validated architecture scores remain incomplete.
+
 ## Safety properties
 
 * Never submits an application. Gmail sending requires fresh per-message approval and the send scope is not yet consented, so nothing has ever been sent.
@@ -75,4 +83,4 @@ The candidate-driven discovery integration is present in the `discovery-redesign
 
 * The résumé engine understands one layout and refuses documents it does not recognise.
 * The remaining roughly 7 MB of the dashboard page is full job descriptions and résumé evidence per posting, which is acceptable locally but would need pagination at larger scale.
-* `job_validation.py` does not match a travel requirement phrased "travel up to 50%." (trailing punctuation).
+* The latest employer-evidence and inference-deadline fixes are not deployed during the initial read-only 48-hour reliability observation.
