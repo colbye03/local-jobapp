@@ -439,20 +439,36 @@ def registry_group(entries=None, *, ats=None, workers=6, budget=1100.0, **option
 
 # -- read-only probes, shared by ``employer_registry.py verify`` and employer discovery ------------------------------
 def judge(entry, data):
-    """Classify a probe response as ``valid`` (at least one posting), ``empty`` or ``missing`` (not a job board)."""
+    """Classify a probe response as ``valid`` (at least one posting), ``empty`` or ``missing`` (not a job board).
+
+    A valid answer also carries what the board says about whose it is: ``company`` when the API names it
+    (Greenhouse, SmartRecruiters) and a text ``sample`` of the first posting otherwise (never URLs, which contain the
+    guessed token), so that employer discovery can reject a slug that belongs to a different company."""
     ats = entry["ats"]
+    first = None
     if ats in ("greenhouse", "ashby"):
         rows = data.get("jobs") if isinstance(data, dict) else None
         count = len(rows) if isinstance(rows, list) else None
+        first = rows[0] if isinstance(rows, list) and rows else None
     elif ats == "lever":
         count = len(data) if isinstance(data, list) else None
+        first = data[0] if isinstance(data, list) and data else None
     elif ats == "smartrecruiters":
-        count = data.get("totalFound") if isinstance(data, dict) and isinstance(data.get("content"), list) else None
+        rows = data.get("content") if isinstance(data, dict) else None
+        count = data.get("totalFound") if isinstance(rows, list) else None
+        first = rows[0] if isinstance(rows, list) and rows else None
     else:
         count = data.get("total") if isinstance(data, dict) and isinstance(data.get("jobPostings"), list) else None
     if not isinstance(count, int):
         return {"state": "missing", "detail": "The response was not a job board."}
-    return {"state": "valid" if count else "empty", "jobs": count}
+    result = {"state": "valid" if count else "empty", "jobs": count}
+    if count and isinstance(first, dict):
+        company = first.get("company_name") or (first.get("company") or {}).get("name") or ""
+        # URLs are left out on purpose: they contain the board token that was guessed, so they prove nothing.
+        sample = " ".join(str(first.get(key) or "")[:limit] for key, limit in (
+            ("title", 300), ("text", 300), ("name", 300), ("descriptionPlain", 3000), ("additionalPlain", 1000)))
+        result.update(company=str(company), sample=sample)
+    return result
 
 
 def probe_entry(entry, *, fetch=None, post=None, text=None, limits=None, sleep=time.sleep, clock=time.monotonic):

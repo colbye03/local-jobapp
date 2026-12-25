@@ -704,6 +704,19 @@ class ProbeTests(unittest.TestCase):
             with self.subTest(ats=ats, state=state, answer=str(answer)[:30]):
                 self.assertEqual(self.probe(ats, Net([("", answer)]))["state"], state)
 
+    def test_valid_answers_say_whose_board_it_is_so_discovery_can_reject_a_wrong_slug(self):
+        named = self.probe("greenhouse", Net([("", {"jobs": [greenhouse_job(1, company_name="Acme Data")]})]))
+        self.assertEqual((named["state"], named["company"]), ("valid", "Acme Data"))
+        smart = self.probe("smartrecruiters", Net([("", {"totalFound": 4, "content": [
+            {"name": "Architect", "company": {"identifier": "Acme", "name": "Acme Corp"}}]})]))
+        self.assertEqual((smart["jobs"], smart["company"]), (4, "Acme Corp"))
+        text = self.probe("lever", Net([("", [[lever_job(1, title="Architect at Acme")]])]))
+        self.assertEqual(text["company"], "")
+        self.assertIn("Architect at Acme", text["sample"])
+        self.assertLessEqual(len(text["sample"]), 4700)
+        self.assertNotIn("jobs.lever.co", text["sample"])
+        self.assertNotIn("company", self.probe("greenhouse", Net([("", {"jobs": []})])))
+
     def test_workday_and_icims_probe_robots_first(self):
         denied = Net([("robots.txt", "User-agent: *\nDisallow: /\n")])
         result = self.probe("workday", denied, board="acme", host="acme.wd5.myworkdayjobs.com", site="External")

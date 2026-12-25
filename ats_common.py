@@ -25,7 +25,7 @@ import source_watermarks
 
 USER_AGENT = "PersonalJobResearch/1.0 (read-only public job boards; personal research)"
 HOST_INTERVAL = 1.0
-MAX_BYTES = 12_000_000
+MAX_BYTES = 40_000_000  # the largest real board seen (Ashby: OpenAI) is about 15 MB
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 # Used for servers that search by keyword when no candidate search plan is available.
 FALLBACK_QUERIES = (
