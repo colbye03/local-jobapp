@@ -461,6 +461,7 @@ class ScanTests(unittest.TestCase):
                                         return_value=[("resume.docx", "Azure Databricks data architecture")]), \
              unittest.mock.patch.object(job_search_agent, "adapter_context",
                                         side_effect=lambda fetch_function=None: context(fetch, clock)), \
+             unittest.mock.patch.dict(sys.modules, {"employer_registry": None, "ats_adapters": None}), \
              unittest.mock.patch.object(job_search_agent.lever_jobs, "search", return_value=([], {})), \
              unittest.mock.patch.object(job_search_agent.snowflake_jobs, "search", side_effect=quiet), \
              unittest.mock.patch.object(job_search_agent.apple_jobs, "search", side_effect=quiet):

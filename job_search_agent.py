@@ -18,6 +18,7 @@ import amazon_jobs
 import apple_jobs
 import ashby_jobs
 import candidate_search_plan
+import ats_adapters
 import microsoft_jobs
 import snowflake_jobs
 import job_validation
@@ -276,14 +277,45 @@ def amazon_terms(plan):
     return tuple(terms)
 
 
-def adapters(remotive_deferred=""):
-    """Every source that discovers postings, as ``(adapter or None, deferred-coverage)``."""
+def legacy_employer_sources():
+    """The original hard-coded Greenhouse, Lever and Ashby sources; only used if the employer registry is unusable."""
     sources = [source_adapters.GreenhouseAdapter(board, greenhouse_posting) for board in BOARDS]
     sources.append(source_adapters.LegacyAdapter(
         "Lever", source_adapters.DIRECT_EMPLOYER,
         lambda context: lever_jobs.search(TitleFilter(context.active_plan()),
                                           lambda value: location_decision(value) != "reject", plain),
         names=[f"Lever: {board}" for board in lever_jobs.BOARDS]))
+    sources += [ashby_jobs.AshbyAdapter(board) for board in ashby_jobs.BOARDS]
+    return sources
+
+
+def employer_sources(entries=None):
+    """Greenhouse, Lever and Ashby boards from the employer registry (``data/employer-seed.json`` plus the
+    ``employer-registry.json`` overlay), run as one bounded concurrent group with per-host rate limits. Coverage
+    keeps the established names such as ``Greenhouse: databricks``."""
+    module = optional_module("ats_adapters")
+    registry = optional_module("employer_registry")
+    if module is None or registry is None or not callable(getattr(module, "registry_group", None)):
+        return legacy_employer_sources()
+    if entries is None:
+        try:
+            entries = list(registry.load())
+        except Exception as exc:
+            LOGGER.warning("The employer registry could not be read (%s).", type(exc).__name__)
+            entries = []
+    if not entries:
+        return legacy_employer_sources()
+    try:
+        group = module.registry_group(entries=entries, ats=("greenhouse", "lever", "ashby"))
+    except Exception as exc:
+        LOGGER.warning("The employer registry group could not be built (%s).", type(exc).__name__)
+        return legacy_employer_sources()
+    return [group] if group.adapters else legacy_employer_sources()
+
+
+def adapters(remotive_deferred="", entries=None):
+    """Every source that discovers postings, as ``(adapter or None, deferred-coverage)``."""
+    sources = employer_sources(entries)
     sources.append(source_adapters.RemotiveAdapter(remotive_posting))
 
     def amazon(context):
@@ -306,7 +338,6 @@ def adapters(remotive_deferred=""):
         source_adapters.LegacyAdapter("Apple careers", source_adapters.DIRECT_EMPLOYER, apple),
         microsoft_jobs.MicrosoftAdapter(),
     ]
-    sources += [ashby_jobs.AshbyAdapter(board) for board in ashby_jobs.BOARDS]
     return sources
 
 
@@ -638,7 +669,7 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
     context.plan = candidate_search_plan.load(paragraphs, ROLE_FAMILIES)
     context.windows = dict(windows or {})
     entries = registry_entries()
-    sources = adapters(remotive_deferred)
+    sources = adapters(remotive_deferred, entries)
     built_in = len(sources)
     sources += registry_sources(sources, entries)
     jobs = []
