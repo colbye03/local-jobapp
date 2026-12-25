@@ -327,6 +327,7 @@ NAVIGATION_SCRIPT = """
 const viewNames = {
   jobs: 'Search desk', overview: 'Search desk', watchlist: 'Watchlist', pipeline: 'Application pipeline',
   chat: 'Chat & corrections', 'resume-lab': 'Résumé studio', profile: 'Candidate profile',
+  'application-agent': 'Application review',
   analytics: 'Career analytics',
   'market-ats': 'Market & ATS', agents: 'Agent operations', coverage: 'Search coverage'
 };

@@ -25,6 +25,8 @@ import zipfile
 from zoneinfo import ZoneInfo
 
 import applied_jobs
+import application_agent
+import application_agent_ui
 import application_lifecycle as lifecycle
 import ats_preflight
 import candidate_profile
@@ -470,13 +472,14 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">{pwa.VIEWPORT}
 <meta name="color-scheme" content="dark light">{pwa.HEAD_TAGS}<title>Northstar — Search desk</title>
-<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}{mobile_ui.STYLE}</style></head><body><div class="shell">
+<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}{application_agent_ui.STYLE}{mobile_ui.STYLE}</style></head><body><div class="shell">
 <aside class="sidebar" aria-label="Northstar workspace">
 <a class="brand" href="#jobs"><span class="brand-mark" aria-hidden="true"></span><span class="brand-text">Northstar<small>Career workspace</small></span></a>
 <nav class="nav" aria-label="Workspace">
 <div class="nav-label">Workspace</div>
 <a href="#jobs"><span class="nav-icon" aria-hidden="true">⌂</span>Search desk</a>
 <a href="#pipeline"><span class="nav-icon" aria-hidden="true">▦</span>Pipeline</a>
+<a href="#application-agent"><span class="nav-icon" aria-hidden="true">▤</span>Application review</a>
 <a href="#watchlist"><span class="nav-icon" aria-hidden="true">◇</span>Watchlist<span class="nav-count">{len(watchlist)}</span></a>
 <a href="#chat"><span class="nav-icon" aria-hidden="true">⌁</span>Chat &amp; corrections</a>
 <a href="#resume-lab"><span class="nav-icon" aria-hidden="true">▤</span>Résumé studio</a>
@@ -541,6 +544,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <p class="muted">From Gmail, not direct LinkedIn or Indeed job-board results.</p>
 {''.join(alert_cards) or '<p>No extracted job-alert links are available.</p>'}</details></section>
 {extras.get("pipeline") or northstar_panels.render_pipeline([], {})}
+{application_agent_ui.section()}
 <section id="watchlist" class="section"><h2>Watchlist</h2>
 <p class="lead">Saved postings stay here even if a later search doesn't find them.</p>
 <p id="watch-result" role="status"></p>{f'<ul>{''.join(saved_rows)}</ul>' if saved_rows else '<p>No saved postings yet.</p>'}</section>
@@ -694,6 +698,7 @@ document.querySelectorAll('.generate-resume').forEach(button=>button.addEventLis
 }}));
 document.querySelectorAll('.resume-upload').forEach(form=>form.addEventListener('submit',async e=>{{e.preventDefault();const file=form.querySelector('input[type=file]').files[0];const out=form.querySelector('.upload-result');if(!file)return;out.textContent='Validating local DOCX…';try{{const replace=form.dataset.replace==='true';if(replace&&!window.confirm('Replace this mini-PC source document with the selected file?')){{out.textContent='Not changed.';return;}}const headers={{'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}};if(replace)headers['X-Resume-Replace']='1';const r=await fetch('/api/resumes/'+encodeURIComponent(form.dataset.slot),{{method:'POST',headers,body:file}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Document import failed.');out.textContent=d.message;out.className='upload-result success';setTimeout(()=>window.location.reload(),900);}}catch(x){{out.textContent=x.message;out.className='upload-result error';}}}}));
 {northstar_panels.SCRIPT}
+{application_agent_ui.SCRIPT}
 {mobile_ui.SCRIPT}
 </script></body></html>"""
 
@@ -1166,6 +1171,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
             except ValueError:
                 length = -1
             limit = (MAX_RESUME_UPLOAD if path.startswith("/api/resumes/") else
+                     application_agent_ui.MAX_POST if path == "/api/application-agent" else
                      MAX_PROFILE_POST if path == "/api/profile" else
                      128 * 1024 if path == "/api/results" else
                      MAX_LIFECYCLE_POST if path == "/api/lifecycle" else
@@ -1318,6 +1324,29 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 except (candidate_profile.ProfileError, OSError) as exc:
                     print(f"Candidate profile unavailable: {type(exc).__name__}", file=sys.stderr)
                     self.respond_json(503, {"error": "The saved candidate profile could not be read."})
+                return
+            if path == "/api/application-agent":
+                try:
+                    self.respond_json(200, application_agent_ui.payload(
+                        NORTHSTAR_DB, latest=latest, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH))
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    print(f"Application queue unavailable: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The local application queue could not be read."})
+                return
+            if path == "/application-agent-resume":
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    draft_id = query.get("id", [""])[0]
+                    revision = int(query.get("revision", ["0"])[0])
+                    resume, _ = application_agent.stored_resume(NORTHSTAR_DB, draft_id, revision)
+                    self.respond(200, resume, (("Content-Disposition",
+                                               f'attachment; filename="application-{draft_id}-r{revision}.docx"'),),
+                                 content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                except ValueError as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"Application resume snapshot unavailable: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The immutable resume snapshot could not be read."})
                 return
             if path == "/api/chat":
                 try:
@@ -1501,6 +1530,24 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     self.respond_json(409, {"error": str(exc)})
                 except (OSError, ValueError) as exc:
                     self.respond_json(400, {"error": str(exc)})
+                return
+            if path == "/api/application-agent":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    self.respond_json(200, application_agent_ui.action(
+                        data, latest, NORTHSTAR_DB, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH,
+                        confirmed_keys=confirmed_application_keys()))
+                except application_agent.AgentError as exc:
+                    self.respond_json(409, {"error": str(exc)})
+                except (ValueError, TypeError) as exc:
+                    self.respond_json(400, {"error": "Invalid application-agent request."})
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    print(f"Application-agent operation failed: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The application action could not be confirmed. "
+                                                   "Reload the queue; never blindly retry a submission."})
                 return
             if path in ("/api/lifecycle", "/api/profile", "/api/calibration"):
                 if self.headers.get_content_type() != "application/json":

@@ -1,0 +1,674 @@
+import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import application_agent as agent
+import application_agent_ui as ui
+import application_lifecycle as lifecycle
+import applied_jobs
+import candidate_profile
+import dashboard_auth
+import job_dashboard
+import job_product
+import job_validation
+import northstar_db
+import resume_engine
+from test_northstar_panels import Client
+from test_resume_engine import ARCH, build_docx, two_pages
+
+
+FACTS = {"name": {"value": "Pat Example", "evidence": "Approved synthetic candidate fixture"},
+         "email": {"value": "pat@example.test", "evidence": "Approved synthetic contact fixture"}}
+QUESTIONS = [{"id": "name", "label": "Full name", "field": "name", "required": True},
+             {"id": "email", "label": "Email", "field": "email", "required": True}]
+ATTESTATION = "Explicitly approved synthetic fixture only; not a real candidate or employer validation."
+
+
+def posting(number=1):
+    return {"job_key": f"greenhouse:example:{number}", "requisition_id": str(number),
+            "company": "Example", "title": "Principal Data Architect", "source": "Synthetic",
+            "url": f"https://employer.example.test/jobs/{number}", "location": "Remote, Texas",
+            "employer_posting": True, "posting_status": "listed",
+            "description": "Remote in Texas.\nAnnual base salary: $190,000-$210,000 USD per year.\n"
+                           "Minimum Qualifications\nEnterprise data architecture, Azure governance and security.\n"
+                           "Lead healthcare architecture workshops and advise executive roadmap decisions.\n"
+                           "Design target-state enterprise data platforms and mentor teams.\n"
+                           "Preferred Qualifications\nCloud experience.\n",
+            "application_status": "user_not_applied",
+            "job_families": ["Enterprise & Data Architecture"],
+            "fit": {"total": 95, "recommendation": "APPLY", "exclusions": [], "blockers": []},
+            "validation": {"posting": "listed", "lane": "shortlist",
+                           "location": {"status": "verified", "arrangement": "remote"},
+                           "pay": {"status": "meets", "low": 190000, "high": 210000}},
+            "application_posting": {"available": True, "checked_at": northstar_db.now(),
+                                    "evidence": "Approved synthetic employer availability fixture"}}
+
+
+class Fixture:
+    def __init__(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db = self.root / "northstar.sqlite3"
+        self.directory = self.root / "resumes"
+        (self.directory / "examples").mkdir(parents=True)
+        for path in (self.directory / "master-architecture.docx",
+                     self.directory / "approved-govcio-template.docx",
+                     self.directory / "examples" / "resume-1.docx"):
+            build_docx(path, **ARCH)
+        self.profile = candidate_profile.defaults()
+        self.profile_path = self.root / "candidate-profile.json"
+        self.profile_path.write_text(json.dumps(self.profile), encoding="utf-8")
+        self.job = posting()
+        self.job["validation"] = job_validation.screen(self.job)
+        self.latest = self.root / "latest.json"
+        self.report = job_product.prepare_report([copy.deepcopy(self.job)], {}, {}, {}, "start", "end", set())
+        self.job = {**self.report["jobs"][0], "application_status": "user_not_applied", "fit": self.job["fit"]}
+        self.job["validation"] = job_validation.screen(self.job)
+        self.report["jobs"] = [copy.deepcopy(self.job)]
+        self.latest.write_text(json.dumps(self.report), encoding="utf-8")
+
+    def verify(self):
+        agent.verify_candidate(self.db, FACTS, directory=self.directory, review_attestation=ATTESTATION)
+        agent.approve_template(self.db, "architecture", directory=self.directory, review_attestation=ATTESTATION)
+
+    def prepare(self, job=None, questions=None, method="manual"):
+        return agent.prepare(self.db, job or self.job, self.profile, questions if questions is not None else QUESTIONS,
+                             directory=self.directory, renderer=two_pages, track="architecture", method=method,
+                             questions_attestation=ATTESTATION)
+
+    def approve(self, drafts, jobs=None):
+        return agent.approve(self.db, [{"id": draft["id"], "digest": draft["digest"]} for draft in drafts],
+                             jobs or {self.job["job_key"]: self.job}, self.profile, directory=self.directory)
+
+    def dispatch(self, draft, transport=None, manual=False, job=None):
+        kwargs = {"transport": transport}
+        if manual:
+            kwargs["manual_confirmation"] = {"evidence": "Reviewed synthetic employer receipt only",
+                                              "confirmation_id": "SYNTHETIC-CONFIRMATION",
+                                              "submitted_digest": draft["digest"], "reviewed": True}
+        return agent.dispatch(self.db, draft["id"], draft["digest"], job or self.job, self.profile,
+                              directory=self.directory, **kwargs)
+
+
+class SyntheticTransport(agent.Transport):
+    name = "synthetic-authorized"
+    authorized = True
+    independently_validated = False
+
+    def __init__(self, receipt=None, verified=True):
+        self.calls = []
+        self.preflight_calls = []
+        self.receipt = receipt or agent.Receipt("confirmed", "Synthetic receipt, not real validation", "TEST-1")
+        self.verified = verified
+
+    def preflight(self, job, questions):
+        self.preflight_calls.append((job, questions))
+        fresh = copy.deepcopy(job)
+        fresh["application_posting"] = {"available": True, "checked_at": northstar_db.now(),
+                                        "evidence": "Approved synthetic employer availability fixture"}
+        return fresh, questions
+
+    def submit(self, snapshot, resume_bytes, idempotency_key):
+        self.calls.append((copy.deepcopy(snapshot), resume_bytes, idempotency_key))
+        if isinstance(self.receipt, Exception):
+            raise self.receipt
+        return self.receipt
+
+    def verify(self, receipt, snapshot, idempotency_key):
+        return self.verified
+
+
+class ApplicationAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.addCleanup(self.f.temp.cleanup)
+        self.f.verify()
+
+    def test_default_assisted_and_autonomous_api_lockout(self):
+        self.assertEqual(agent.settings(self.f.db)["mode"], "assisted")
+        for mode in ("manual", "assisted"):
+            self.assertEqual(agent.configure(self.f.db, mode=mode)["mode"], mode)
+        with self.assertRaisesRegex(agent.AgentError, "locked"):
+            agent.configure(self.f.db, mode="autonomous")
+        self.assertFalse(ui.CAPABILITIES["real_submission"])
+        self.assertFalse(ui.CAPABILITIES["autonomous_submission"])
+
+    def test_missing_candidate_master_and_authoritative_template_pause_without_generation(self):
+        empty = self.f.root / "empty.sqlite3"
+        with self.assertRaisesRegex(agent.AgentError, "candidate"):
+            agent.prepare(empty, self.f.job, self.f.profile, QUESTIONS, directory=self.f.directory,
+                          renderer=two_pages, track="architecture", questions_attestation=ATTESTATION)
+        self.assertFalse((self.f.directory / "generated").exists())
+        (self.f.directory / "approved-govcio-template.docx").unlink()
+        with self.assertRaisesRegex(agent.AgentError, "derived is not approved"):
+            agent.approve_template(empty, "architecture", directory=self.f.directory, review_attestation=ATTESTATION)
+        with self.assertRaisesRegex(agent.AgentError, "missing"):
+            self.f.prepare()
+
+    def test_derived_manifest_is_not_an_approval_even_if_available(self):
+        db = self.f.root / "derived.sqlite3"
+        (self.f.directory / "masters-manifest.json").write_text(json.dumps({
+            "architecture": {"derived": True, "verified_by_user": False,
+                             "sha256": resume_engine.sha256_file(self.f.directory / "master-architecture.docx")}}))
+        agent.verify_candidate(db, FACTS, directory=self.f.directory, review_attestation=ATTESTATION)
+        with self.assertRaisesRegex(agent.AgentError, "not been explicitly approved"):
+            agent.prepare(db, self.f.job, self.f.profile, QUESTIONS, directory=self.f.directory,
+                          renderer=two_pages, track="architecture", questions_attestation=ATTESTATION)
+
+    def test_verification_requires_actual_evidence_and_matching_sources(self):
+        with self.assertRaises(agent.AgentError):
+            agent.verify_candidate(self.f.db, {"name": {"value": "Pat", "evidence": ""}},
+                                   directory=self.f.directory, review_attestation=ATTESTATION)
+        build_docx(self.f.directory / "examples" / "resume-1.docx", **{**ARCH, "summary": "Changed factual source."})
+        with self.assertRaisesRegex(agent.AgentError, "Career sources changed"):
+            self.f.prepare()
+
+    def test_preparation_copies_verified_values_and_preserves_exact_resume_bytes(self):
+        draft = self.f.prepare()
+        self.assertEqual(draft["state"], "review")
+        self.assertEqual(draft["snapshot"]["answers"]["name"]["value"], "Pat Example")
+        self.assertEqual(draft["snapshot"]["candidate"]["corpus"],
+                         agent.corpus_fingerprint(self.f.directory))
+        with agent.session(self.f.db) as connection:
+            stored = connection.execute("SELECT resume FROM application_agent_versions").fetchone()[0]
+        self.assertEqual(hashlib.sha256(stored).hexdigest(), draft["snapshot"]["resume"]["sha256"])
+        self.assertNotEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
+
+    def test_unvalidated_renderer_cannot_prepare_submission_ready_resume(self):
+        with patch.object(resume_engine, "default_renderer", side_effect=RuntimeError("Unavailable")):
+            with self.assertRaisesRegex(agent.AgentError, "page-count"):
+                agent.prepare(self.f.db, self.f.job, self.f.profile, QUESTIONS, directory=self.f.directory,
+                              track="architecture", questions_attestation=ATTESTATION)
+
+    def test_required_question_and_sensitive_legal_reviews_block_approval(self):
+        for extra in ({"id": "skill", "label": "Describe verified experience", "required": True},
+                      {"id": "health", "label": "Disability disclosure", "required": False},
+                      {"id": "legal", "label": "I certify all answers are accurate", "required": True}):
+            with self.subTest(question=extra["id"]):
+                draft = self.f.prepare(questions=QUESTIONS + [extra])
+                with self.assertRaisesRegex(agent.AgentError, "question"):
+                    self.f.approve([draft])
+                kind = draft["snapshot"]["questions"][-1]["kind"]
+                if extra["id"] != "skill":
+                    self.assertIn(kind, ("sensitive", "legal"))
+
+    def test_legal_answer_requires_explicit_review_and_evidence(self):
+        draft = self.f.prepare(questions=QUESTIONS + [{"id": "legal", "label": "I agree to terms", "kind": "ordinary"}])
+        answers = {**draft["snapshot"]["answers"],
+                   "legal": {"value": "I agree", "evidence": "Synthetic legal review", "reviewed": False}}
+        edited = agent.edit(self.f.db, draft["id"], draft["digest"], answers)
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved"):
+            self.f.approve([edited])
+        answers["legal"]["reviewed"] = True
+        reviewed = agent.edit(self.f.db, edited["id"], edited["digest"], answers)
+        self.assertEqual(self.f.approve([reviewed])[0]["state"], "approved")
+
+    def test_conflicting_or_unverified_answer_cannot_replace_candidate_fact(self):
+        draft = self.f.prepare()
+        for answer in ({"value": "Different name", "evidence": "Source", "reviewed": True},
+                       {"value": "Pat Example", "evidence": "", "reviewed": True}):
+            with self.assertRaises(agent.AgentError):
+                agent.edit(self.f.db, draft["id"], draft["digest"], {"name": answer})
+
+    def test_question_inventory_and_option_shapes_are_validated(self):
+        for invalid in ([{"id": "x", "label": "Question"}, {"id": "x", "label": "Duplicate"}],
+                        [{"id": "x", "label": "Question", "required": "false"}],
+                        [{"id": "x", "label": "Question", "field": "invalid value"}]):
+            with self.assertRaises(agent.AgentError):
+                agent.questions_schema(invalid)
+        draft = self.f.prepare(questions=[{"id": "choice", "label": "Choice", "options": ["Yes", "No"]}])
+        with self.assertRaisesRegex(agent.AgentError, "supported option"):
+            agent.edit(self.f.db, draft["id"], draft["digest"],
+                       {"choice": {"value": "Maybe", "evidence": "Reviewed", "reviewed": True}})
+        with self.assertRaisesRegex(agent.AgentError, "attestation"):
+            agent.prepare(self.f.db, self.f.job, self.f.profile, QUESTIONS, directory=self.f.directory,
+                          renderer=two_pages, track="architecture")
+
+    def test_candidate_data_never_reaches_transport_before_local_question_review_and_approval(self):
+        transport = SyntheticTransport()
+        draft = self.f.prepare(method=transport.name, questions=QUESTIONS + [
+            {"id": "legal", "label": "I attest these answers are accurate", "required": True}])
+        with self.assertRaisesRegex(agent.AgentError, "question"):
+            self.f.dispatch(draft, transport)
+        self.assertEqual(transport.preflight_calls, [])
+        self.assertEqual(transport.calls, [])
+        ordinary = self.f.prepare(method=transport.name)
+        self.f.approve([ordinary])
+        self.f.dispatch(ordinary, transport)
+        self.assertEqual(transport.preflight_calls[0][1], ordinary["snapshot"]["questions"])
+        self.assertNotIn("candidate", transport.preflight_calls[0][0])
+        self.assertNotIn("answers", transport.preflight_calls[0][0])
+        self.assertNotIn("resume_evidence", transport.preflight_calls[0][0])
+        self.assertNotIn("fit", transport.preflight_calls[0][0])
+
+    def test_canonical_duplicate_identity_preserves_query_requisitions_not_tracking(self):
+        first = {"company": "Example", "url": "https://example.test/apply?jobId=1&utm_source=a"}
+        tracked = {"company": "Example", "url": "https://example.test/apply?utm_source=b&jobId=1"}
+        second = {"company": "Example", "url": "https://example.test/apply?jobId=2"}
+        self.assertEqual(agent.identity(first), agent.identity(tracked))
+        self.assertNotEqual(agent.identity(first), agent.identity(second))
+
+    def test_relevant_edits_invalidate_old_approval_and_preserve_history(self):
+        draft = self.f.prepare(questions=QUESTIONS + [{"id": "note", "label": "Additional note", "required": False}])
+        self.f.approve([draft])
+        edited = agent.edit(self.f.db, draft["id"], draft["digest"],
+                            {**draft["snapshot"]["answers"], "note": {"value": "Factual note",
+                                                                    "evidence": "Reviewed", "reviewed": True}})
+        self.assertEqual((edited["revision"], edited["state"]), (2, "review"))
+        with self.assertRaisesRegex(agent.AgentError, "Stale approval"):
+            self.f.approve([draft])
+        with self.assertRaisesRegex(agent.AgentError, "approval"):
+            self.f.dispatch(edited, manual=True)
+        with agent.session(self.f.db) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM application_agent_versions").fetchone()[0], 2)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM application_agent_approvals").fetchone()[0], 1)
+        self.assertIn("approval_invalidated", [event["event"] for event in agent.history(self.f.db)])
+
+    def test_job_candidate_template_profile_and_artifact_changes_block_stale_approval(self):
+        for changed in ("job", "candidate", "template", "profile", "artifact"):
+            with self.subTest(changed=changed):
+                f = Fixture()
+                try:
+                    f.verify()
+                    draft = f.prepare()
+                    f.approve([draft])
+                    if changed == "job":
+                        f.job["description"] += "New required qualification."
+                    elif changed == "candidate":
+                        agent.verify_candidate(f.db, FACTS, directory=f.directory, review_attestation="New review")
+                    elif changed == "template":
+                        build_docx(f.directory / "master-architecture.docx", **{**ARCH, "summary": "Edited master."})
+                    elif changed == "profile":
+                        f.profile["compensation"]["minimum_base"] = 195000
+                    else:
+                        Path(draft["snapshot"]["resume"]["path"]).write_bytes(b"altered")
+                    with self.assertRaises(agent.AgentError):
+                        f.dispatch(draft, manual=True)
+                    self.assertNotEqual(lifecycle.get_application(f.db, f.job["job_key"])["status"], "Applied")
+                finally:
+                    f.temp.cleanup()
+
+    def test_high_fit_never_overrides_objective_blockers(self):
+        for change in ("geography", "compensation", "closed", "stale", "future", "history", "qualification", "conflict"):
+            job = copy.deepcopy(self.f.job)
+            if change == "geography":
+                job["validation"]["location"]["status"] = "unclear"
+            elif change == "compensation":
+                job["validation"]["pay"]["low"] = 100000
+            elif change == "closed":
+                job["application_posting"]["available"] = False
+            elif change in ("stale", "future"):
+                offset = timedelta(hours=-25 if change == "stale" else 1)
+                job["application_posting"]["checked_at"] = (datetime.now(timezone.utc) + offset).isoformat()
+            elif change == "history":
+                job["application_status"] = "possible"
+            elif change == "qualification":
+                job["fit"]["blockers"] = ["Missing verified experience"]
+            else:
+                job["conflicts"] = ["Conflicting location"]
+            with self.subTest(change=change), self.assertRaises(agent.AgentError):
+                self.f.prepare(job=job)
+
+    def test_atomic_bulk_approval_individual_and_stale_selection(self):
+        first, second_job = self.f.prepare(), posting(2)
+        second = self.f.prepare(job=second_job)
+        jobs = {self.f.job["job_key"]: self.f.job, second_job["job_key"]: second_job}
+        selections = [{"id": first["id"], "digest": first["digest"]},
+                      {"id": second["id"], "digest": "0" * 64}]
+        with self.assertRaisesRegex(agent.AgentError, "Stale"):
+            agent.approve(self.f.db, selections, jobs, self.f.profile, directory=self.f.directory)
+        self.assertEqual(agent.get_draft(self.f.db, first["id"])["state"], "review")
+        self.assertEqual([draft["state"] for draft in self.f.approve([first, second], jobs)],
+                         ["approved", "approved"])
+        with self.assertRaisesRegex(agent.AgentError, "Duplicate"):
+            self.f.approve([first, first], jobs)
+
+    def test_manual_confirmation_requires_exact_approved_snapshot(self):
+        draft = self.f.prepare()
+        with self.assertRaisesRegex(agent.AgentError, "approval"):
+            self.f.dispatch(draft, manual=True)
+        self.f.approve([draft])
+        with self.assertRaisesRegex(agent.AgentError, "exact"):
+            agent.dispatch(self.f.db, draft["id"], draft["digest"], self.f.job, self.f.profile,
+                           directory=self.f.directory, manual_confirmation={
+                               "evidence": "Reviewed", "confirmation_id": "TEST", "submitted_digest": "0"*64,
+                               "reviewed": True})
+        result = self.f.dispatch(draft, manual=True)
+        self.assertEqual((result["state"], result["confirmation_method"]), ("confirmed", "manual_user_verified"))
+        app = lifecycle.get_application(self.f.db, self.f.job["job_key"])
+        self.assertEqual(app["status"], "Applied")
+        self.assertEqual(app["applied_resume_version_id"], "v1-architecture")
+        self.assertEqual(lifecycle.verify_projection(self.f.db)["ok"], True)
+
+    def test_no_real_transport_and_manual_mode_cannot_transmit(self):
+        draft = self.f.prepare()
+        self.f.approve([draft])
+        with self.assertRaisesRegex(agent.AgentError, "No authorized"):
+            self.f.dispatch(draft)
+        transport = SyntheticTransport()
+        draft = self.f.prepare(method=transport.name)
+        self.f.approve([draft])
+        agent.configure(self.f.db, mode="manual")
+        with self.assertRaisesRegex(agent.AgentError, "mode/method"):
+            self.f.dispatch(draft, transport)
+        self.assertEqual(transport.calls, [])
+
+    def test_authorized_synthetic_confirmation_records_exact_payload_and_one_dispatch(self):
+        transport = SyntheticTransport()
+        draft = self.f.prepare(method=transport.name)
+        self.f.approve([draft])
+        result = self.f.dispatch(draft, transport)
+        self.assertEqual(result["state"], "confirmed")
+        repeated = self.f.dispatch(draft, transport)
+        self.assertEqual(result, repeated)
+        self.assertEqual(len(transport.calls), 1)
+        sent, resume, key = transport.calls[0]
+        self.assertEqual(agent.digest(sent), draft["digest"])
+        self.assertEqual(hashlib.sha256(resume).hexdigest(), sent["resume"]["sha256"])
+        self.assertEqual(key, result["attempt_id"])
+        self.assertEqual(agent.history(self.f.db)[-1]["event"], "dispatch_confirmed")
+
+    def test_failed_uncertain_invalid_and_unverified_receipts_never_mark_applied_or_retry(self):
+        for receipt, verified, expected in ((agent.Receipt("failed", "Rejected"), True, "failed"),
+                                            (agent.Receipt("unconfirmed", "Timeout"), True, "unconfirmed"),
+                                            (TimeoutError("possible send"), True, "unconfirmed"),
+                                            (agent.Receipt("confirmed", "Receipt", "X"), False, "unconfirmed"),
+                                            ({"status": "success"}, True, "unconfirmed")):
+            with self.subTest(receipt=receipt):
+                f = Fixture()
+                try:
+                    f.verify()
+                    transport = SyntheticTransport(receipt, verified)
+                    draft = f.prepare(method=transport.name)
+                    f.approve([draft])
+                    self.assertEqual(f.dispatch(draft, transport)["state"], expected)
+                    self.assertNotEqual(lifecycle.get_application(f.db, f.job["job_key"])["status"], "Applied")
+                    f.dispatch(draft, transport)
+                    self.assertEqual(len(transport.calls), 1)
+                    with self.assertRaisesRegex(agent.AgentError, "cannot be edited"):
+                        agent.edit(f.db, draft["id"], draft["digest"], {})
+                finally:
+                    f.temp.cleanup()
+
+    def test_uncertain_dispatch_can_be_reconciled_only_by_reviewed_exact_historical_receipt(self):
+        transport = SyntheticTransport(agent.Receipt("unconfirmed", "Possible transmission"))
+        draft = self.f.prepare(method=transport.name)
+        self.f.approve([draft])
+        attempted = self.f.dispatch(draft, transport)
+        confirmation = {"reviewed": True, "submitted_digest": draft["digest"],
+                        "confirmation_id": "SYNTHETIC-RECONCILIATION", "evidence": ATTESTATION}
+        result = agent.confirm_manual(self.f.db, draft["id"], draft["digest"], confirmation)
+        self.assertEqual((result["state"], result["attempt_id"]), ("confirmed", attempted["attempt_id"]))
+        self.assertEqual(len(transport.calls), 1)
+        self.assertIn("dispatch_unconfirmed", [event["event"] for event in agent.history(self.f.db)])
+        self.assertEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
+
+    def test_historical_manual_receipt_preserves_cleared_missing_result_and_immutable_snapshot(self):
+        draft = self.f.prepare()
+        self.f.approve([draft])
+        self.f.report["jobs"] = []
+        self.f.latest.write_text(json.dumps(self.f.report), encoding="utf-8")
+        Path(draft["snapshot"]["resume"]["path"]).unlink()
+        agent.configure(self.f.db, emergency_stop=True)
+        state = ui.action({"action": "confirm_manual", "id": draft["id"], "digest": draft["digest"],
+                           "confirmation": {"reviewed": True, "submitted_digest": draft["digest"],
+                                            "confirmation_id": "SYNTHETIC-HISTORY", "evidence": ATTESTATION}},
+                          self.f.latest, self.f.db, directory=self.f.directory, profile_path=self.f.profile_path)
+        self.assertEqual(state["drafts"][0]["state"], "confirmed")
+        self.assertTrue(agent.stored_resume(self.f.db, draft["id"], 1)[0])
+        self.assertEqual(self.f.report["jobs"], [])
+
+    def test_changed_form_or_closed_fresh_posting_prevents_transmission(self):
+        transport = SyntheticTransport()
+        draft = self.f.prepare(method=transport.name)
+        self.f.approve([draft])
+        for questions in ([{"id": "new", "label": "New required question"}], draft["snapshot"]["questions"]):
+            job = copy.deepcopy(self.f.job)
+            job["application_posting"]["available"] = False
+            with patch.object(transport, "preflight", return_value=(job, questions)):
+                with self.assertRaises(agent.AgentError):
+                    self.f.dispatch(draft, transport)
+        self.assertEqual(transport.calls, [])
+
+    def test_duplicate_race_across_drafts_and_source_aliases(self):
+        first = self.f.prepare()
+        alias = copy.deepcopy(self.f.job)
+        alias["job_key"] = "other-source:example:1"
+        second = self.f.prepare(job=alias)
+        self.f.approve([first, second], {self.f.job["job_key"]: self.f.job, alias["job_key"]: alias})
+        def run(draft, job):
+            try:
+                return self.f.dispatch(draft, manual=True, job=job)["state"]
+            except agent.AgentError:
+                return "blocked"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda pair: run(*pair), [(first, self.f.job), (second, alias)]))
+        self.assertEqual(sorted(results), ["blocked", "confirmed"])
+        with agent.session(self.f.db) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM application_agent_attempts").fetchone()[0], 1)
+
+    def test_other_source_confirmed_lifecycle_blocks_alias(self):
+        alias = copy.deepcopy(self.f.job)
+        alias["job_key"] = "other-source:example:1"
+        lifecycle.track_job(self.f.db, alias)
+        lifecycle.set_status(self.f.db, alias["job_key"], "Applied", actor="user", reason="Synthetic history", force=True)
+        draft = self.f.prepare()
+        with self.assertRaisesRegex(agent.AgentError, "Another source"):
+            self.f.approve([draft])
+
+    def test_application_history_survives_archive_and_agent_migration(self):
+        lifecycle.track_job(self.f.db, self.f.job)
+        lifecycle.set_status(self.f.db, self.f.job["job_key"], "Applied", actor="user", reason="Synthetic", force=True)
+        lifecycle.set_status(self.f.db, self.f.job["job_key"], "Archived", actor="user")
+        before = lifecycle.history(self.f.db, self.f.job["job_key"])
+        agent.settings(self.f.db)
+        self.assertEqual(lifecycle.history(self.f.db, self.f.job["job_key"]), before)
+        with self.assertRaisesRegex(agent.AgentError, "already"):
+            self.f.prepare()
+
+    def test_audit_snapshots_approvals_and_dispatch_identity_cannot_be_erased(self):
+        draft = self.f.prepare()
+        self.f.approve([draft])
+        self.f.dispatch(draft, manual=True)
+        with agent.session(self.f.db) as connection:
+            for table in ("application_agent_audit", "application_agent_versions", "application_agent_evidence",
+                          "application_agent_approvals", "application_agent_attempts"):
+                with self.subTest(table=table), self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute("DELETE FROM " + table)
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute("UPDATE application_agent_versions SET body='{}'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute("UPDATE application_agent_attempts SET identity='new'")
+        self.assertTrue(agent.history(self.f.db, draft["id"]))
+
+    def test_emergency_stop_blocks_dispatch_and_does_not_destroy_approval(self):
+        draft = self.f.prepare()
+        self.f.approve([draft])
+        agent.configure(self.f.db, emergency_stop=True)
+        with self.assertRaisesRegex(agent.AgentError, "Emergency stop"):
+            self.f.dispatch(draft, manual=True)
+        self.assertEqual(agent.get_draft(self.f.db, draft["id"])["state"], "approved")
+        agent.configure(self.f.db, emergency_stop=False)
+        self.assertEqual(self.f.dispatch(draft, manual=True)["state"], "confirmed")
+
+    def test_autonomy_evidence_rule_changes_and_policy_limits_fail_closed(self):
+        current = agent.settings(self.f.db)
+        rule_hash = agent.digest(current["policy"])
+        agent.approve_autonomy(self.f.db, rule_hash, "Synthetic consent only")
+        with self.assertRaisesRegex(agent.AgentError, "locked"):
+            agent.configure(self.f.db, mode="autonomous")
+        policy = {**current["policy"], "employers": ["Example"],
+                  "job_families": self.f.job["job_families"], "locations": [self.f.job["location"]]}
+        agent.configure(self.f.db, policy=policy)
+        self.assertIsNone(agent.settings(self.f.db)["autonomy_approval"])
+        # Synthetic injection tests the gate, not actual independent validation.
+        rule_hash = agent.digest(policy)
+        agent.approve_autonomy(self.f.db, rule_hash, ATTESTATION)
+        agent.record_independent_validation(self.f.db, rule_hash, ATTESTATION)
+        agent.configure(self.f.db, mode="autonomous")
+        transport = SyntheticTransport()
+        draft = self.f.prepare(method=transport.name)
+        with self.assertRaisesRegex(agent.AgentError, "independently validated"):
+            self.f.dispatch(draft, transport)
+        self.assertEqual(transport.calls, [])
+        with agent.session(self.f.db) as connection:
+            changed = copy.deepcopy(draft["snapshot"])
+            changed["job"]["fit"]["total"] = 80
+            self.assertIn("Fit does not meet", " ".join(agent.policy_blockers(connection, agent.settings(connection), changed)))
+            changed["job"]["company"] = "Not approved"
+            self.assertIn("Employer", " ".join(agent.policy_blockers(connection, agent.settings(connection), changed)))
+            changed["job"]["location"] = "Elsewhere"
+            self.assertIn("Geography", " ".join(agent.policy_blockers(connection, agent.settings(connection), changed)))
+            changed["job"]["job_families"] = ["Unapproved"]
+            self.assertIn("Job family", " ".join(agent.policy_blockers(connection, agent.settings(connection), changed)))
+            changed["job"]["validation"]["pay"]["low"] = 100000
+            self.assertIn("Compensation", " ".join(agent.policy_blockers(connection, agent.settings(connection), changed)))
+        agent.configure(self.f.db, mode="assisted")
+        self.f.approve([draft])
+        self.f.dispatch(draft, manual=True)
+        with agent.session(self.f.db) as connection:
+            self.assertIn("limit reached", " ".join(agent.policy_blockers(connection, agent.settings(connection),
+                                                                         draft["snapshot"])))
+
+
+@contextmanager
+def fixture_dashboard(fixture):
+    with ExitStack() as stack:
+        sessions = dashboard_auth.BrowserSessions(fixture.root / "sessions.sqlite3")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), job_dashboard.handler_for(sessions, fixture.latest))
+        port = server.server_address[1]
+        for target, name, value in ((job_dashboard, "PORT", port), (job_dashboard, "NORTHSTAR_DB", fixture.db),
+                                    (job_dashboard, "PROFILE_PATH", fixture.profile_path),
+                                    (job_dashboard, "RESUME_DIRECTORY", fixture.directory),
+                                    (applied_jobs, "LEDGER", fixture.root / "ledger.json"),
+                                    (job_product, "REVIEWS", fixture.root / "reviews.json")):
+            stack.enter_context(patch.object(target, name, value))
+        stack.enter_context(patch.object(job_dashboard.local_inference, "health", return_value=None))
+        stack.enter_context(patch.object(resume_engine, "default_renderer", side_effect=two_pages))
+        stack.enter_context(patch.object(resume_engine, "dashboard_state", return_value={}))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield Client(port, sessions), port, sessions
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+class ApplicationAgentRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.addCleanup(self.f.temp.cleanup)
+
+    def test_routes_require_csrf_and_report_honest_capabilities(self):
+        with fixture_dashboard(self.f) as (client, _, _):
+            status, state = client.get("/api/application-agent")
+            self.assertEqual(status, 200)
+            self.assertEqual(state["settings"]["mode"], "assisted")
+            self.assertFalse(state["capabilities"]["real_submission"])
+            self.assertIn('id="application-agent"', client.page)
+            self.assertEqual(client.post("/api/application-agent", {"action": "emergency_stop", "enabled": True},
+                                         csrf=False)[0], 403)
+            self.assertEqual(client.post("/api/application-agent", {"action": "configure", "mode": "autonomous"})[0], 409)
+            self.assertEqual(client.post("/api/application-agent", {"action": "configure", "independent_validation": {}})[0], 409)
+            self.assertIsNone(agent.settings(self.f.db)["independent_validation"])
+
+    def test_http_verified_preparation_edit_approval_and_manual_confirmation(self):
+        with fixture_dashboard(self.f) as (client, _, _):
+            def post(data):
+                status, body = client.post("/api/application-agent", data)
+                self.assertEqual(status, 200, body)
+                return body
+            post({"action": "verify_candidate", "facts": FACTS, "attestation": ATTESTATION})
+            post({"action": "approve_template", "track": "architecture", "attestation": ATTESTATION})
+            post({"action": "verify_posting", "job_key": self.f.job["job_key"], "available": True,
+                  "not_applied": True, "evidence": ATTESTATION})
+            body = post({"action": "prepare", "job_key": self.f.job["job_key"], "questions": QUESTIONS,
+                         "track": "architecture", "attestation": ATTESTATION})
+            draft = body["drafts"][0]
+            self.assertFalse(draft["blockers"], draft["blockers"])
+            body = post({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            self.assertEqual(body["drafts"][0]["state"], "approved")
+            self.assertEqual(client.post("/api/application-agent", {"action": "submit", "id": draft["id"],
+                                                                    "digest": draft["digest"]})[0], 409)
+            body = post({"action": "confirm_manual", "id": draft["id"], "digest": draft["digest"],
+                         "confirmation": {"reviewed": True, "submitted_digest": draft["digest"],
+                                          "confirmation_id": "TEST-MANUAL", "evidence": ATTESTATION}})
+            self.assertEqual(body["drafts"][0]["state"], "confirmed")
+            self.assertEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
+
+    def test_posting_verification_cannot_override_closed_geography_or_compensation(self):
+        for change in ("closed", "geography", "compensation"):
+            f = Fixture()
+            try:
+                f.verify()
+                if change == "closed":
+                    f.report["jobs"][0]["posting_status"] = "closed"
+                elif change == "geography":
+                    f.report["jobs"][0]["location"] = "Seattle, WA"
+                    f.report["jobs"][0]["description"] = "Onsite in Seattle. Annual base salary: $190,000-$210,000."
+                else:
+                    f.report["jobs"][0]["description"] = f.job["description"].replace("190,000", "90,000").replace("210,000", "110,000")
+                f.latest.write_text(json.dumps(f.report), encoding="utf-8")
+                with fixture_dashboard(f) as (client, _, _):
+                    status, _ = client.post("/api/application-agent", {"action": "verify_posting",
+                        "job_key": f.job["job_key"], "available": True, "not_applied": True, "evidence": ATTESTATION})
+                    self.assertEqual(status, 200)
+                    status, body = client.post("/api/application-agent", {"action": "prepare", "job_key": f.job["job_key"],
+                        "track": "architecture", "questions": QUESTIONS, "attestation": ATTESTATION})
+                    self.assertEqual(status, 409, body)
+            finally:
+                f.temp.cleanup()
+
+    def test_changed_saved_source_cannot_reuse_manual_availability_evidence(self):
+        self.f.verify()
+        ui.verify_posting(self.f.db, self.f.job, {"available": True, "not_applied": True, "evidence": ATTESTATION})
+        job = copy.deepcopy(self.f.job)
+        job.pop("application_posting")
+        job["description"] += "Changed employer evidence."
+        current = ui.current_job(self.f.db, job, self.f.profile, self.f.directory)
+        self.assertNotIn("application_posting", current)
+        self.assertTrue(agent.eligibility(current, self.f.profile))
+
+    def test_inactive_result_projection_is_not_a_prep_or_approval_bypass(self):
+        self.f.verify()
+        def result_report(report, db, confirmed_keys=()):
+            result = copy.deepcopy(report)
+            result["jobs"][0]["result_visibility"] = "dismissed"
+            return result
+        with self.assertRaisesRegex(agent.AgentError, "active"):
+            ui.action({"action": "prepare", "job_key": self.f.job["job_key"], "questions": QUESTIONS,
+                       "attestation": ATTESTATION}, self.f.latest, self.f.db, directory=self.f.directory,
+                      profile_path=self.f.profile_path, result_report=result_report)
+
+    def test_immutable_resume_download_is_authenticated_and_no_store(self):
+        self.f.verify()
+        draft = self.f.prepare()
+        original = Path(draft["snapshot"]["resume"]["path"]).read_bytes()
+        Path(draft["snapshot"]["resume"]["path"]).write_bytes(b"altered")
+        with fixture_dashboard(self.f) as (client, _, _):
+            client.connection.request("GET", f"/application-agent-resume?id={draft['id']}&revision=1",
+                                      headers=client.cookie)
+            response = client.connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertEqual(response.read(), original)
+            client.connection.request("GET", f"/application-agent-resume?id={draft['id']}&revision=1")
+            response = client.connection.getresponse()
+            self.assertEqual(response.status, 401)
+            response.read()
+
+
+if __name__ == "__main__":
+    unittest.main()
