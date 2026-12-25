@@ -93,7 +93,7 @@ FIELDS = (
         keys=FAMILIES, value_kind="enum", choices=TRACKS),
     _field("companies.preferred", "list", [
         "Amazon Web Services", "AWS", "Google", "Google Cloud", "Meta", "Apple", "Databricks", "Snowflake",
-    ], "Preferred employers", "Employers that add career-growth value (case-insensitive name match).",
+    ], "Preferred employers", "Kept for reference only. Employer names never change discovery, ranking or the fit score.",
         item_kind="text", max_items=50, max_length=60),
     _field("compensation.minimum_base", "int", 170_000, "Minimum base salary (USD)",
            "Confirmed base ceilings below this are a hard exclusion.", min=0, max=2_000_000),
