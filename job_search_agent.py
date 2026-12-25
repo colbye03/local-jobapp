@@ -15,6 +15,7 @@ import applied_jobs
 import amazon_jobs
 import apple_jobs
 import ashby_jobs
+import ats_adapters
 import microsoft_jobs
 import snowflake_jobs
 import job_validation
@@ -238,13 +239,28 @@ def adapter_context(fetch=None):
     return source_adapters.Context(fetch or fetch_json, plain, title_tier, location_decision)
 
 
-def adapters(remotive_deferred=""):
-    """Every source that discovers postings, as ``(adapter or None, deferred-coverage)``."""
+def legacy_employer_sources():
+    """The original hard-coded Greenhouse, Lever and Ashby sources; only used if the employer registry is unusable."""
     sources = [source_adapters.GreenhouseAdapter(board, greenhouse_posting) for board in BOARDS]
     sources.append(source_adapters.LegacyAdapter(
         "Lever", source_adapters.DIRECT_EMPLOYER,
         lambda context: lever_jobs.search(TitleFilter, lambda value: location_decision(value) != "reject", plain),
         names=[f"Lever: {board}" for board in lever_jobs.BOARDS]))
+    sources += [ashby_jobs.AshbyAdapter(board) for board in ashby_jobs.BOARDS]
+    return sources
+
+
+def employer_sources():
+    """Greenhouse, Lever and Ashby boards from the employer registry (``data/employer-seed.json`` plus the
+    ``employer-registry.json`` overlay), run as one bounded concurrent group with per-host rate limits. Coverage
+    keeps the established names such as ``Greenhouse: databricks``."""
+    group = ats_adapters.registry_group(ats=("greenhouse", "lever", "ashby"))
+    return [group] if group.adapters else legacy_employer_sources()
+
+
+def adapters(remotive_deferred=""):
+    """Every source that discovers postings, as ``(adapter or None, deferred-coverage)``."""
+    sources = employer_sources()
     sources.append(source_adapters.RemotiveAdapter(remotive_posting))
 
     def amazon(context):
@@ -266,7 +282,6 @@ def adapters(remotive_deferred=""):
         source_adapters.LegacyAdapter("Apple careers", source_adapters.DIRECT_EMPLOYER, apple),
         microsoft_jobs.MicrosoftAdapter(),
     ]
-    sources += [ashby_jobs.AshbyAdapter(board) for board in ashby_jobs.BOARDS]
     return sources
 
 
