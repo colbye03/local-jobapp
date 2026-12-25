@@ -308,7 +308,7 @@ def _record(database, task, profile, priority, backend, status, started, total_m
 
 
 def _fingerprint(prompt, schema, profile, params):
-    material = json.dumps([_model_label(), profile, params, schema, prompt], sort_keys=True, ensure_ascii=True)
+    material = json.dumps([model_identity(), profile, params, schema, prompt], sort_keys=True, ensure_ascii=True)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 

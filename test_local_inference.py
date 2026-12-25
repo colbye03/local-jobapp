@@ -203,6 +203,14 @@ class LocalInferenceTests(unittest.TestCase):
         local_inference.complete("different", None, task="summary", cache=True, database=self.database)
         self.assertEqual(len(fake.requests), 2)
 
+    def test_cache_fingerprint_changes_when_runtime_version_changes(self):
+        identity = {"file": "model.gguf", "size": 1, "sha256": "model-hash", "runtime": "build-1"}
+        with patch.object(local_inference, "model_identity", return_value=identity):
+            first = local_inference._fingerprint("same", None, "review", local_inference.profiles()["review"])
+        with patch.object(local_inference, "model_identity", return_value={**identity, "runtime": "build-2"}):
+            second = local_inference._fingerprint("same", None, "review", local_inference.profiles()["review"])
+        self.assertNotEqual(first, second)
+
     def test_summary_reports_percentiles_failures_and_throughput(self):
         self.server()
         for index in range(3):
