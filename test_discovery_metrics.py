@@ -99,6 +99,18 @@ class ComputeTests(unittest.TestCase):
         self.assertFalse(metrics.job_outcome(below)[2])
         self.assertEqual(self.result["min_fit"], candidate_profile.DEFAULT_MIN_FIT)
 
+    def test_the_floor_is_the_callers_then_the_jobs_own_then_the_default(self):
+        eighty = [make_job("Acme", "x", total=75)]
+        eighty[0]["fit"]["thresholds"]["min_fit"] = 80
+        self.assertEqual(metrics.compute(eighty, {})["min_fit"], 80)
+        self.assertEqual(metrics.compute(eighty, {}, min_fit=60)["min_fit"], 60)
+        bare = [make_job("Acme", "x", total=65)]
+        del bare[0]["fit"]["thresholds"]
+        self.assertEqual(metrics.compute(bare, {}, min_fit=60)["totals"]["recommended"], 1)
+        self.assertEqual(metrics.compute(bare, {})["totals"]["recommended"], 0)
+        self.assertEqual(metrics.compute(eighty, {})["totals"]["recommended"], 0)
+        self.assertEqual(metrics.compute([], {})["min_fit"], candidate_profile.DEFAULT_MIN_FIT)
+
     def test_employer_counts_merge_spellings_and_derive_rejections_from_reported_retrieved(self):
         acme = self.result["employers"]["Acme"]
         self.assertEqual((acme["retrieved"], acme["evaluated"], acme["duplicate"], acme["rejected"]), (10, 5, 1, 4))

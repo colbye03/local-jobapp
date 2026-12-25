@@ -244,6 +244,17 @@ def _fold_employers(rows):
     return kept
 
 
+def _floor(jobs, given):
+    """The minimum fit the run was scored against: the caller's, else the jobs' own, else the profile default."""
+    if _whole(given, None) is not None:
+        return given
+    for job in jobs or []:
+        value = (((job or {}).get("fit") or {}).get("thresholds") or {}).get("min_fit")
+        if _whole(value, None) is not None:
+            return value
+    return candidate_profile.DEFAULT_MIN_FIT
+
+
 def compute(jobs, coverage, duplicates=None, *, min_fit=None):
     """Counts per source, employer and family for one run.
 
@@ -252,12 +263,12 @@ def compute(jobs, coverage, duplicates=None, *, min_fit=None):
     Jobs carried forward from an earlier run were not retrieved now; they are tallied apart and not counted.
     A posting found by several sources is credited to each of them; the totals count it once.
     """
-    floor = _whole(min_fit, None)
-    floor = candidate_profile.DEFAULT_MIN_FIT if floor is None else floor
+    floor = _floor(jobs, min_fit)
     sources = _source_rows(coverage)
     names = list(sources)
     if isinstance(duplicates, dict) and "total" in duplicates:
-        duplicate = {key: dict(value) if isinstance(value, dict) else value for key, value in duplicates.items()}
+        duplicate = {key: dict(duplicates.get(key) or {}) for key in ("by_source", "by_employer", "by_family")}
+        duplicate["total"] = _whole(duplicates["total"])
     else:
         duplicate = duplicate_summary(duplicates, names)
     display, reported = {}, {}
