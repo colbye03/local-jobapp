@@ -64,7 +64,8 @@ class ValidationTests(unittest.TestCase):
         tx = employer_job(location="Remote - Texas")
         self.assertEqual(job_validation.location_check(tx)["arrangement"], "remote")
         excluded = employer_job(location=tx["location"], description="Available in the U.S., excluding NY and Texas.")
-        self.assertEqual(job_validation.location_check(excluded)["status"], "excluded")
+        self.assertEqual(job_validation.location_check(excluded)["eligibility"], "conflicting_evidence")
+        self.assertNotEqual(job_validation.screen(excluded)["lane"], "shortlist")
         for description in ("Remote in Texas is not available.",
                             "Texas residents are not eligible for this remote role.",
                             "TX applicants cannot apply."):
@@ -72,13 +73,31 @@ class ValidationTests(unittest.TestCase):
                 result = job_validation.screen(employer_job(location="Remote - Texas",
                                                             description=description + " Base salary $190,000 - $220,000."))
                 self.assertNotEqual(result["lane"], "shortlist")
-                self.assertEqual(result["location"]["status"], "excluded")
+                self.assertEqual(result["location"]["eligibility"], "conflicting_evidence")
         location_only = employer_job(location="Remote in Texas is not available", description="")
         self.assertEqual(job_validation.location_check(location_only)["status"], "excluded")
+        florida_only = employer_job(location="Remote - Texas", description="Remote positions only available in Florida.")
+        florida_result = job_validation.location_check(florida_only)
+        self.assertEqual(florida_result["eligibility"], "conflicting_evidence")
+        self.assertNotEqual(job_validation.screen(florida_only)["lane"], "shortlist")
+        eligible_states = employer_job(location="Remote - US", description="Eligible states: TX, FL.")
+        self.assertEqual(job_validation.location_check(eligible_states)["eligibility"], "verified_eligible")
         dfw = employer_job(location="Plano, TX", description="We build hybrid cloud solutions.")
         self.assertEqual(job_validation.location_check(dfw)["arrangement"], "unspecified")
         nationwide = employer_job(location="Remote - US", plain_us_remote=True, remote_region_conflict=True)
         self.assertEqual(job_validation.location_check(nationwide)["status"], "unclear")
+
+    def test_salary_bands_are_region_scoped_and_target_is_reported(self):
+        florida = job_validation.screen(employer_job(description=
+            "Base salary for Florida: $190,000 - $225,000 annually."))
+        self.assertEqual(florida["pay"]["status"], "unverified")
+        self.assertEqual(florida["pay"]["region_status"], "other_region_only")
+        texas = job_validation.screen(employer_job(description=
+            "Base salary for Texas: $175,000 - $185,000 annually.\n"
+            "Base salary for Florida: $220,000 - $240,000 annually."))
+        self.assertEqual((texas["pay"]["low"], texas["pay"]["high"]), (175000, 185000))
+        self.assertEqual(texas["pay"]["target_status"], "below")
+        self.assertIn("Texas", texas["pay"]["evidence"])
 
     def test_shortlist_requires_a_confirmed_floor_and_respects_arrangement_preference(self):
         original = employer_job()

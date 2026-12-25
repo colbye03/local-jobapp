@@ -331,6 +331,7 @@ def score_fit(job, context):
 
 
 def apply_screening(job, candidate_data, ledger, review, checked_at, context=None):
+    context = context or fit_context()
     application = job_search_agent.application_status(
         job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
         ledger.get("role_evidence", []),
@@ -338,7 +339,7 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
     if review.get("application") in {"confirmed", "user_not_applied"}:
         application = review["application"]
     job["application_status"] = application
-    job["validation"] = job_validation.screen(job, review)
+    job["validation"] = job_validation.screen(job, review, context[0])
     pay = job["validation"]["pay"]
     pay_range = f"${pay['low']:,}–${pay['high']:,} annual base. " if "low" in pay else ""
     job["salary_status"] = pay_range + pay["detail"]
@@ -347,7 +348,7 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
     job["screened_at"] = checked_at
     if review:
         job["user_review"] = {key: review[key] for key in ("flag", "note", "updated_at") if key in review}
-    score_fit(job, context or fit_context())
+    score_fit(job, context)
 
 
 def fit_sort_key(job):
@@ -616,9 +617,12 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         details = {}
         windows = source_watermarks.guarded(scan_windows, started, marks, default={})
         jobs, coverage = job_search_agent.scan(remotive_deferred, details=details, windows=windows)
-        # Record every source's outcome first so failures are kept even when the whole run is rejected below.
+        # Persist incomplete outcomes immediately; successful windows wait until the results and report are durable.
+        unsuccessful_coverage = {
+            name: item for name, item in coverage.items() if item.get("status") != "searched"
+        }
         source_watermarks.guarded(
-            source_watermarks.record_coverage, coverage, started, now(),
+            source_watermarks.record_coverage, unsuccessful_coverage, started, now(),
             windows={name: (plan["start"], plan["end"]) for name, plan in windows.items()}, db=marks)
         if not any(item.get("status") == "searched" or item.get("matches", 0) > 0
                    for item in coverage.values()):
@@ -643,18 +647,11 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             known = {row[0] for row in connection.execute("SELECT job_key FROM jobs")}
             report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
                                     cycle_data, reviews, discovery=details)
-            add_platform_coverage(report, coverage, alert_data, alert_stores, marks)
             report["run_scope"] = "Employer-only refresh; saved Gmail evidence reused." if employers_only else "Scheduled workflow"
             report["carried_forward"] = {}
             for item in carried:
                 name = item["carried_forward"]["source"]
                 report["carried_forward"][name] = report["carried_forward"].get(name, 0) + 1
-            report["source_watermarks"] = source_watermarks.guarded(
-                source_watermarks.snapshot, report["completed_at"], db=marks, default={})
-            report["operations"] = source_watermarks.guarded(
-                source_watermarks.operations_summary, report["completed_at"], db=marks, default={"unavailable": True})
-            source_watermarks.guarded(discovery_metrics.record, report["discovery"]["metrics"], started,
-                                      report["completed_at"], db=marks)
             queue, reused = review_queue(connection, report["jobs"])
             review_jobs = queue[:MAX_MODEL_REVIEWS_PER_CYCLE]
             failures = []
@@ -702,6 +699,22 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
                                (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
         gmail_reader.write_private_json(latest, report)
         write_markdown(latest.with_suffix(".md"), report)
+        successful_coverage = {
+            name: item for name, item in coverage.items() if item.get("status") == "searched"
+        }
+        successful_finished = now()
+        source_watermarks.guarded(
+            source_watermarks.record_coverage, successful_coverage, started, successful_finished,
+            windows={name: (plan["start"], plan["end"]) for name, plan in windows.items()}, db=marks)
+        watermark_at = now()
+        report["source_watermarks"] = source_watermarks.guarded(
+            source_watermarks.snapshot, watermark_at, db=marks, default={})
+        report["operations"] = source_watermarks.guarded(
+            source_watermarks.operations_summary, watermark_at, db=marks, default={"unavailable": True})
+        add_platform_coverage(report, coverage, alert_data, alert_stores, marks)
+        source_watermarks.guarded(discovery_metrics.record, report["discovery"]["metrics"], started,
+                                  report["completed_at"], db=marks)
+        save_report_update(report, latest, database)
         record_registry_health(coverage)
         sync_lifecycle(report, ledger, reviews, database)
         try:

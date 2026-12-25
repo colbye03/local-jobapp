@@ -30,6 +30,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profile["compensation"]["minimum_base"], 170_000)
         self.assertEqual(profile["compensation"]["target_base"], 190_000)
         self.assertEqual(profile["compensation"]["priority_base"], 200_000)
+        self.assertEqual(profile["compensation"]["below_target_recommendation"], "MAYBE")
         self.assertEqual(profile["thresholds"]["min_fit"], 70)
         self.assertEqual(profile["location"]["home_state"], "Texas")
         self.assertEqual(profile["location"]["max_travel_percent"], 30)
@@ -80,6 +81,7 @@ class ProfileTests(unittest.TestCase):
         self.invalid(lambda p: p["role_style"].update(architecture_vs_coding=101))
         self.invalid(lambda p: p["thresholds"].update(min_fit=-1))
         self.invalid(lambda p: p["compensation"].update(undisclosed_recommendation="APPLY NOW"))
+        self.invalid(lambda p: p["compensation"].update(below_target_recommendation="APPLY NOW"))
         with self.assertRaises(candidate_profile.ProfileError):
             candidate_profile.validate([])
 

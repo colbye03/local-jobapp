@@ -218,6 +218,27 @@ class ProductTests(unittest.TestCase):
             self.assertEqual(final["Alpha careers"]["window_end"], after["Alpha careers"]["window_end"])
             self.assertEqual(json.loads(latest.read_text(encoding="utf-8"))["run_id"], second["run_id"])
 
+    def test_successful_source_checkpoint_waits_for_durable_report(self):
+        item = job()
+        item["source"] = "Alpha careers"
+        reads = [{"candidates": []}, {"confirmed": []}, {"messages": {}}, {"stages": []}, {}, {}] * 2
+        scan = ([item], {"Alpha careers": {"status": "searched", "matches": 1}})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database, latest, marks = root / "history.sqlite3", root / "latest.json", root / "northstar.sqlite3"
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.applied_jobs, "read_json", side_effect=reads), \
+                 patch.object(job_product.job_search_agent, "scan", return_value=scan), \
+                 patch.object(job_product, "write_markdown", side_effect=[OSError("disk full"), None, None]), \
+                 patch.object(job_product.model_review, "review",
+                              return_value={"job_quotes": [], "resume_quotes": []}):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    job_product.run(database, latest, root / "lock", watermarks=marks)
+                self.assertIsNone(source_watermarks.get("Alpha careers", db=marks))
+                report = job_product.run(database, latest, root / "lock", watermarks=marks)
+            self.assertEqual(report["source_watermarks"]["Alpha careers"]["last_status"], "success")
+            self.assertEqual(source_watermarks.get("Alpha careers", db=marks)["last_status"], "success")
+
 
 class FitIntegrationTests(unittest.TestCase):
     @staticmethod

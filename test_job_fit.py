@@ -489,6 +489,30 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue({"location_unverified", "posting_unverified"} <= codes(result["blockers"]))
         self.assertEqual(result["provisional"], "MAYBE")  # aggregator pay is unverified, which also caps at MAYBE
 
+    def test_carried_forward_posting_requires_freshness_verification(self):
+        job = make_job(carried_forward={"source": "Example careers", "reason": "timeout"})
+        result = evaluate(job)
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertIn("posting_stale", codes(result["blockers"]))
+
+    def test_conflicting_location_and_below_target_pay_cannot_receive_apply(self):
+        conflict = make_job(
+            location="Remote - Texas",
+            description=description(BAND, "Remote positions only available in Florida."),
+        )
+        result = evaluate(conflict)
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertIn("location_unverified", codes(result["blockers"]))
+
+        below_target = make_job(description=description("Annual base salary is $175,000 to $185,000 USD."))
+        result = evaluate(below_target)
+        self.assertGreaterEqual(result["total"], 70)
+        self.assertEqual(result["recommendation"], "MAYBE")
+        self.assertIn("pay_below_target", codes(result["cautions"]))
+
+        approved = profile_with(compensation={"below_target_recommendation": "APPLY"})
+        self.assertEqual(evaluate(below_target, approved)["recommendation"], "APPLY")
+
     def test_short_description_cannot_be_scored_into_apply(self):
         result = evaluate(make_job(description=BAND + " Senior architect needed."))
         self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")

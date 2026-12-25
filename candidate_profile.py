@@ -101,6 +101,10 @@ FIELDS = (
            "The base you would leave your current position for.", min=0, max=2_000_000),
     _field("compensation.priority_base", "int", 200_000, "Highest-priority base salary (USD)",
            "Bands at or above this earn the top compensation score.", min=0, max=2_000_000),
+    _field("compensation.below_target_recommendation", "enum", "MAYBE", "Recommendation below target",
+           "An annual base band that does not start at your target is capped at MAYBE unless you explicitly "
+           "authorize APPLY here. Unknown compensation is controlled separately.",
+           choices=RECOMMENDATION_CEILINGS),
     _field("compensation.band_anchor", "enum", "mid", "Salary-band anchor",
            "Which point of a published band is compared with your thresholds.",
            choices=("low", "mid", "high")),

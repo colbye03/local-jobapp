@@ -947,6 +947,14 @@ def _score_compensation(ctx):
     if pay["status"] == "overlaps":
         ctx.caution("pay_overlaps", f"The posted band {band} crosses your {_money(minimum)} minimum; "
                                     "confirm what they can offer.")
+    if low < target:
+        ceiling = settings["below_target_recommendation"]
+        text = (f"The published band starts below your {_money(target)} base target; the maximum is not "
+                "guaranteed. Confirm the offerable base.")
+        if ceiling == "NEEDS VERIFICATION":
+            ctx.block("pay_below_target", text)
+        else:
+            ctx.caution("pay_below_target", text, caps=ceiling == "MAYBE")
     return cat
 
 
@@ -1201,9 +1209,12 @@ def _employment_types(job, validation):
     return found
 
 
-def _validation(job):
+def _validation(job, profile):
     validation = job.get("validation")
-    validation = dict(validation) if isinstance(validation, dict) else dict(job_validation.screen(job))
+    fingerprint = candidate_profile.fingerprint(profile)
+    if not isinstance(validation, dict) or validation.get("profile_fingerprint") != fingerprint:
+        validation = job_validation.screen(job, job.get("user_review"), profile)
+    validation = dict(validation)
     for key in ("pay", "location", "requirements"):
         if not isinstance(validation.get(key), dict):
             validation[key] = {}
@@ -1224,6 +1235,8 @@ def _apply_gates(ctx, status, style, short):
         ctx.exclude("posting_closed", "The posting is closed.")
     elif v.get("posting") != "listed":
         ctx.block("posting_unverified", "The posting is not verified as currently open on an employer site.")
+    if isinstance(job.get("carried_forward"), dict):
+        ctx.block("posting_stale", "Posting was carried forward after a source failure; revalidate it on the employer site.")
     low, high = pay.get("low"), pay.get("high")
     ceiling = high if high is not None else low
     if pay.get("status") in {"meets", "overlaps", "below"} and ceiling is not None:
@@ -1368,7 +1381,7 @@ def evaluate(job, profile, corpus, application_status=None, other_jobs=(), *, se
     if index is None or not index.passages:
         return unavailable("No verified career corpus is available, so qualifications cannot be checked.",
                            status, profile)
-    ctx = _Context(job, profile, index, semantic, _validation(job))
+    ctx = _Context(job, profile, index, semantic, _validation(job, profile))
     reported_status = status
     thresholds = profile["thresholds"]
     style = role_style(ctx.title, ctx.description, profile)
