@@ -14,6 +14,7 @@ import application_lifecycle as lifecycle
 import candidate_profile
 import career_analytics
 import dashboard_auth
+import discovery_metrics
 import feedback_loop
 import job_dashboard
 import job_product
@@ -113,6 +114,39 @@ class PanelTests(unittest.TestCase):
         self.assertIn("Career analytics", page)
         self.assertIn("Application volume is not a quality signal", page)
         self.assertIn("Acme", page)
+
+    def discovery(self):
+        job = sample_job(1, validation={"lane": "shortlist"}, application_status="unknown",
+                         fit={"total": 82, "recommendation": "APPLY", "thresholds": {"min_fit": 70}})
+        coverage = {"Greenhouse: <acme>": {"status": "searched", "retrieved": 9, "matches": 1, "evaluated": 3,
+                                           "capped": 2, "rejected": {"non-target title": 5, "location not eligible": 1}},
+                    "Remotive": {"status": "searched", "retrieved": 2, "matches": 0},
+                    "Workday: northwind": {"status": "unavailable", "error": "no public API"}}
+        job["source"] = "Greenhouse: <acme>"
+        return discovery_metrics.compute([job], coverage, [])
+
+    def test_discovery_panel_shows_each_dimension_access_state_and_reasons_escaped(self):
+        metrics = self.discovery()
+        page = northstar_panels.render_discovery(
+            metrics, {"started_at": "x", "totals": {"retrieved": 8}},
+            [{"started_at": "2026-12-23T14:00:00+00:00", "totals": metrics["totals"]}])
+        for text in ("By source", "By employer", "By job family", "Employer balance", "Recent runs",
+                     "SEARCHED DIRECTLY", "UNAVAILABLE", "non-target title 5", "location not eligible 1",
+                     "2 not read in full", "fit score of 70 or higher", "+3 vs previous run", "Greenhouse: &lt;acme&gt;"):
+            self.assertIn(text, page)
+        self.assertNotIn("<acme>", page)
+        self.assertIn("is not a recommendation", page)
+
+    def test_discovery_panel_degrades_without_metrics_and_with_partial_data(self):
+        for missing in (None, {}, {"totals": None}, "text"):
+            page = northstar_panels.render_discovery(missing)
+            self.assertIn("not available in this saved run", page)
+            self.assertIn('id="discovery-panel"', page)
+        page = northstar_panels.render_discovery(None, None, [{"started_at": "bad", "totals": {}}])
+        self.assertIn("Recent runs", page)
+        sparse = northstar_panels.render_discovery({"totals": {"retrieved": 1}, "min_fit": 70})
+        self.assertIn("By source", sparse)
+        self.assertIn("Not enough data yet.", sparse)
 
 
 class LifecycleSyncTests(unittest.TestCase):

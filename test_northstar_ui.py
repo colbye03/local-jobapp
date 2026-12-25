@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import discovery_metrics
 import job_dashboard
 import job_product
 from test_job_product import job
@@ -71,6 +72,43 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("No posting currently clears the evidence screen.", body)
         self.assertNotIn('class="distribution-segment ', body)
         self.assertIn("Shortlisted is not a recommendation or fit score.", body)
+
+    def test_discovery_panel_sits_in_the_sources_view_without_changing_navigation(self):
+        navigation = ["#jobs", "#jobs", "#pipeline", "#watchlist", "#chat", "#resume-lab", "#profile", "#analytics",
+                      "#market-ats", "#agents", "#coverage", "/email-preview"]
+        details = {"plan": {}, "registry": {}, "validation": {}, "duplicates": []}
+        coverage = {"Greenhouse: acme": {"status": "searched", "retrieved": 4, "matches": 1,
+                                         "rejected": {"non-target title": 2}}}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                job_product, "fit_context", return_value=(job_product.candidate_profile.defaults(), {}, None)):
+            current = job_product.prepare_report([job()], coverage, {}, {}, "2026-01-13T14:00:00+00:00",
+                                                 "2026-01-13T14:20:00+00:00", set(), discovery=details)
+            database = Path(directory) / "northstar.sqlite3"
+            discovery_metrics.record(current["discovery"]["metrics"], current["started_at"], current["completed_at"],
+                                     db=database)
+            extras = job_dashboard.panel_extras(current, db=database)
+        old = self.report([job()])
+        self.assertNotIn("discovery", old)
+        for report, shown in ((current, extras), (old, None)):
+            body = job_dashboard.render(report, extras=shown)
+            elements = self.parse(body)
+            ids = Counter(attrs["id"] for tag, attrs in elements if "id" in attrs)
+            self.assertEqual(ids["discovery-panel"], 1)
+            self.assertTrue(all(count == 1 for count in ids.values()))
+            self.assertEqual([attrs["href"] for tag, attrs in elements if tag == "a"
+                              and attrs.get("href", "").startswith(("#", "/email"))], navigation)
+            section = body[body.index('id="coverage"'):]
+            self.assertLess(section.index('id="discovery-panel"'), section.index("</section>"))
+        self.assertIn("non-target title 2", job_dashboard.render(current, extras=extras))
+        self.assertIn("Recent runs", job_dashboard.render(current, extras=extras))
+        self.assertIn("not available in this saved run", job_dashboard.render(old))
+
+    def test_a_broken_metrics_store_never_stops_the_dashboard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "missing" / "northstar.sqlite3"
+            panel = job_dashboard.discovery_panel({"started_at": "2026-01-13T14:00:00+00:00",
+                                                   "discovery": {"metrics": {"totals": "bad"}}}, blocked)
+        self.assertIn('id="discovery-panel"', panel)
 
     def test_sign_in_keeps_one_use_exchange_script(self):
         body = job_dashboard.render_connect("test-nonce", exchange=True)

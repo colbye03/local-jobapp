@@ -232,6 +232,16 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.series("country", "x", db=self.db)
 
+    def test_the_previous_run_is_the_one_stored_just_before_the_given_start(self):
+        self.assertIsNone(metrics.previous("2026-01-13T14:00:00+00:00", db=self.db))
+        self.store("2026-01-13T14:00:00+00:00")
+        metrics.record(metrics.compute(jobs()[:2], coverage(), []), "2026-01-13T23:00:00+00:00",
+                       "2026-01-13T23:20:00+00:00", db=self.db)
+        self.assertIsNone(metrics.previous("2026-01-13T14:00:00+00:00", db=self.db))
+        before = metrics.previous("2026-01-13T23:00:00+00:00", db=self.db)
+        self.assertEqual(before["totals"]["jobs"], 6)
+        self.assertEqual(metrics.previous("2026-01-13T17:00:00-06:00", db=self.db)["totals"]["jobs"], 6)
+
     def test_older_runs_are_pruned_with_their_counts(self):
         with mock.patch.object(metrics, "RETAINED_RUNS", 2):
             for hour in range(14, 18):

@@ -418,6 +418,14 @@ def summary(*, db=None):
         return metrics
 
 
+def previous(started_at, *, db=None):
+    """Totals of the run stored just before ``started_at`` (a timestamp string), or ``None``."""
+    with _session(db) as connection:
+        rows = _fetch(connection, "SELECT started_at, totals FROM discovery_runs WHERE started_at < ? "
+                                  "ORDER BY started_at DESC LIMIT 1", (_stamp(started_at),))
+        return {"started_at": rows[0]["started_at"], "totals": json.loads(rows[0]["totals"])} if rows else None
+
+
 def history(limit=30, *, db=None):
     """Run totals, newest first."""
     with _session(db) as connection:
