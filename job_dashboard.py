@@ -1328,7 +1328,8 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
             if path == "/api/application-agent":
                 try:
                     self.respond_json(200, application_agent_ui.payload(
-                        NORTHSTAR_DB, latest=latest, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH))
+                        NORTHSTAR_DB, latest=latest, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH,
+                        result_report=job_results.result_report, confirmed_keys=confirmed_application_keys()))
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     print(f"Application queue unavailable: {type(exc).__name__}", file=sys.stderr)
                     self.respond_json(503, {"error": "The local application queue could not be read."})
@@ -1539,7 +1540,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                     self.respond_json(200, application_agent_ui.action(
                         data, latest, NORTHSTAR_DB, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH,
-                        confirmed_keys=confirmed_application_keys()))
+                        confirmed_keys=confirmed_application_keys(), result_report=job_results.result_report))
                 except application_agent.AgentError as exc:
                     self.respond_json(409, {"error": str(exc)})
                 except (ValueError, TypeError) as exc:

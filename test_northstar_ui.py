@@ -74,7 +74,7 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("Shortlisted is not a recommendation or fit score.", body)
 
     def test_discovery_panel_sits_in_the_sources_view_without_changing_navigation(self):
-        navigation = ["#jobs", "#jobs", "#pipeline", "#watchlist", "#chat", "#resume-lab", "#profile", "#analytics",
+        navigation = ["#jobs", "#jobs", "#pipeline", "#application-agent", "#watchlist", "#chat", "#resume-lab", "#profile", "#analytics",
                       "#market-ats", "#agents", "#coverage", "/email-preview"]
         details = {"plan": {}, "registry": {}, "validation": {}, "duplicates": []}
         coverage = {"Greenhouse: acme": {"status": "searched", "retrieved": 4, "matches": 1,
