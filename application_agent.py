@@ -601,6 +601,11 @@ def fetch_questions(db, job, profile, *, fetcher=None, at=None):
     blockers = eligibility(job, profile, at=at)
     if blockers:
         raise AgentError("Question discovery requires an eligible current posting. " + " ".join(blockers))
+    with session(db) as connection:
+        duplicates = duplicate_blockers(connection, identity(job), job["job_key"])
+    if duplicates:
+        raise AgentError("Question discovery is closed for a posting that already has an application. "
+                         + " ".join(duplicates))
     try:
         found = greenhouse_questions.discover(job, fetcher=fetcher, at=at)
         questions = questions_schema(found["questions"], trusted_source=True)

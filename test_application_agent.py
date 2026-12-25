@@ -746,6 +746,15 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
         draft = self.f.prepare_from_source(source)
         return source, agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
 
+    def test_confirmed_application_closes_question_discovery_without_any_request(self):
+        _, edited = self.prepared()
+        self.f.approve([edited])
+        self.assertEqual(self.f.dispatch(edited, manual=True)["state"], "confirmed")
+        fetcher = FakeFetcher()
+        with self.assertRaisesRegex(agent.AgentError, "already has an application|already has|confirmed|lifecycle"):
+            self.f.fetch(fetcher)
+        self.assertEqual(fetcher.urls, [])
+
     def test_discovery_reads_only_the_known_posting_and_stores_an_immutable_digest(self):
         fetcher = FakeFetcher()
         source = self.f.fetch(fetcher)
