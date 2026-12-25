@@ -109,18 +109,29 @@ OTHER_PAY_SCOPE = re.compile(
     r"San Francisco|Seattle|Bay Area|Boston|Chicago|CA|NY|WA|CO)\b", re.I,
 )
 REQUIRED_HEADING = re.compile(
-    r"^(?:basic|minimum|required)\s+(?:qualifications|requirements)(?: and experience)?|"
-    r"^(?:minimum requirements|requirements|what (?:you(?:'|’)ll need|you bring|"
-    r"we look for|we(?:'|’)re looking for)|on day one we will expect you to have)\s*:?\s*$", re.I,
+    r"^(?:(?:basic|minimum|required)\s+(?:qualifications|requirements)(?: and experience)?|"
+    r"qualifications|requirements|what (?:you(?:'|’)ll need(?: to be successful)?|you bring|"
+    r"we look for|we(?:'|’)re looking for|makes you a great fit)|"
+    r"on day one we will expect you to have)\s*:?\s*$", re.I,
+)
+SOFT_QUALIFICATION_HEADING = re.compile(
+    r"^(?:you might be a good fit if you|"
+    r"this might be for you if you have some of the following)\s*:?\s*$", re.I,
 )
 NEXT_HEADING = re.compile(
-    r"^(?:preferred|desired|nice to have|bonus points|about (?:us|the|our)|"
+    r"^(?:preferred(?: qualifications| requirements| skills| experience|$)|"
+    r"desired|desirable|nice to have|"
+    r"bonus points|about (?:us|the|our)|"
     r"salary|compensation|benefits|we offer|our commitment|equal opportunity|"
     r"this role (?:is|will)|how to apply|the pay range|job details|responsibilities|"
     r"personal attributes|leveling)\b", re.I,
 )
-OPTIONAL_QUALIFICATION = re.compile(r"\b(?:preferred|nice to have|(?:a |strong |big )plus)\b", re.I)
+OPTIONAL_QUALIFICATION = re.compile(
+    r"\b(?:preferred|preferably|ideally|bonus|nice to have|(?:a |strong |big )plus|"
+    r"not\s+(?:strictly\s+)?(?:required|mandatory))\b", re.I,
+)
 MANDATORY_QUALIFICATION = re.compile(r"\b(?:required|mandatory|must|minimum)\b", re.I)
+NEGATED_QUALIFICATION = re.compile(r"\bnot\s+(?:strictly\s+)?(?:required|mandatory)\b", re.I)
 TRAVEL_PERCENTAGE = r"\d{1,3}(?:\.\d+)?(?:\s*%?\s*(?:[-–—]|to)\s*\d{1,3}(?:\.\d+)?)?\s*%"
 TRAVEL = re.compile(
     rf"\b(?:travel(?:\s+(?:is|required|of|approximately))*\s*:?\s+(?:up to\s+)?{TRAVEL_PERCENTAGE}|"
@@ -456,8 +467,17 @@ def base_pay_check(job, location, profile=None):
         label: clipped(description, match, 65)
         for label, pattern in {
             "OTE": r"\bon.target earnings\b|\bOTE\b", "Commission": r"\bcommission(?:able)?\b",
-            "Bonus": r"\b(?:annual |performance )?bonus\b(?!\s*:\s*(?:experience|knowledge|familiarity))",
-            "Equity": r"\b(?:restricted stock units|RSUs?|equity(?!\s+in\s+the\s+workplace))\b",
+            "Bonus": r"\b(?:(?:annual(?:[- ]performance)?|performance|cash|sign[\s-]on|signing)\s+"
+                     r"bonus(?:es)?|bonus(?:es)?\s+(?:eligible|eligibility|payments?|paid|payable|"
+                     r"plans?|programs?|targets?))\b|"
+                     r"\bbonus(?:es)?\s*(?::|of)\s*\$|"
+                     r"\b(?:eligible for|eligibility for)\s+(?:an?\s+)?bonus(?:es)?\b|"
+                     r"\b(?:salary|base pay|compensation)\b[^\n.]{0,80}?\bbonus(?:es)?\b"
+                     r"(?!\s*(?::|points?\b))",
+            "Equity": r"\b(?:restricted stock units|RSUs?|stock (?:options|awards|grants)|"
+                      r"ESOPs?|employee stock ownership(?: plans?)?)\b|"
+                      r"(?<!internal )(?<!pay )(?<!salary )\bequity\b"
+                      r"(?!\s+(?:in\s+(?:the\s+)?workplace|and\s+inclusion))",
             "Sign-on": r"\bsign[\s-]on (?:bonus|payment)",
             "Total compensation": r"\btotal compensation\b", "Hourly rate": r"\b(?:hourly rate|per hour)\b",
         }.items() if (match := re.search(pattern, description, re.I))
@@ -468,16 +488,26 @@ def base_pay_check(job, location, profile=None):
 def qualification_check(job):
     description = job.get("description", "")
     started = False
+    default_required = False
     requirements = []
     for line in description.splitlines():
         line = line.strip().lstrip("- ").rstrip(":")
+        if REQUIRED_HEADING.fullmatch(line):
+            started = default_required = True
+            continue
+        if SOFT_QUALIFICATION_HEADING.fullmatch(line):
+            started, default_required = True, False
+            continue
         if not started:
-            started = bool(REQUIRED_HEADING.fullmatch(line))
             continue
         if NEXT_HEADING.search(line):
             break
-        if len(line) >= 12 and not (
-                OPTIONAL_QUALIFICATION.search(line) and not MANDATORY_QUALIFICATION.search(line)):
+        mandatory = MANDATORY_QUALIFICATION.search(NEGATED_QUALIFICATION.sub("", line))
+        clauses = re.split(r";|,\s*(?=(?:ideally|preferably|preferred|bonus|nice to have)\b)|"
+                           r"(?<=[.!?])\s+", line, flags=re.I)
+        if len(line) >= 12 and (mandatory or default_required and any(
+                len(clause.strip()) >= 12 and not OPTIONAL_QUALIFICATION.search(clause)
+                for clause in clauses)):
             requirements.append(line[:400])
     travel = list(TRAVEL.finditer(description))
     return {

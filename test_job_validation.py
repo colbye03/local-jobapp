@@ -23,7 +23,184 @@ def employer_job(**changes):
     }
 
 
+FROZEN_POSTING_EXCERPTS = {
+    "Perplexity": (
+        "QUALIFICATIONS\n"
+        "- 5+ years in security engineering, security architecture, or a customer-facing security role "
+        "such as solutions architect, sales engineer, or security consultant.\n"
+        "- Hands-on depth in enterprise identity and access (SSO, SAML/OIDC, SCIM, conditional access) "
+        "and in SaaS security configuration.\n"
+        "- Bonus: experience securing AI or LLM products, agent integrations, or data connectors "
+        "in enterprise environments.\n"
+        "- Bonus: background in browser security, endpoint management, or data loss prevention."
+    ),
+    "Dataiku": (
+        "What you\u2019ll need to be successful\n"
+        "Experience with cloud services and their respective AI/ML services "
+        "(AWS Bedrock, Azure Foundry, GCP Vertex AI, etc.).\n"
+        "Compensation\n"
+        "geographic location, internal equity, education, skill set, experience and training."
+    ),
+    "Grafana": (
+        "What Makes You a Great Fit:\n"
+        "5+ years of technical pre-sales experience, ideally with Open Source technologies, "
+        "or in the Metrics/Monitoring space while we will be adding more junior folks later on, "
+        "right now we just need team members that can hit the ground running.\n"
+        "Ideally located in Minnesota, Wisconsin, Chicago, Michigan, Indiana, Ohio\n"
+        "Compensation & Rewards:"
+    ),
+    "Supabase": (
+        "YOU MIGHT BE A GOOD FIT IF YOU\n"
+        "- Have 5+ years of experience in technical roles with deep hands-on experience building on "
+        "modern AI infrastructure. Previous experience working at an AI builder platform or working "
+        "as a partner to one is required.\n"
+        "- Have a strong technical foundation in PostgreSQL, APIs, and modern development frameworks "
+        "like React and Next.js, plus fluency with AI/agent tooling (LLM APIs, MCP, agent frameworks)."
+    ),
+    "Cohere": (
+        "This might be for you if you have some of the following:\n"
+        "- Must have: Professional fluency in English\n"
+        "- Preferred: Professional fluency in Arabic\n"
+        "- Comfortable working with AI coding tools, and building AI agents"
+    ),
+    "Cloudflare": (
+        "Desirable Skills, Knowledge, and Experience\n"
+        "Business Fluency in German\n"
+        "Bonus Points\n"
+        "Technical Enablement"
+    ),
+}
+
+
+def frozen_screen(company):
+    return job_validation.screen(
+        employer_job(company=company, location="Remote - US",
+                     description=FROZEN_POSTING_EXCERPTS[company]),
+        profile=candidate_profile.defaults(),
+    )
+
+
 class ValidationTests(unittest.TestCase):
+    def test_perplexity_uppercase_qualifications_and_bonus_background(self):
+        result = frozen_screen("Perplexity")
+        self.assertEqual(result["requirements"]["required"], [
+            line.removeprefix("- ") for line in FROZEN_POSTING_EXCERPTS["Perplexity"].splitlines()[1:3]
+        ])
+        self.assertEqual(result["requirements"]["required_count"], 2)
+        self.assertNotIn("Bonus", result["pay"]["other_components"])
+        self.assertEqual(result["pay"]["status"], "unverified")
+        self.assertNotEqual(result["lane"], "shortlist")
+
+    def test_dataiku_curly_heading_and_salary_setting_equity(self):
+        result = frozen_screen("Dataiku")
+        self.assertEqual(result["requirements"]["required"], [
+            FROZEN_POSTING_EXCERPTS["Dataiku"].splitlines()[1]
+        ])
+        self.assertEqual(result["requirements"]["required_count"], 1)
+        self.assertNotIn("Equity", result["pay"]["other_components"])
+        # Abbreviated guard for the separately reported optional pre-sales item.
+        optional = job_validation.qualification_check(employer_job(description=
+            "What you\u2019ll need to be successful\n"
+            "Technical pre-sales experience is preferred but not required.\n"))
+        self.assertEqual(optional["required_count"], 0)
+
+    def test_grafana_mixed_required_experience_and_geographic_preference(self):
+        result = frozen_screen("Grafana")
+        self.assertEqual(result["requirements"]["required"], [
+            FROZEN_POSTING_EXCERPTS["Grafana"].splitlines()[1]
+        ])
+        self.assertEqual(result["requirements"]["required_count"], 1)
+        self.assertNotEqual(result["location"]["eligibility"], "verified_ineligible")
+        self.assertEqual(result["pay"]["status"], "unverified")
+        self.assertNotEqual(result["lane"], "shortlist")
+        ended = job_validation.qualification_check(employer_job(description=
+            FROZEN_POSTING_EXCERPTS["Grafana"] + "\nCompensation details must be confirmed."))
+        self.assertEqual(ended["required"], result["requirements"]["required"])
+
+    def test_supabase_soft_heading_preserves_explicit_requirement_not_ordinary_plus(self):
+        result = frozen_screen("Supabase")
+        self.assertEqual(result["requirements"]["required"], [
+            FROZEN_POSTING_EXCERPTS["Supabase"].splitlines()[1].removeprefix("- ")
+        ])
+        self.assertEqual(result["requirements"]["required_count"], 1)
+        foundation = FROZEN_POSTING_EXCERPTS["Supabase"].splitlines()[2].removeprefix("- ")
+        formal = job_validation.qualification_check(employer_job(
+            description=f"QUALIFICATIONS\n{foundation}"))
+        self.assertEqual(formal["required"], [foundation])
+
+    def test_cohere_partial_heading_only_includes_explicit_must_have(self):
+        result = frozen_screen("Cohere")
+        self.assertEqual(result["requirements"]["required"], [
+            "Must have: Professional fluency in English"
+        ])
+        self.assertEqual(result["requirements"]["required_count"], 1)
+        self.assertNotEqual(result["lane"], "shortlist")
+        reordered = job_validation.qualification_check(employer_job(description=
+            "This might be for you if you have some of the following:\n"
+            "Preferred: Professional fluency in Arabic\n"
+            "Must have: Professional fluency in English\n"))
+        self.assertEqual(reordered["required"], result["requirements"]["required"])
+
+    def test_cloudflare_desirable_and_bonus_points_are_not_requirements_or_pay(self):
+        result = frozen_screen("Cloudflare")
+        self.assertEqual(result["requirements"]["required_count"], 0)
+        self.assertNotIn("Bonus", result["pay"]["other_components"])
+        ended = job_validation.qualification_check(employer_job(description=
+            "Minimum Qualifications\nExperience designing enterprise data pipelines.\n" +
+            FROZEN_POSTING_EXCERPTS["Cloudflare"]))
+        self.assertEqual(ended["required"], ["Experience designing enterprise data pipelines."])
+        travel = job_validation.qualification_check(employer_job(
+            description=FROZEN_POSTING_EXCERPTS["Cloudflare"] +
+            "\nThis role may require travel up to 20\u201350% to attend customer meetings."))
+        self.assertTrue(travel["travel_flag"])
+
+    def test_optional_clauses_do_not_hide_independent_mandatory_evidence(self):
+        for heading in ("Required Qualifications", "YOU MIGHT BE A GOOD FIT IF YOU"):
+            with self.subTest(heading=heading):
+                result = job_validation.qualification_check(employer_job(description=
+                    f"{heading}\n"
+                    "Python is required; Java is preferred but not required.\n"
+                    "Professional fluency in English is mandatory; Arabic is a bonus.\n"
+                    "Technical pre-sales experience is preferred but not required.\n"
+                    "Cloud experience is not required.\n"
+                    "Bonus: background in browser security.\n"))
+                self.assertEqual(result["required"], [
+                    "Python is required; Java is preferred but not required.",
+                    "Professional fluency in English is mandatory; Arabic is a bonus.",
+                ])
+                self.assertEqual(result["required_count"], 2)
+        for heading in ("Preferred", "Preferred Skills", "Preferred Qualifications"):
+            with self.subTest(heading=heading):
+                result = job_validation.qualification_check(employer_job(description=
+                    "Required Qualifications\nExperience with Python plus SQL.\n"
+                    f"{heading}\nExperience with cloud services.\n"))
+                self.assertEqual(result["required"], ["Experience with Python plus SQL."])
+
+    def test_pay_components_skip_skill_labels_and_pay_equity_but_keep_financial_awards(self):
+        for awards, labels in (
+            ("Annual performance bonus and restricted stock units.", {"Bonus", "Equity"}),
+            ("Cash bonuses and stock options.", {"Bonus", "Equity"}),
+            ("Annual bonus and an ESOP.", {"Bonus", "Equity"}),
+            ("Equity eligible. Sign-on bonus.", {"Bonus", "Equity", "Sign-on"}),
+            ("Base pay plus bonus.", {"Bonus"}),
+        ):
+            with self.subTest(awards=awards):
+                result = job_validation.screen(employer_job(description=
+                    FROZEN_POSTING_EXCERPTS["Perplexity"] + "\n" +
+                    FROZEN_POSTING_EXCERPTS["Dataiku"] + "\n" +
+                    FROZEN_POSTING_EXCERPTS["Cloudflare"] + "\n" + awards),
+                    profile=candidate_profile.defaults())
+                self.assertEqual(set(result["pay"]["other_components"]), labels)
+                for evidence in result["pay"]["other_components"].values():
+                    self.assertIn(awards, evidence)
+                self.assertEqual(result["pay"]["status"], "unverified")
+        for text in ("Bonus Points", "Bonus: background in browser security.",
+                     "Internal equity and pay equity.", "Diversity, equity and inclusion."):
+            with self.subTest(text=text):
+                pay = job_validation.screen(employer_job(description=text),
+                                            profile=candidate_profile.defaults())["pay"]
+                self.assertFalse(pay["other_components"])
+
     def test_optional_employer_qualification_is_not_a_requirement(self):
         result = job_validation.qualification_check(employer_job(description=
             "Minimum Qualifications\n"
