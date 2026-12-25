@@ -25,7 +25,9 @@ flowchart LR
 * The inference server (`8081`) and both SQLite databases are never proxied, never published, and never reachable from
   the phone. The phone talks to the dashboard, and the dashboard calls the model exactly as it does today.
 * The web address is the same at home and away: `https://<mini-pc>.<tailnet>.ts.net`. On home Wi-Fi, Tailscale
-  connects the phone to the mini PC directly when it can, and relays only when it must. No router port forwarding.
+  connects the phone to the mini PC directly when it can and uses a relay when it cannot. Accept the relay: do not
+  change the router or firewall to improve direct connectivity (no port forwarding, no UPnP or NAT-PMP, no firewall
+  workarounds).
 * HTTPS is required. Browsers only allow installation and service workers on secure origins, and the sign-in cookie is
   `Secure`.
 
@@ -33,7 +35,7 @@ flowchart LR
 
 | Option | Verdict |
 |---|---|
-| **Tailscale Serve on the Windows host, proxying to `127.0.0.1:8765`** | **Recommended.** Tailnet-only, real HTTPS certificate, no new listener, no firewall rule, no router change. |
+| **Tailscale Serve on the Windows host, proxying to `127.0.0.1:8765`** | **Recommended.** Tailnet-only, real HTTPS certificate, no widened dashboard listener (the dashboard stays on loopback; Serve adds private tailnet HTTPS on 443), no router change. Installing Tailscale itself changes Windows service and network configuration and needs approval. |
 | Tailscale inside WSL | Not recommended. A second node tied to WSL's lifecycle and networking, and WSL still has to be kept running. |
 | Tailscale Funnel, Cloudflare Tunnel, ngrok, router port forwarding | **Rejected.** Each exposes the application to the public internet. |
 | Bind the dashboard to the LAN or tailnet address | Rejected. Widens the listener, adds certificate handling to the app and the Windows firewall. |
@@ -43,11 +45,18 @@ Tailscale references (check them again at setup time; commands and console wordi
 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) ·
 [Enabling HTTPS](https://tailscale.com/docs/how-to/set-up-https-certificates)
 
+Source-only compatibility check: in the released Tailscale v1.106.7 (the December 16 release), the Serve HTTPS proxy
+preserves the `Host` header and sets `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Forwarded-For`, which is what
+Northstar's private-host policy validates
+([`ipn/ipnlocal/serve.go`](https://github.com/tailscale/tailscale/blob/v1.106.7/ipn/ipnlocal/serve.go), blob
+`de548356a0c2858c1c4059dc8ae8859cbfe1ad3d`). This comes from reading that source. It has **not** been tested on a
+real tailnet, and later versions may behave differently, so re-verify at setup time.
+
 ## Security model
 
 | Concern | How it is handled |
 |---|---|
-| No public exposure | The listener is loopback-only. Serve is tailnet-only. Funnel is never used and must be verified off. |
+| No public exposure | The dashboard listener is loopback-only. Serve adds a tailnet-only HTTPS endpoint on 443. Funnel is never used and must be verified off. |
 | HTTPS | Certificate issued for the machine's `*.ts.net` name by Tailscale; `Strict-Transport-Security` is sent only on private-host responses; the session cookie is `Secure`. |
 | Authentication | Unchanged: a one-use link valid for 3 minutes is exchanged for a 30-day `HttpOnly; Secure; SameSite=Strict` cookie. **Tailscale identity headers never create a session.** |
 | Host / Origin / CSRF | A private request is accepted only under a `*.ts.net` host that **you configured**, and only if the proxy context is consistent (HTTPS, matching `X-Forwarded-Host`, a single tailnet source address, no unexpected proxy headers). A *loopback* request that carries any forwarding header is rejected, so a local process cannot impersonate the proxy. The expected `Origin` is derived from the accepted Host, never from a header. CSRF tokens and the existing session checks are unchanged. |
@@ -124,11 +133,22 @@ the initial reliability window, never in the middle of a search cycle. Nothing h
 1. **Rename the machine** to something that reveals nothing about you (for example `northstar-pc`).
    HTTPS certificates are logged in public Certificate Transparency ledgers, which publish the machine name.
 2. On the **DNS** page, enable **MagicDNS**, then under **HTTPS Certificates** choose **Enable HTTPS**.
-3. In the access policy, allow only your own phone(s) to reach the mini PC, and only on TCP 443. Adapt this example to
-   your tailnet's device names; do not paste it blindly:
+3. In the access policy, allow only your own phone(s) to reach the mini PC, and only on TCP 443. Declare each device
+   under `hosts` using its actual Tailscale IP address from the admin console (the addresses below are placeholders),
+   then refer to those aliases. Do not paste this blindly, and do not overwrite unrelated tailnet policy; add or edit
+   only what you need:
    ```json
-   {"action": "accept", "src": ["my-phone"], "dst": ["northstar-pc:443"]}
+   {
+     "hosts": {"northstar-pc": "100.64.0.10", "my-phone": "100.64.0.20"},
+     "acls": [{"action": "accept", "src": ["my-phone"], "dst": ["northstar-pc:443"]}]
+   }
    ```
+   Access rules only add permissions. If the policy already contains a broad rule (the default allow-everything rule,
+   a wide group, tag or autogroup rule, or a `grants` entry) that lets other devices reach the mini PC, it still
+   applies after you add the narrow rule, so other devices could still reach port 443. Review the entire policy,
+   narrow or remove any overlapping rule with care for what else depends on it, and use the access-control editor's
+   test or preview to confirm that only your phone(s) can reach `northstar-pc` on 443. If your tailnet uses `grants`
+   rather than `acls`, express the same restriction as a grant.
 4. Make sure the policy does **not** grant the `funnel` node attribute to the mini PC.
 5. Turn on multi-factor authentication at your identity provider, and consider disabling key expiry for the mini PC
    so it does not drop off the tailnet.
@@ -136,8 +156,12 @@ the initial reliability window, never in the middle of a search cycle. Nothing h
 ### 2. Install Tailscale on Windows
 
 Install Tailscale on the **Windows host** (not inside WSL), sign in, and enable *Run unattended* so it keeps working
-when nobody is signed in. No Windows Firewall rule is added or needed: Serve connects to the dashboard over loopback.
-**Do not open port 8765 or 8081 in the firewall.**
+when nobody is signed in. Northstar needs no application-port openings and no router forwarding: Serve connects to the
+dashboard over loopback. **Do not open port 8765 or 8081 in the firewall or forward them on the router.** Installing a
+VPN changes Windows service and network configuration (it adds a service and a virtual network adapter, and the
+installer may manage firewall entries of its own). Any installer-managed firewall change needs the same approval as the
+rest of this setup; this guide has not observed what the installer changes. If connections are relayed rather than
+direct, accept that instead of adding firewall, router, UPnP or NAT-PMP workarounds.
 
 ### 3. Tell Northstar which private host to trust
 
@@ -258,6 +282,10 @@ Use **Chrome**.
   data outside the mini PC.
 * The OS app switcher may capture the screen. Downloaded résumés stay in phone storage until deleted.
 * Tailscale Serve identity headers are unavailable for tagged devices, so `tailscale_users` cannot restrict them.
+* **Networking is unvalidated.** The Tailscale Serve behaviour cited above comes from reading Tailscale's released
+  source, not from a real tailnet. Direct versus relayed connectivity, ACL behaviour, certificate issuance, and whether
+  the Windows installer changes firewall or network settings are all unverified. Production setup stays
+  approval-gated; nothing in this guide has been applied to the mini PC.
 
 ## For developers
 
