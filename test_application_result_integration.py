@@ -8,7 +8,8 @@ import application_agent_ui as ui
 import application_lifecycle as lifecycle
 import job_results
 import resume_engine
-from test_application_agent import ATTESTATION, QUESTIONS, Fixture, fixture_dashboard
+from test_application_agent import ATTESTATION, GREENHOUSE_JOB, QUESTIONS, Fixture, complete_answers, fixture_dashboard
+from test_greenhouse_questions import FakeFetcher
 
 
 class ApplicationResultIntegrationTests(unittest.TestCase):
@@ -134,6 +135,72 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(agent.AgentError, "confirmed|dispatch"):
             self.action({"action": "verify_posting", "job_key": changed["job_key"], "available": True,
                          "not_applied": True, "evidence": ATTESTATION})
+
+
+class QuestionSourceResultIntegrationTests(unittest.TestCase):
+    """Read-only Greenhouse question discovery against the real result-management state."""
+
+    def setUp(self):
+        self.f = Fixture(**GREENHOUSE_JOB)
+        self.addCleanup(self.f.temp.cleanup)
+        self.f.verify()
+        self.key_name = self.f.job["job_key"]
+        self.f.report["jobs"] = [copy.deepcopy(self.f.job)]
+        self.f.latest.write_text(json.dumps(self.f.report), encoding="utf-8")
+        self.key = job_results.result_report(self.f.report, self.f.db)["jobs"][0]["result_key"]
+        self.fetcher = FakeFetcher()
+
+    def action(self, data):
+        with patch.object(resume_engine, "default_renderer", side_effect=lambda *args: {"pages": 2, "renderer": "synthetic"}):
+            return ui.action(data, self.f.latest, self.f.db, directory=self.f.directory,
+                             profile_path=self.f.profile_path, result_report=job_results.result_report,
+                             question_fetcher=self.fetcher)
+
+    def fetch(self, job_key=None):
+        return self.action({"action": "fetch_questions", "job_key": job_key or self.key_name})
+
+    def test_fetch_follows_real_result_visibility_and_sends_no_request_for_hidden_results(self):
+        self.assertEqual(self.fetch()["question_sources"][0]["job_key"], self.key_name)
+        self.assertEqual(len(self.fetcher.urls), 1)
+        job_results.manage({"action": "dismiss", "keys": [self.key], "reason": "Synthetic review"}, self.f.db)
+        with self.assertRaisesRegex(agent.AgentError, "active"):
+            self.fetch()
+        job_results.manage({"action": "restore", "keys": [self.key]}, self.f.db)
+        self.fetch()
+        self.assertEqual(len(self.fetcher.urls), 2)
+        job_results.manage({"action": "clear", "keys": [self.key], "confirmed": True}, self.f.db)
+        with self.assertRaisesRegex(agent.AgentError, "active"):
+            self.fetch()
+        job_results.manage({"action": "restore", "keys": [self.key]}, self.f.db)
+        self.f.latest.write_text(json.dumps({**self.f.report, "jobs": []}), encoding="utf-8")
+        with self.assertRaises(agent.AgentError):
+            self.fetch()
+        self.assertEqual(len(self.fetcher.urls), 2)
+
+    def test_rediscovery_alias_invalidates_a_source_backed_approval_and_never_allows_a_second_fetch_or_application(self):
+        self.action({"action": "verify_posting", "job_key": self.key_name, "available": True,
+                     "not_applied": True, "evidence": ATTESTATION})
+        source = self.fetch()["question_sources"][0]
+        draft = self.action({"action": "prepare", "job_key": self.key_name, "source_id": source["id"],
+                             "source_digest": source["schema_digest"], "attestation": ATTESTATION})["drafts"][0]
+        edited = agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
+        self.action({"action": "approve", "selections": [{"id": edited["id"], "digest": edited["digest"]}]})
+        changed = copy.deepcopy(self.f.job)
+        changed.update(job_key="rediscovered-greenhouse-key",
+                       url="https://job-boards.greenhouse.io/exampleco/jobs/4012345?gh_src=tracking")
+        self.f.report["jobs"] = [changed]
+        self.f.latest.write_text(json.dumps(self.f.report), encoding="utf-8")
+        self.assertEqual(job_results.result_report(self.f.report, self.f.db)["jobs"][0]["result_key"], self.key)
+        with self.assertRaises(agent.AgentError):
+            self.action({"action": "approve", "selections": [{"id": edited["id"], "digest": edited["digest"]}]})
+        self.action({"action": "confirm_manual", "id": edited["id"], "digest": edited["digest"],
+                     "confirmation": {"reviewed": True, "submitted_digest": edited["digest"],
+                                      "confirmation_id": "SYNTHETIC-GREENHOUSE-RECEIPT", "evidence": ATTESTATION}})
+        requests = len(self.fetcher.urls)
+        with self.assertRaises(agent.AgentError):
+            self.fetch("rediscovered-greenhouse-key")
+        self.assertEqual(len(self.fetcher.urls), requests)
+        self.assertEqual(agent.history(self.f.db, edited["id"])[-1]["event"], "dispatch_confirmed")
 
 
 if __name__ == "__main__":
