@@ -8,17 +8,26 @@ employer-issued Job Board API key; nothing here implements or attempts it.
 Safety properties:
 * The board token and job id come only from a known saved job record, never from a caller-supplied URL.
 * Fixed HTTPS host, no redirects, no proxies, no cookies, no credentials, a bounded body and bounded time.
+* One absolute time budget (``DEADLINE_SECONDS``) covers the whole request: connect, TLS handshake, headers and body.
+  Every blocking wait is sized to what is left of it, a watchdog shuts the request's sockets down when it ends, and
+  an end-of-stream seen after the budget is a ``timeout``, never a short body. This is best effort, not a hard
+  real-time guarantee: DNS resolution (``getaddrinfo``) cannot be interrupted and the operating system decides when
+  a woken thread runs, so the budget can be overrun by that latency. There is exactly one attempt and no retry.
 * No candidate, résumé or answer data is ever part of the request.
 * Source, schema and identity problems raise ``QuestionSourceError``; they are never an empty question list.
 * Every source field is kept. Types that cannot be answered locally are flagged ``unsupported``.
 """
 
 from datetime import datetime
+import functools
 import hashlib
 import html
+import http.client
 import json
 import re
+import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -97,14 +106,186 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def build_opener():
-    """An opener with no proxies, redirects, cookies or authentication handlers."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
-                                       urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+class _Deadline:
+    """One absolute time budget for a request.
+
+    Callers check it between operations and size each blocking socket wait to what is left. A watchdog thread
+    also shuts the registered sockets down when the budget ends, so a connect, TLS handshake, header read or body
+    read that is blocked, or being fed slowly, cannot outlive it. The watchdog is always cancelled and joined on
+    exit, so no worker outlives the request. Not a hard real-time guarantee: DNS resolution cannot be interrupted
+    and the operating system decides when a woken thread runs.
+    """
+
+    def __init__(self, seconds, clock=time.monotonic):
+        self.seconds, self.clock = seconds, clock
+        self.limit = clock() + seconds
+        self.expired = threading.Event()
+        self._sockets, self._lock, self._timer = [], threading.Lock(), None
+
+    def __enter__(self):
+        self._timer = threading.Timer(max(self.seconds, 0), self.expire)
+        self._timer.daemon = True
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._timer.cancel()
+        self._timer.join()
+        with self._lock:
+            sockets, self._sockets = self._sockets, []
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return False
+
+    @staticmethod
+    def _interrupt(sock):
+        try:
+            # Bypasses SSLSocket.shutdown, which would discard the TLS state a blocked reader is still using.
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+
+    def expire(self):
+        self.expired.set()
+        with self._lock:
+            sockets = list(self._sockets)
+        for sock in sockets:
+            self._interrupt(sock)
+
+    def register(self, sock):
+        with self._lock:
+            self._sockets.append(sock)
+        if self.expired.is_set():
+            self._interrupt(sock)
+
+    def remaining(self):
+        return self.limit - self.clock()
+
+    def check(self):
+        if self.expired.is_set() or self.remaining() <= 0:
+            fail("timeout", "The Greenhouse response was too slow.")
+
+    def step(self, cap):
+        """The longest the next blocking wait may take; refuses once the budget is spent."""
+        self.check()
+        return max(min(cap, self.remaining()), 0.001)
+
+
+def open_socket(host, port, deadline, context=None):
+    """Connect, and with a context complete a verifying TLS handshake, inside the request's remaining budget."""
+    failure = None
+    for family, kind, proto, _, address in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        deadline.check()
+        raw = current = socket.socket(family, kind, proto)
+        deadline.register(raw)
+        try:
+            raw.settimeout(deadline.step(TIMEOUT_SECONDS))
+            raw.connect(address)
+            if context is not None:
+                current = context.wrap_socket(raw, server_hostname=host, do_handshake_on_connect=False)
+                deadline.register(current)
+                current.settimeout(deadline.step(TIMEOUT_SECONDS))
+                current.do_handshake()
+            return current
+        except BaseException as exc:
+            current.close()
+            raw.close()
+            if not isinstance(exc, OSError):
+                raise
+            failure = exc
+    deadline.check()
+    raise failure or OSError("The Greenhouse host has no usable address.")
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, *, deadline, **kwargs):
+        super().__init__(host, **kwargs)
+        self._deadline = deadline
+
+    def connect(self):
+        self.sock = open_socket(self.host, self.port, self._deadline, self._context)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, deadline, context):
+        super().__init__(context=context)
+        self._deadline, self._tls = deadline, context
+
+    def https_open(self, req):
+        return self.do_open(functools.partial(_DeadlineHTTPSConnection, deadline=self._deadline), req,
+                            context=self._tls)
+
+
+def build_opener(deadline=None):
+    """An opener with no proxies, redirects, cookies or authentication handlers.
+
+    With a deadline, every socket it opens is bound to that request's absolute time budget.
+    """
+    context = ssl.create_default_context()
+    secure = _DeadlineHTTPSHandler(deadline, context) if deadline is not None \
+        else urllib.request.HTTPSHandler(context=context)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), secure)
+
+
+def _socket_of(response):
+    """The live socket behind a genuine http.client response, if there is one."""
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    return sock if isinstance(sock, socket.socket) else None
+
+
+def _timed_out(exc):
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, TimeoutError) or (isinstance(reason, ssl.SSLError) and "timed out" in str(reason))
+
+
+def _transfer(request, opener, deadline):
+    try:
+        response = opener.open(request, timeout=deadline.step(TIMEOUT_SECONDS))
+    except urllib.error.HTTPError as exc:
+        status, content_type = exc.code, exc.headers.get("Content-Type", "") if exc.headers else ""
+        exc.close()
+        return status, content_type, b""
+    with response:
+        live = _socket_of(response)
+        if live is not None:
+            deadline.register(live)
+        status = getattr(response, "status", 200)
+        content_type = response.headers.get("Content-Type", "") if response.headers else ""
+        length = response.headers.get("Content-Length", "") if response.headers else ""
+        if length.isdigit() and int(length) > MAX_BYTES:
+            fail("too_large", "The Greenhouse response exceeds the size limit.")
+        read = getattr(response, "read1", None) or response.read
+        finished = getattr(response, "isclosed", lambda: False)
+        chunks, total = [], 0
+        while not finished():
+            wait = deadline.step(TIMEOUT_SECONDS)
+            if live is not None:
+                try:
+                    live.settimeout(wait)
+                except OSError:
+                    pass  # a dead socket is reported by the read below, or by the expiry check after the loop
+            chunk = read(min(65536, MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_BYTES:
+                fail("too_large", "The Greenhouse response exceeds the size limit.")
+            chunks.append(chunk)
+        # The watchdog ends a stalled stream with an apparent clean EOF; that is a timeout, not a complete body.
+        deadline.check()
+        if length.isdigit() and int(length) != total:
+            fail("fetch_failed", "The Greenhouse response ended before its declared length.")
+        return status, content_type, b"".join(chunks)
 
 
 def fetch_over_https(url, *, opener=None, clock=time.monotonic):
-    """Return (status, content_type, body). Transport failures raise OSError; HTTP statuses are returned."""
+    """Return (status, content_type, body) for the one fixed endpoint within one absolute time budget.
+
+    HTTP statuses are returned; slow, interrupted and truncated transfers raise QuestionSourceError.
+    """
     try:
         parsed = urlsplit(url)
         valid = (parsed.scheme == "https" and parsed.hostname == HOST and parsed.port in (None, 443)
@@ -117,30 +298,19 @@ def fetch_over_https(url, *, opener=None, clock=time.monotonic):
         fail("unsupported_source", "Only the fixed Greenhouse Job Board question endpoint may be requested.")
     request = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    deadline = clock() + DEADLINE_SECONDS
+    deadline = _Deadline(DEADLINE_SECONDS, clock)
     try:
-        with (opener or build_opener()).open(request, timeout=TIMEOUT_SECONDS) as response:
-            status = getattr(response, "status", 200)
-            content_type = response.headers.get("Content-Type", "") if response.headers else ""
-            length = response.headers.get("Content-Length", "") if response.headers else ""
-            if length.isdigit() and int(length) > MAX_BYTES:
-                fail("too_large", "The Greenhouse response exceeds the size limit.")
-            chunks, total = [], 0
-            while True:
-                chunk = response.read(min(65536, MAX_BYTES + 1 - total))
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_BYTES:
-                    fail("too_large", "The Greenhouse response exceeds the size limit.")
-                if clock() > deadline:
-                    fail("timeout", "The Greenhouse response was too slow.")
-                chunks.append(chunk)
-            return status, content_type, b"".join(chunks)
-    except urllib.error.HTTPError as exc:
-        status, content_type = exc.code, exc.headers.get("Content-Type", "") if exc.headers else ""
-        exc.close()
-        return status, content_type, b""
+        with deadline:
+            return _transfer(request, opener or build_opener(deadline), deadline)
+    except QuestionSourceError:
+        raise
+    except Exception as exc:
+        if deadline.expired.is_set() or _timed_out(exc):
+            raise QuestionSourceError("timeout", "The Greenhouse response was too slow.") from exc
+        if isinstance(exc, (OSError, http.client.HTTPException, RuntimeError)):
+            raise QuestionSourceError("fetch_failed",
+                                      f"The Greenhouse request failed ({type(exc).__name__}).") from exc
+        raise
 
 
 def _reject_constant(value):

@@ -755,6 +755,18 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
             self.f.fetch(fetcher)
         self.assertEqual(fetcher.urls, [])
 
+    def test_reworded_employer_notice_changes_the_digest_and_blocks_the_approved_draft(self):
+        _, edited = self.prepared()
+        self.f.approve([edited])
+        reworded = greenhouse_response()
+        reworded["compliance"][0]["description"] = "<p>Reworded synthetic notice.</p>"
+        changed = self.f.fetch(FakeFetcher(reworded))
+        self.assertNotEqual(changed["schema_digest"], edited["snapshot"]["questions_source"]["schema_digest"])
+        self.assertIn("Employer application questions changed since review",
+                      " ".join(self.f.blockers(edited)))
+        with self.assertRaisesRegex(agent.AgentError, "changed|newer"):
+            self.f.dispatch(edited, manual=True)
+
     def test_discovery_reads_only_the_known_posting_and_stores_an_immutable_digest(self):
         fetcher = FakeFetcher()
         source = self.f.fetch(fetcher)

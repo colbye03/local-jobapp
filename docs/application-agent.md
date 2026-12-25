@@ -64,10 +64,26 @@ an employer-issued Job Board API key; it is **not implemented and never attempte
   `job-boards.greenhouse.io`) or a custom careers URL with a single `gh_jid` plus the record's own
   `Greenhouse: <board>` source. Conflicting boards, missing or ambiguous ids and non-Greenhouse
   postings are refused as `unsupported_source`. No request field can carry a URL, board or id.
-* **Fixed, isolated transport.** One HTTPS request to the fixed host and path, no redirects, no
-  proxies, no cookies, no authentication or credentials, a 10-second socket timeout, a 20-second overall
-  deadline and a 512 KiB body limit. No candidate, résumé or answer data is part of the request.
-* **Explicit errors.** HTTP failures (including 404 and redirects), timeouts, oversize or non-JSON
+* **Fixed, isolated transport.** One HTTPS request to the fixed host and path, TLS certificate and host
+  verification, no redirects, no proxies, no cookies, no authentication or credentials, and a 512 KiB
+  body limit. A single attempt: no retry. No candidate, résumé or answer data is part of the request.
+* **One absolute time budget.** The 20-second `DEADLINE_SECONDS` covers the whole request (connect, TLS
+  handshake, response headers and body), with a 10-second cap on any single wait. Every blocking wait is
+  sized to what is left of the budget, the body is read with `read1` so one slow chunk cannot hide behind a
+  size-based read, and a watchdog thread shuts the request's sockets down when the budget ends so a
+  stalled or slowly trickling connect, handshake, header or body cannot outlive it. An end of stream seen
+  after the budget is a `timeout`, never a short body; a body shorter than its declared `Content-Length`
+  or a truncated chunked body is `fetch_failed`. The watchdog is cancelled and joined when the request
+  ends, and if it cannot start the request fails closed (`fetch_failed`) without being sent.
+  **Limits, not hard real-time guarantees:** DNS resolution (`getaddrinfo`) cannot be interrupted, so a
+  hung resolver can delay the budget check until it returns; the operating system decides when a woken
+  thread runs, so the budget can be overrun by scheduling latency; and an injected test opener is
+  bounded by idle timeouts until its response socket is known (only the production opener binds every
+  socket, including the handshake and headers, to the budget). Native loopback tests with scaled
+  budgets cover trickling bodies, delayed headers, a body that pauses near the deadline, truncated
+  streams and a stalled TLS handshake; they are not a claim about real network conditions.
+* **Explicit errors.** HTTP failures (including 404 and redirects), timeouts, interrupted or truncated
+  transfers, oversize or non-JSON
   responses, schema problems and identity mismatches (different posting id, title, requisition or
   posting link) raise a stable error code and are audited as `questions_source_failed`; they are never an empty
   question list and never store a question set.

@@ -1,9 +1,14 @@
 import copy
+import http.client
 import io
 import json
+import socket
+import threading
+import time
 import urllib.error
 import urllib.request
 import unittest
+from unittest.mock import patch
 
 import greenhouse_questions as gq
 
@@ -239,17 +244,14 @@ class RealShapeTests(unittest.TestCase):
                          ("legal", True, 720))
         self.assertIs(retention["source"]["demographic_data_consent_applies"], False)
 
-    def test_escaped_employer_notices_are_kept_as_plain_text_and_are_part_of_the_digest(self):
+    def test_escaped_employer_notices_are_kept_as_plain_text_and_a_reworded_notice_changes_the_questions(self):
         notice = next(item for item in self.discover()["questions"]
                       if item["id"] == "compliance:race")["source"]["notice"]
         self.assertEqual(notice, "Voluntary Self-Identification Synthetic & voluntary notice.")
-        import application_agent as agent
-        before = agent.digest(agent.questions_schema(self.discover()["questions"], trusted_source=True))
         reworded = real_shape()
         reworded["compliance"][1]["description"] = "Different notice."
-        after = agent.digest(agent.questions_schema(
-            gq.discover(JOB, fetcher=FakeFetcher(reworded))["questions"], trusted_source=True))
-        self.assertNotEqual(before, after)
+        after = gq.discover(JOB, fetcher=FakeFetcher(reworded))["questions"]
+        self.assertNotEqual(self.discover()["questions"], after)
 
     def test_unrecognised_consent_keys_and_ai_disclosures_are_recorded_not_dropped(self):
         changed = real_shape()
@@ -387,6 +389,300 @@ class FetchIsolationTests(unittest.TestCase):
             gq.fetch_over_https(EXPECTED_URL, opener=FakeOpener(FakeResponse(b"x" * 200000)),
                                 clock=lambda: next(ticks))
         self.assertEqual(caught.exception.code, "timeout")
+
+
+class StandIn:
+    """A genuine loopback TCP server with scripted behaviour; stopping it joins every thread it started."""
+
+    def __init__(self, script):
+        self.script, self.stop, self.received, self.connections = script, threading.Event(), [], 0
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.listener.settimeout(0.05)
+        self.port = self.listener.getsockname()[1]
+        self.workers, self.thread = [], threading.Thread(target=self.accept, daemon=True)
+
+    def accept(self):
+        while not self.stop.is_set():
+            try:
+                connection, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.connections += 1
+            worker = threading.Thread(target=self.handle, args=(connection,), daemon=True)
+            self.workers.append(worker)
+            worker.start()
+
+    def handle(self, connection):
+        try:
+            connection.settimeout(3)
+            self.script(connection, self)
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.stop.set()
+        self.thread.join(5)
+        self.listener.close()
+        for worker in self.workers:
+            worker.join(5)
+        assert not self.thread.is_alive() and not any(worker.is_alive() for worker in self.workers)
+        return False
+
+
+def request_head(connection):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += connection.recv(4096)
+    return data
+
+
+def respond(connection, headers, body=b""):
+    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                       + headers + b"\r\n" + body)
+
+
+def trickle(total=200, step=4, pause=0.05, declare=True):
+    def script(connection, server):
+        request_head(connection)
+        respond(connection, b"Content-Length: %d\r\n" % total if declare else b"")
+        for offset in range(0, total, step):
+            connection.sendall(b" " * step)
+            if server.stop.wait(pause):
+                return
+    return script
+
+
+def pause_after(sent, total):
+    def script(connection, server):
+        request_head(connection)
+        respond(connection, b"Content-Length: %d\r\n" % total, b" " * sent)
+        server.stop.wait(10)
+    return script
+
+
+def delayed_headers(connection, server):
+    request_head(connection)
+    server.stop.wait(10)
+
+
+class LoopbackOpener:
+    """Genuine urllib transport pointed at a plain-HTTP loopback stand-in; records the timeout it was handed."""
+
+    def __init__(self, port):
+        self.port, self.timeouts = port, []
+        self.direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def open(self, request, timeout=None):
+        self.timeouts.append(timeout)
+        return self.direct.open(f"http://127.0.0.1:{self.port}/", timeout=timeout)
+
+
+class SteppingClock:
+    """A fake clock that advances one unit per reading, so budget exhaustion is exact and deterministic."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        self.now += 1.0
+        return self.now
+
+
+BUDGET = 0.25
+SLACK = 0.65  # generous scheduling allowance; the stalled transfers below would otherwise last seconds
+
+
+class AbsoluteDeadlineTests(unittest.TestCase):
+    """Real sockets prove the declared budget holds when bytes trickle, headers stall or a body pauses."""
+
+    def run_budget(self, opener):
+        started = time.monotonic()
+        with patch.object(gq, "DEADLINE_SECONDS", BUDGET):
+            with self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=opener)
+        return caught.exception.code, time.monotonic() - started
+
+    def test_trickling_body_ends_at_the_absolute_budget_not_when_the_data_ends(self):
+        with StandIn(trickle(total=200, step=4, pause=0.05)) as server:  # would last 2.5 seconds
+            opener = LoopbackOpener(server.port)
+            code, elapsed = self.run_budget(opener)
+        self.assertEqual(code, "timeout")
+        self.assertLess(elapsed, BUDGET + SLACK)
+        self.assertLessEqual(opener.timeouts[0], BUDGET)
+
+    def test_close_delimited_trickle_is_a_timeout_never_a_short_body(self):
+        with StandIn(trickle(total=200, step=4, pause=0.05, declare=False)) as server:
+            code, elapsed = self.run_budget(LoopbackOpener(server.port))
+        self.assertEqual(code, "timeout")
+        self.assertLess(elapsed, BUDGET + SLACK)
+
+    def test_delayed_response_headers_end_at_the_absolute_budget(self):
+        with StandIn(delayed_headers) as server:
+            opener = LoopbackOpener(server.port)
+            code, elapsed = self.run_budget(opener)
+        self.assertEqual(code, "timeout")
+        self.assertLess(elapsed, BUDGET + SLACK)
+        self.assertLessEqual(opener.timeouts[0], BUDGET)
+
+    def test_body_that_pauses_near_the_deadline_is_a_timeout_not_a_partial_result(self):
+        with StandIn(pause_after(sent=50, total=100)) as server:
+            code, elapsed = self.run_budget(LoopbackOpener(server.port))
+        self.assertEqual(code, "timeout")
+        self.assertLess(elapsed, BUDGET + SLACK)
+
+    def test_early_close_before_the_declared_length_is_never_accepted(self):
+        def short(connection, server):
+            request_head(connection)
+            respond(connection, b"Content-Length: 100\r\n", b'{"a":')
+        with StandIn(short) as server:
+            with self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=LoopbackOpener(server.port))
+        self.assertEqual(caught.exception.code, "fetch_failed")
+
+    def test_truncated_chunked_response_is_an_explicit_fetch_failure(self):
+        def chunked(connection, server):
+            request_head(connection)
+            respond(connection, b"Transfer-Encoding: chunked\r\n", b"20\r\n" + b"{" * 10)
+        with StandIn(chunked) as server:
+            with self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=LoopbackOpener(server.port))
+        self.assertEqual(caught.exception.code, "fetch_failed")
+
+    def test_a_healthy_multi_packet_response_is_returned_complete(self):
+        body = json.dumps({"filler": "x" * 150000}).encode()
+
+        def healthy(connection, server):
+            request_head(connection)
+            respond(connection, b"Content-Length: %d\r\n" % len(body))
+            for offset in range(0, len(body), 7000):
+                connection.sendall(body[offset:offset + 7000])
+        with StandIn(healthy) as server:
+            status, content_type, data = gq.fetch_over_https(EXPECTED_URL, opener=LoopbackOpener(server.port))
+        self.assertEqual((status, data), (200, body))
+        self.assertIn("json", content_type)
+
+    def test_end_of_stream_that_arrives_after_the_budget_is_a_timeout_not_a_complete_body(self):
+        clock = SteppingClock()
+
+        class Late(FakeResponse):
+            def read(self, amount=-1):
+                data = super().read(amount)
+                if not data:
+                    clock.now += 1000  # the stream ends only after the budget has been spent
+                return data
+        with patch.object(gq, "DEADLINE_SECONDS", 500):
+            with self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=FakeOpener(Late(b'{"a": 1}')), clock=clock)
+        self.assertEqual(caught.exception.code, "timeout")
+
+    def test_exhausted_budget_makes_no_request_and_each_wait_is_clamped_to_what_is_left(self):
+        opener = FakeOpener(FakeResponse(b"{}"))
+        with patch.object(gq, "DEADLINE_SECONDS", 0):
+            with self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=opener)
+        self.assertEqual((caught.exception.code, opener.calls), ("timeout", []))
+        opener = FakeOpener(FakeResponse(b"{}"))
+        with patch.object(gq, "DEADLINE_SECONDS", 3):
+            gq.fetch_over_https(EXPECTED_URL, opener=opener)
+        self.assertLessEqual(opener.calls[0][1], 3)
+        self.assertLess(opener.calls[0][1], gq.TIMEOUT_SECONDS)
+
+    def test_transport_exceptions_map_to_explicit_codes(self):
+        cases = ((urllib.error.URLError(TimeoutError("timed out")), "timeout"),
+                 (TimeoutError("timed out"), "timeout"),
+                 (http.client.BadStatusLine("junk"), "fetch_failed"),
+                 (http.client.IncompleteRead(b"x"), "fetch_failed"),
+                 (ConnectionResetError("reset"), "fetch_failed"),
+                 (urllib.error.URLError(OSError("refused")), "fetch_failed"))
+        for error, code in cases:
+            with self.subTest(error=repr(error)), self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=FakeOpener(error=error))
+            self.assertEqual(caught.exception.code, code)
+
+    def test_a_tls_handshake_that_never_completes_is_cut_off_on_the_real_default_path(self):
+        def silent(connection, server):
+            try:
+                server.received.append(connection.recv(4096))
+            except OSError:
+                pass
+            server.stop.wait(10)
+        with StandIn(silent) as server:
+            def resolve(host, port, *args, **kwargs):
+                self.assertEqual((host, port), (gq.HOST, 443))
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", server.port))]
+            started = time.monotonic()
+            with patch.object(gq, "DEADLINE_SECONDS", BUDGET), patch.object(gq.socket, "getaddrinfo", resolve):
+                with self.assertRaises(gq.QuestionSourceError) as caught:
+                    gq.fetch_over_https(EXPECTED_URL)
+            elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.code, "timeout")
+        self.assertLess(elapsed, BUDGET + SLACK)
+        first = server.received[0]
+        self.assertEqual(first[:1], b"\x16")  # a TLS handshake record, never a plaintext HTTP request
+        self.assertNotIn(b"GET ", first)
+        self.assertEqual(server.connections, 1)
+
+    def test_trickled_response_headers_are_interrupted_by_the_watchdog(self):
+        left, right = socket.socketpair()
+        stop = threading.Event()
+
+        def feed():
+            try:
+                for byte in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 400:
+                    right.send(bytes([byte]))
+                    if stop.wait(0.02):
+                        return
+            except OSError:
+                pass
+        feeder = threading.Thread(target=feed, daemon=True)
+        try:
+            with gq._Deadline(BUDGET) as deadline:
+                deadline.register(left)
+                feeder.start()
+                started = time.monotonic()
+                try:
+                    http.client.HTTPResponse(left).begin()  # would take 8 seconds to finish on its own
+                except (http.client.HTTPException, OSError):
+                    pass
+                elapsed = time.monotonic() - started
+                self.assertTrue(deadline.expired.is_set())
+                with self.assertRaises(gq.QuestionSourceError) as caught:
+                    deadline.check()
+            self.assertEqual(caught.exception.code, "timeout")
+            self.assertLess(elapsed, BUDGET + SLACK)
+        finally:
+            stop.set()
+            feeder.join(5)
+            left.close()
+            right.close()
+        self.assertFalse(feeder.is_alive())
+
+    def test_no_watchdog_or_server_thread_outlives_a_request(self):
+        before = threading.active_count()
+        with StandIn(pause_after(sent=10, total=100)) as server:
+            self.run_budget(LoopbackOpener(server.port))
+        gq.fetch_over_https(EXPECTED_URL, opener=FakeOpener(FakeResponse(b"{}")))
+        with patch.object(gq, "DEADLINE_SECONDS", 0):
+            with self.assertRaises(gq.QuestionSourceError):
+                gq.fetch_over_https(EXPECTED_URL, opener=FakeOpener())
+        self.assertEqual(threading.active_count(), before)
+
+    def test_failure_to_start_the_watchdog_fails_closed_without_a_request(self):
+        opener = FakeOpener()
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(gq.QuestionSourceError) as caught:
+                gq.fetch_over_https(EXPECTED_URL, opener=opener)
+        self.assertEqual((caught.exception.code, opener.calls), ("fetch_failed", []))
 
 
 if __name__ == "__main__":
