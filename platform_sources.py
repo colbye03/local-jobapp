@@ -330,8 +330,16 @@ def _read_store(path):
 
 def load_alert_stores(paths=None):
     """The primary and secondary alert stores that exist on disk (read without ``applied_jobs.read_json``)."""
-    paths = paths or (job_alerts.STORE, job_alerts.EMPLOYER_STORE)
-    return [store for store in (_read_store(path) for path in paths) if store]
+    sources = ((job_alerts.SOURCE, job_alerts.STORE), (job_alerts.EMPLOYER_SOURCE, job_alerts.EMPLOYER_STORE))
+    if paths is not None:
+        sources = tuple((name, path) for name, path in sources if path in paths)
+    stores = []
+    for name, path in sources:
+        store = _read_store(path)
+        if store:
+            store["_source_name"] = name
+            stores.append(store)
+    return stores
 
 
 def alert_watermarks(db=None):

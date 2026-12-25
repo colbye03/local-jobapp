@@ -28,6 +28,7 @@ import job_validation
 import lifecycle_sync
 import local_inference
 import model_review
+import platform_sources
 import source_watermarks
 
 ROOT = Path(__file__).resolve().parent
@@ -171,6 +172,23 @@ def discovery_lines(metrics):
     return lines
 
 
+def platform_lines(rows):
+    lines = ["", "## LinkedIn, Indeed, Google and Meta coverage", ""]
+    if not rows:
+        lines.append("Platform access has not been assessed in this saved run.")
+        return lines
+    for row in rows:
+        direct = row.get("direct") or {}
+        lines.append(f"- {markdown_text(row.get('name'))}: {markdown_text(row.get('label'))}; "
+                     f"{row.get('alerts_seen', 0)} alert email(s), {row.get('jobs_seen', 0)} role(s) in this report.")
+        detail = (direct.get("detail") or row.get("direct_reason") or "").strip()
+        lines.append(f"  - Direct access: {markdown_text(direct.get('access', 'unavailable'))}"
+                     + (f" — {markdown_text(detail)}" if detail else ""))
+        for issue in row.get("issues") or []:
+            lines.append(f"  - {markdown_text(issue)}")
+    return lines
+
+
 def write_markdown(path, report):
     counts = report["counts"]
     lines = [
@@ -209,6 +227,20 @@ def write_markdown(path, report):
     discovery = (report.get("discovery") or {}).get("metrics")
     if discovery:
         lines.extend(discovery_lines(discovery))
+    employer_discovery = (report.get("discovery") or {}).get("employer_discovery") or {}
+    if employer_discovery:
+        lines.extend(["", "## Employer registry discovery", ""])
+        if employer_discovery.get("error"):
+            lines.append(f"- Additional employer discovery failed: {markdown_text(employer_discovery['error'])}.")
+        elif employer_discovery.get("available"):
+            lines.append(f"- {employer_discovery.get('probed', 0)}/{employer_discovery.get('budget', 0)} "
+                         f"bounded board probes; {len(employer_discovery.get('found') or [])} new board(s) found "
+                         "and saved as unverified.")
+            if employer_discovery.get("aborted"):
+                lines.append(f"- {markdown_text(employer_discovery['aborted'])}")
+        else:
+            lines.append("- Additional employer discovery is unavailable.")
+    lines.extend(platform_lines(report.get("platform_sources", [])))
     lines.extend(["", "## Screening leads", ""])
     for job in report["jobs"]:
         lines.extend([
@@ -358,7 +390,53 @@ def discovery_block(details, coverage):
         "validation": details.get("validation") or {},
         "duplicates": {**discovery_metrics.duplicate_summary(records, names),
                        "examples": records[:DUPLICATE_EXAMPLES]},
+        "employer_discovery": details.get("employer_discovery") or {},
     }
+
+
+def add_alert_coverage(coverage, source, store, cycle_data):
+    """Represent alert email coverage as indirect, and surface the latest scan failure explicitly."""
+    entry = job_alerts.coverage_entry(store, name=source)
+    stages = (cycle_data or {}).get("stages", [])
+    latest = next((stage for stage in reversed(stages) if stage.get("name") == "gmail_alerts"), None)
+    if latest and latest.get("status") in {"failed", "deferred"}:
+        has_saved_scan = bool((store or {}).get("last_scan"))
+        entry["status"] = "partial" if has_saved_scan else (
+            "failed" if latest.get("status") == "failed" else "deferred")
+        entry["access"] = "partial" if has_saved_scan else (
+            "failed" if latest.get("status") == "failed" else "unavailable")
+        entry.setdefault("issues", []).append(
+            f"Latest alert scan {latest['status']}: {latest.get('detail', 'No details')}")
+    elif not (store or {}).get("last_scan"):
+        entry["status"] = "not connected"
+        entry["access"] = "unavailable"
+    coverage[source] = entry
+
+
+def record_registry_health(coverage):
+    """Update board health only after the run's report files have been durably written."""
+    registry = job_search_agent.optional_module("employer_registry")
+    if registry is None or not callable(getattr(registry, "record_health", None)):
+        return
+    try:
+        changed = registry.record_health(coverage)
+    except Exception as exc:
+        print(f"Employer registry health update failed ({type(exc).__name__}).", file=sys.stderr)
+        return
+    if changed:
+        print(f"Employer registry health changed for {len(changed)} board(s).", file=sys.stderr)
+
+
+def add_platform_coverage(report, coverage, alert_data, alert_stores, marks):
+    """Attach the explicit platform-access assessment to the saved report."""
+    report["platform_sources"] = platform_sources.report(
+        coverage=coverage,
+        alert_stores=[{**(alert_data or {}), "_source_name": job_alerts.SOURCE}]
+        + [store for store in alert_stores if store.get("_source_name") != job_alerts.SOURCE],
+        jobs=report.get("jobs", []),
+        duplicates=(report.get("discovery") or {}).get("duplicates", {}).get("examples", []),
+        watermarks=platform_sources.alert_watermarks(db=marks),
+    )
 
 
 def scan_windows(started, database):
@@ -555,31 +633,17 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         alert_data = applied_jobs.read_json(job_alerts.STORE, {"messages": {}})
         cycle_data = applied_jobs.read_json(ROOT / "cycle-status.json", {"stages": []})
         reviews = applied_jobs.read_json(REVIEWS, {})
-        alert_scan = alert_data.get("last_scan")
-        if alert_scan:
-            incomplete_bodies = sum(message.get("incomplete_body", False)
-                                    for message in alert_data.get("messages", {}).values())
-            coverage["Gmail: LinkedIn and Indeed alert emails"] = {
-                "status": "partial" if alert_scan["truncated_queries"] or incomplete_bodies else "searched",
-                "matches": sum(len(message.get("links", [])) for message in alert_data.get("messages", {}).values()),
-                "lookback": alert_scan["lookback"],
-                "last_scan": alert_scan["at"],
-                "issues": ([f"Incomplete alert queries: {', '.join(alert_scan['truncated_queries'])}"]
-                           if alert_scan["truncated_queries"] else [])
-                          + ([f"{incomplete_bodies} email bodies had skipped parts."] if incomplete_bodies else []),
-            }
-        for stage in cycle_data.get("stages", []):
-            if stage.get("name") == "gmail_alerts" and stage.get("status") in {"failed", "deferred"}:
-                status = coverage.setdefault("Gmail: LinkedIn and Indeed alert emails",
-                                             {"matches": 0, "issues": []})
-                status["status"] = "partial" if alert_scan else "failed"
-                status.setdefault("issues", []).append(
-                    f"Latest alert scan {stage['status']}: {stage.get('detail', 'No details')}"
-                )
+        add_alert_coverage(coverage, job_alerts.SOURCE, alert_data, cycle_data)
+        alert_stores = platform_sources.load_alert_stores()
+        employer_alert_data = next(
+            (store for store in alert_stores if store.get("_source_name") == job_alerts.EMPLOYER_SOURCE), None)
+        add_alert_coverage(coverage, job_alerts.EMPLOYER_SOURCE,
+                           employer_alert_data or {"messages": {}}, cycle_data)
         with closing(open_database(database)) as connection, connection:
             known = {row[0] for row in connection.execute("SELECT job_key FROM jobs")}
             report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
                                     cycle_data, reviews, discovery=details)
+            add_platform_coverage(report, coverage, alert_data, alert_stores, marks)
             report["run_scope"] = "Employer-only refresh; saved Gmail evidence reused." if employers_only else "Scheduled workflow"
             report["carried_forward"] = {}
             for item in carried:
@@ -638,6 +702,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
                                (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
         gmail_reader.write_private_json(latest, report)
         write_markdown(latest.with_suffix(".md"), report)
+        record_registry_health(coverage)
         sync_lifecycle(report, ledger, reviews, database)
         try:
             local_inference.sweep_stale_prompt_files(ROOT)

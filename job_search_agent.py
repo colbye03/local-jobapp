@@ -633,6 +633,20 @@ def posting_fetcher(context, scanned, limit=VALIDATION_BOARD_LIMIT):
     return fetch
 
 
+def discover_employers(jobs):
+    """Bounded discovery of unknown employers and peers, recorded only as unverified registry entries."""
+    module = optional_module("employer_discovery")
+    if module is None or not callable(getattr(module, "run", None)):
+        return {"available": False}
+    try:
+        new, stats = module.run(
+            module.names_from_jobs(jobs), budget=20, use_peers=True, max_seconds=120, log=lambda _message: None)
+    except Exception as exc:
+        LOGGER.warning("Additional employer discovery failed (%s).", type(exc).__name__)
+        return {"available": True, "error": type(exc).__name__}
+    return {"available": True, "new_entries": [entry["id"] for entry in new], **stats}
+
+
 def validate_jobs(jobs, entries, context, scanned):
     """Resolve aggregator copies to the employer's own posting; a job is never dropped for failing to verify."""
     module = optional_module("employer_validation")
@@ -688,6 +702,7 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
                             if source in {"LinkedIn direct", "Indeed direct"} else source_adapters.DIRECT_EMPLOYER}
     unique, duplicates = deduplicate(jobs)
     validated, validation = validate_jobs([job for job in unique if job.get("url")], entries, context, jobs)
+    employer_discovery = discover_employers(validated) if details is not None else {"available": False}
     results = []
     for job in validated:
         annotate_job(job, paragraphs)
@@ -714,7 +729,8 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
     if details is not None:
         details.update(plan=context.plan.describe(), duplicates=duplicates, validation=validation,
                        registry={"entries": len(entries), "enabled": sum(bool(e.get("enabled")) for e in entries),
-                                 "extra_sources": len(sources) - built_in})
+                                 "extra_sources": len(sources) - built_in},
+                       employer_discovery=employer_discovery)
     return results, coverage
 
 

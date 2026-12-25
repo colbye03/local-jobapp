@@ -42,6 +42,7 @@ import market_intel
 import northstar_db
 import northstar_panels
 import northstar_ui
+import platform_panels
 import report_email
 import resume_brief
 import resume_engine
@@ -517,7 +518,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <div class="card"><strong>Local model queue:</strong> {esc(model.get("completed", 0))} reviewed · {esc(model.get("reused", 0))} reused · {esc(model.get("remaining", 0))} still queued.
  Quotes are checked against source text; they are not resume scoring.</div></section>
 <section id="coverage" class="section"><h2>Search coverage</h2><div class="panel"><h3>Job families in retrieved postings</h3><ul>{families or "<li>Not available in this saved run.</li>"}</ul>
-<details><summary>Source health and known limits</summary><ul>{sources}</ul><ul>{warnings}</ul></details></div>{extras.get("discovery") or northstar_panels.render_discovery(None)}</section>
+<details><summary>Source health and known limits</summary><ul>{sources}</ul><ul>{warnings}</ul></details></div>{extras.get("discovery") or northstar_panels.render_discovery(None)}{extras.get("platforms") or platform_panels.render_platforms(report.get("platform_sources", []))}</section>
 {public_intel}
 {extras.get("analytics") or northstar_panels.render_analytics(None)}
 {northstar_panels.profile_section()}
@@ -925,6 +926,7 @@ def panel_extras(report, db=None):
         print(f"Analytics unavailable: {type(exc).__name__}", file=sys.stderr)
         extras["analytics"] = northstar_panels.render_analytics(None)
     extras["discovery"] = discovery_panel(report, db)
+    extras["platforms"] = platform_panels.render_platforms(report.get("platform_sources", []))
     return extras
 
 
@@ -937,10 +939,12 @@ def discovery_panel(report, db):
                 if metrics and isinstance(started, str) else None)
     runs = source_watermarks.guarded(discovery_metrics.history, 8, db=db, default=[])
     try:
-        return northstar_panels.render_discovery(metrics, previous, runs)
+        panel = northstar_panels.render_discovery(metrics, previous, runs)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         print(f"Discovery panel unavailable: {type(exc).__name__}", file=sys.stderr)
-        return northstar_panels.render_discovery(None)
+        panel = northstar_panels.render_discovery(None)
+    return panel + northstar_panels.render_employer_discovery(
+        discovery.get("employer_discovery") if isinstance(discovery, dict) else None)
 
 
 def handler_for(sessions, latest=job_product.LATEST):

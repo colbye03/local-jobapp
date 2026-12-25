@@ -23,7 +23,7 @@ python -m unittest discover -v     # 328 tests; no private data, credentials, ne
 | P0 Explainable job-fit scoring | Implemented | `job_fit.py`: 0–100 over seven weighted categories, résumé evidence cited, verified facts separated from assumptions, five recommendation classes, hard exclusions separate from preferences, undisclosed pay retained, previously applied requisitions blocked. Weights and the 70 threshold are configurable. **Not calibrated against real outcomes:** the ledger holds no confirmed applications or interviews yet, so weights are the specification's starting points. |
 | P0 Résumé generation | Implemented, masters unverified | `resume_engine.py`, `docx_render.py`. Four masters are *derived* from résumés the owner supplied. Live check: 7 postings spanning all four tracks produced exactly two-page documents that passed the audit (identical formatting, only text already present in the supplied résumés, no divider lines). The approved GovCIO template was not available, so formatting parity with it is **unverified**: the derived masters differ in name and heading size because they derive from different example files. Résumés for internal-Microsoft postings need an entry whose text is not in the supplied résumés and are refused until it is supplied. |
 | P0 Missed-run recovery and watermarks | Implemented | `source_watermarks.py`: per-source last attempt/success/window/checkpoint/counts/failure/freshness, overlap lookback, bounded retries, missed slots shown on the Agents view, systemd timeout verified (by test) to exceed the worst-case sum of stage timeouts. Verified by simulated failures including DST. First live cycle with it recorded: 304 postings in 7 min 46 s. A real missed slot has **not** yet been observed live. |
-| P0 Discovery coverage | Partial | See the table below. |
+| P0 Discovery coverage | Implemented, not yet live-verified or deployed | Candidate search plans drive retrieval triage; a configurable seed/overlay registry supplies ATS boards, and a bounded probe can add unknown employers and peers as unverified. Per-run source metrics and LinkedIn/Indeed/Google/Meta access states are saved in the report and rendered in the existing coverage view. This branch has passed the local regression suite; live coverage and deployment are still unverified. |
 | P1 Candidate profile | Implemented | `candidate_profile.py`: validated, owner-only file, editable in the app. |
 | P1 Persistent local inference | Implemented | `llm_server.py`, `local_inference.py`: loopback llama.cpp server, API key, interactive-priority queue, response cache, per-call metrics, idle sleep (900 s). On the reference machine, the mean on representative saved prompts was 4.7 s against 11.7 s for one-shot processes. A 7B model was benchmarked and **not** adopted after it produced an incorrect location claim. |
 | P1 Application lifecycle | Implemented | `application_lifecycle.py`: 13 statuses, append-only history, only the user can record Applied/Withdrawn/Offer received, re-applying blocked. Live: 304 postings tracked, none yet shortlisted or applied. |
@@ -42,14 +42,16 @@ python -m unittest discover -v     # 328 tests; no private data, credentials, ne
 |---|---|
 | Amazon, Apple, Snowflake | Direct employer sources |
 | Microsoft | Direct; rate-limited by the employer. A per-query isolation and cool-down fix is deployed but **not yet observed on a live run** |
-| Greenhouse, Lever, Ashby (configured boards) | Direct ATS boards |
+| Greenhouse, Lever, Ashby, Workday, SmartRecruiters | Direct ATS adapters driven by a configurable employer registry. Registry boards are bounded and report partial/error states; newly discovered boards remain unverified until independently confirmed. |
 | Remotive | Deferred by its usage guidance; reported as deferred, not as a failure |
 | Gmail job alerts | Indirect. LinkedIn and Indeed appear **only** through alert emails and are never presented as complete coverage of either site |
-| Google, Meta | No authorized public job API; not integrated |
-| LinkedIn, Indeed (direct) | No authorized job-search API for this use; not integrated |
-| Workday, SmartRecruiters, iCIMS | Not integrated yet |
+| LinkedIn, Indeed (direct) | No authorized direct search is configured. Indirect alert coverage is separately labeled and its saved-search plan is shown. |
+| Google, Meta | Direct search unavailable under current access constraints; any alert email evidence is labeled indirect. |
+| iCIMS | Adapter support exists, but no seed tenant has been verified; broad coverage is not claimed. |
 
-The discovery engine is currently employer-driven, and some employers have dedicated queries while others have none. A candidate-driven redesign (employer registry, broader ATS support, per-source/employer/family metrics) is the next piece of work.
+The candidate-driven discovery integration is present in the `discovery-redesign` branch. It has not yet been deployed or independently run against the live schedule. Live ATS responses, source authorization and coverage completeness remain variable and are not established by unit tests.
+
+**Open P0 correctness risks:** conflicting remote-location evidence and geographically scoped compensation are not yet corrected. Successful-source checkpoints are still recorded before the report/results are durably persisted, and stale carried-forward postings need stricter freshness validation. Do not treat a high fit score as proof of Texas eligibility or target compensation.
 
 ## Safety properties
 

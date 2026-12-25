@@ -489,6 +489,26 @@ def render_discovery(metrics, previous=None, runs=None):
               'rows show — where a count is not known.</p></div>')
 
 
+def render_employer_discovery(summary):
+    """Show bounded registry expansion separately from postings retrieved in the current cycle."""
+    summary = summary if isinstance(summary, dict) else {}
+    if not summary:
+        return ""
+    if not summary.get("available"):
+        return ('<div class="panel" id="employer-discovery"><h3>Employer registry discovery</h3>'
+                '<p class="muted">Additional employer discovery is unavailable in this installation.</p></div>')
+    if summary.get("error"):
+        return (f'<div class="panel" id="employer-discovery"><h3>Employer registry discovery</h3>'
+                f'<p class="notice attention">Discovery failed ({esc(summary["error"])}); no coverage is claimed.</p></div>')
+    found = summary.get("found") or []
+    notice = summary.get("aborted") or ""
+    return ('<div class="panel" id="employer-discovery"><h3>Employer registry discovery</h3>'
+            f'<p>{esc(summary.get("probed", 0))}/{esc(summary.get("budget", 0))} bounded board probes; '
+            f'{esc(len(found))} new board(s) found, saved as unverified.</p>'
+            + (f'<p class="muted">{esc(notice)}</p>' if notice else "")
+            + '</div>')
+
+
 # --- Profile ---------------------------------------------------------------------------------------------
 def profile_section():
     return ('<section id="profile" class="section"><h2>Candidate profile</h2>'

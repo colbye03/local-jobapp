@@ -148,6 +148,16 @@ class PanelTests(unittest.TestCase):
         self.assertIn("By source", sparse)
         self.assertIn("Not enough data yet.", sparse)
 
+    def test_employer_discovery_panel_reports_probe_budget_and_unverified_boards(self):
+        panel = northstar_panels.render_employer_discovery({
+            "available": True, "probed": 7, "budget": 20, "found": ["greenhouse:example"],
+        })
+        self.assertIn("7/20 bounded board probes", panel)
+        self.assertIn("1 new board(s) found, saved as unverified", panel)
+        self.assertNotIn("greenhouse:example", panel)
+        failed = northstar_panels.render_employer_discovery({"available": True, "error": "RuntimeError"})
+        self.assertIn("Discovery failed (RuntimeError)", failed)
+
 
 class LifecycleSyncTests(unittest.TestCase):
     def setUp(self):

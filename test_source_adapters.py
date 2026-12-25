@@ -461,7 +461,8 @@ class ScanTests(unittest.TestCase):
                                         return_value=[("resume.docx", "Azure Databricks data architecture")]), \
              unittest.mock.patch.object(job_search_agent, "adapter_context",
                                         side_effect=lambda fetch_function=None: context(fetch, clock)), \
-             unittest.mock.patch.dict(sys.modules, {"employer_registry": None, "ats_adapters": None}), \
+             unittest.mock.patch.dict(sys.modules, {"employer_registry": None, "ats_adapters": None,
+                                                   "employer_discovery": None}), \
              unittest.mock.patch.object(job_search_agent.lever_jobs, "search", return_value=([], {})), \
              unittest.mock.patch.object(job_search_agent.snowflake_jobs, "search", side_effect=quiet), \
              unittest.mock.patch.object(job_search_agent.apple_jobs, "search", side_effect=quiet):
@@ -476,7 +477,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual({job["title_match"] for job in jobs}, {"strong", "broad"})
 
 
-HOOKS = ("employer_registry", "ats_adapters", "job_identity", "employer_validation")
+HOOKS = ("employer_registry", "ats_adapters", "job_identity", "employer_validation", "employer_discovery")
 
 
 def fake_module(name, **members):
@@ -532,6 +533,24 @@ class ScanHookTests(unittest.TestCase):
         return board_rows(("Senior Solutions Architect", "Remote - United States", RICH_DESCRIPTION, ""),
                           ("Data Architect", "Remote - United States", RICH_DESCRIPTION, ""))
 
+    def test_unknown_employers_and_peers_use_bounded_unverified_discovery(self):
+        discovered = fake_module(
+            "employer_discovery",
+            names_from_jobs=lambda jobs: ["Example Co"],
+            run=lambda names, **kwargs: ([{"id": "greenhouse:example"}],
+                                        {"probed": 3, "budget": kwargs["budget"]}),
+        )
+        with unittest.mock.patch.object(job_search_agent, "optional_module", return_value=discovered):
+            result = job_search_agent.discover_employers([{"company": "Example Co"}])
+        self.assertEqual(result, {"available": True, "new_entries": ["greenhouse:example"],
+                                  "probed": 3, "budget": 20})
+
+    def test_read_only_scan_does_not_expand_the_employer_registry(self):
+        discovered = fake_module("employer_discovery", names_from_jobs=lambda _jobs: [],
+                                 run=unittest.mock.Mock(return_value=([], {})))
+        self.run_scan({"acme": self.acme_rows()}, modules={"employer_discovery": discovered})
+        discovered.run.assert_not_called()
+
     def test_without_the_contract_modules_exact_urls_deduplicate_and_nothing_is_validated(self):
         details = {}
         jobs, coverage = self.run_scan({"acme": self.acme_rows(), "acme2": self.acme_rows()}, details=details)
@@ -541,6 +560,7 @@ class ScanHookTests(unittest.TestCase):
                          [("same posting URL", "Greenhouse: acme2")] * 2)
         self.assertEqual(details["validation"], {"available": False})
         self.assertEqual(details["registry"], {"entries": 0, "enabled": 0, "extra_sources": 0})
+        self.assertEqual(details["employer_discovery"], {"available": False})
         self.assertEqual(details["plan"]["origin"][:8], "defaults")
 
     def test_cross_source_identity_replaces_exact_url_deduplication(self):

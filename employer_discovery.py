@@ -308,7 +308,7 @@ def discover(names, entries, probe, *, budget=DEFAULT_BUDGET, now=None, cache=No
 
 
 def run(names, *, path=None, cache_path=None, budget=DEFAULT_BUDGET, dry_run=False, use_peers=False, now=None,
-        probe=None, log=print):
+        probe=None, log=print, max_seconds=None):
     """Load the registry and cache, discover, and (unless ``dry_run``) save both."""
     problems = []
     entries = employer_registry.load(path, problems)
@@ -326,7 +326,8 @@ def run(names, *, path=None, cache_path=None, budget=DEFAULT_BUDGET, dry_run=Fal
         for industry, members in PEERS.items():
             for member in members:
                 industries.setdefault(member, [industry])
-    new, stats = discover(names, entries, probe, budget=budget, now=now, cache=cache, industries=industries)
+    new, stats = discover(names, entries, probe, budget=budget, now=now, cache=cache, industries=industries,
+                          max_seconds=max_seconds)
     if not dry_run:
         if new:
             employer_registry.save_overlay(entries + new, path)

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import candidate_profile
 import discovery_metrics
+import job_alerts
 import job_fit
 import job_product
 import source_watermarks
@@ -26,6 +27,48 @@ def job(url="https://boards.greenhouse.io/example/jobs/123"):
 
 
 class ProductTests(unittest.TestCase):
+    def test_alert_coverage_is_never_misreported_as_direct_platform_search(self):
+        coverage = {}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, {"messages": {}}, {})
+        self.assertEqual(coverage[job_alerts.SOURCE]["status"], "not connected")
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "unavailable")
+        self.assertEqual(coverage[job_alerts.SOURCE]["source_type"], "email alert")
+
+        store = {"messages": {}, "last_scan": {"at": "2026-12-24T12:00:00+00:00",
+                                                "lookback": "14 days",
+                                                "truncated_queries": []}}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, store, {})
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "indirect")
+
+        failed = {"stages": [{"name": "gmail_alerts", "status": "failed", "detail": "offline"}]}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, store, failed)
+        self.assertEqual(coverage[job_alerts.SOURCE]["status"], "partial")
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "partial")
+        retried = {"stages": [{"name": "gmail_alerts", "status": "failed"},
+                              {"name": "gmail_alerts", "status": "succeeded"}]}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, store, retried)
+        self.assertEqual(coverage[job_alerts.SOURCE]["status"], "searched")
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "indirect")
+
+    def test_platform_rows_are_included_in_the_saved_report_shape(self):
+        report = {"jobs": [], "discovery": {"duplicates": {"examples": []}}}
+        with patch.object(job_product.platform_sources, "alert_watermarks", return_value={}), \
+             patch.object(job_product.platform_sources, "report", return_value=[{"id": "linkedin"}]) as make_report:
+            job_product.add_platform_coverage(report, {}, {}, [], Path("watermarks.sqlite3"))
+        self.assertEqual(report["platform_sources"], [{"id": "linkedin"}])
+        self.assertEqual(make_report.call_args.kwargs["alert_stores"][0]["_source_name"], job_alerts.SOURCE)
+
+    def test_platform_markdown_states_access_without_claiming_alerts_are_direct_search(self):
+        text = "\n".join(job_product.platform_lines([{
+            "name": "LinkedIn", "label": "Searched indirectly", "alerts_seen": 2, "jobs_seen": 1,
+            "direct": {"access": "unavailable", "detail": ""},
+            "direct_reason": "No permitted direct search is configured.",
+        }]))
+        self.assertIn("Searched indirectly", text)
+        self.assertIn("Direct access: unavailable", text)
+        self.assertIn("No permitted direct search is configured.", text)
+        self.assertNotIn("Searched directly", text)
+
     def test_only_confirmed_exact_requisition_is_skipped(self):
         jobs = [job(), job("https://boards.greenhouse.io/example/jobs/456")]
         candidates = {"candidates": [{"job_keys": ["greenhouse:example:456"]}],
