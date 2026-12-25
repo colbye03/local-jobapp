@@ -90,7 +90,7 @@ def eligible_locations(job):
         requirements = job.get("applicantLocationRequirements")
         serialized = json.dumps(requirements).lower() if requirements else ""
         if not serialized or any(term in serialized for term in ('"us"', '"usa"', "united states", "texas")):
-            matches.append("Remote (Texas eligibility requires verification)")
+            matches.append("Remote (state eligibility requires verification)")
     return list(dict.fromkeys(matches))
 
 

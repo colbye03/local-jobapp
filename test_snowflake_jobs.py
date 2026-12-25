@@ -29,7 +29,12 @@ class SnowflakeJobsTests(unittest.TestCase):
         job = {"jobLocation": {"address": {"addressLocality": "Arlington",
                                            "addressRegion": "VA", "addressCountry": "US"}}}
         self.assertEqual(snowflake_jobs.eligible_locations(job), [])
-        self.assertIn("requires verification", snowflake_jobs.eligible_locations({"jobLocationType": "TELECOMMUTE"})[0])
+        remote = snowflake_jobs.eligible_locations({
+            "jobLocationType": "TELECOMMUTE",
+            "applicantLocationRequirements": {"@type": "Country", "name": "United States"},
+        })[0]
+        self.assertEqual(remote, "Remote (state eligibility requires verification)")
+        self.assertNotIn("Texas", remote)
 
     def test_malformed_posting_is_reported_as_partial(self):
         url = "https://careers.snowflake.com/us/en/job/REQ123/Solutions-Architect"

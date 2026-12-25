@@ -112,6 +112,16 @@ class ValidationTests(unittest.TestCase):
         self.assertNotEqual(job_validation.screen(florida_only)["lane"], "shortlist")
         eligible_states = employer_job(location="Remote - US", description="Eligible states: TX, FL.")
         self.assertEqual(job_validation.location_check(eligible_states)["eligibility"], "verified_eligible")
+        snowflake = employer_job(
+            location="Remote (Texas eligibility requires verification)",
+            description="Location Requirement: Massachusetts, Rhode Island, Connecticut.",
+            plain_us_remote=True,
+            remote_region_conflict=True,
+        )
+        snowflake_location = job_validation.location_check(snowflake)
+        self.assertEqual(snowflake_location["eligibility"], "conflicting_evidence")
+        self.assertIn("Location Requirement", snowflake_location["evidence"])
+        self.assertNotEqual(job_validation.screen(snowflake)["lane"], "shortlist")
         dfw = employer_job(location="Plano, TX", description="We build hybrid cloud solutions.")
         self.assertEqual(job_validation.location_check(dfw)["arrangement"], "unspecified")
         nationwide = employer_job(location="Remote - US", plain_us_remote=True, remote_region_conflict=True)

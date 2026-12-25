@@ -30,6 +30,7 @@ _STATE_ABBR = "|".join(abbreviation for _, abbreviation in STATES)
 _STATE_TOKEN = re.compile(rf"(?i:\b(?:{_STATE_FULL})\b)|(?-i:\b(?:{_STATE_ABBR})\b)")
 _STATE_LIST = rf"(?:{_STATE_TOKEN.pattern})(?:\s*(?:,\s*(?:(?:and|or)\s+)?|/|;|and|or|&)\s*(?:{_STATE_TOKEN.pattern}))*"
 _STATE_RESTRICTIONS = (
+    re.compile(rf"\blocation requirements?\s*[:\-]\s*(?P<states>{_STATE_LIST})", re.I),
     re.compile(rf"\bonly\s+(?:available\s+)?(?:in|from|within|to)\s+(?P<states>{_STATE_LIST})", re.I),
     re.compile(rf"\b(?:remote(?:\s+work)?|employment|positions?|roles?)\s+(?:is|are)?\s*"
                rf"(?:only|limited|restricted)\s+(?:available\s+)?(?:to|in|from|within)\s+(?P<states>{_STATE_LIST})", re.I),
@@ -221,7 +222,7 @@ def _city_state_pair(text, cities, state):
 
 def location_check(job, profile=None):
     description = job.get("description", "")
-    location = job.get("location", "")
+    location = re.sub(r"\s*\(Texas eligibility requires verification\)", "", job.get("location", ""), flags=re.I)
     if not job.get("employer_posting"):
         return {"status": "unclear", "eligibility": "eligibility_unknown", "evidence": "",
                 "detail": "Employer location not independently checked."}
@@ -256,7 +257,10 @@ def location_check(job, profile=None):
     positive = bool(remote or nationwide or job.get("plain_us_remote") or allowed_home
                     or affirmative or local_parts)
     remote_claim = remote or nationwide or job.get("plain_us_remote") or workplace == "remote"
-    conflicting_evidence = explicit_exclusion or restricted_out or (no_remote if remote_claim else None)
+    region_conflict = ({"evidence": f"Structured remote locations conflict with {home_state}-specific evidence."}
+                       if remote_claim and job.get("remote_region_conflict") else None)
+    conflicting_evidence = explicit_exclusion or restricted_out or region_conflict or \
+        (no_remote if remote_claim else None)
     if conflicting_evidence:
         evidence = conflicting_evidence.group() if hasattr(conflicting_evidence, "group") \
             else conflicting_evidence["evidence"]
