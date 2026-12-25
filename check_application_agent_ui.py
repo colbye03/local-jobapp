@@ -139,6 +139,33 @@ def greenhouse_flow(browser, screenshot):
                              "Data protection consent", "multi-select", "Employer notice", "data retained 365 days"):
                 assert expected in listing, expected
             assert source.locator("details", has_text="Synthetic notice.").count() == 1
+            evidence = source.locator("details.agent-source-evidence")
+            published = client.get("/api/application-agent")[1]["question_sources"][0]
+            exact = {"job key": published["job_key"], "source URL": published["source"]["url"],
+                     "fetched_at": published["source"]["fetched_at"], "schema digest": published["schema_digest"],
+                     "response SHA-256": published["source"]["response_sha256"],
+                     "documentation": published["source"]["documentation"]}
+            assert evidence.count() == 1 and evidence.get_attribute("open") is None
+            assert not evidence.locator("dl").is_visible()
+            headline = source.locator("h3").inner_text() + " " + source.locator(".agent-source-status").inner_text()
+            for expected in ("Greenhouse questions: exampleco", "Read-only", "no candidate data sent",
+                             "posting 4012345", "fetched", "fields", "marked required", "need your explicit review"):
+                assert expected in headline, expected
+            for name, value in exact.items():
+                assert value not in headline and value not in listing, f"{name} must stay out of the first screen"
+            evidence.locator("summary").click()
+            assert evidence.locator("dl").is_visible()
+            evidence_text = evidence.text_content()
+            for name, value in exact.items():
+                assert value in evidence_text, f"{name} must be preserved exactly in the disclosure"
+            assert str(published["source"]["response_bytes"]) in evidence_text
+            # Notices, sensitive/legal questions and blockers are never folded into the technical disclosure.
+            for hidden in ("Employer notice", "Latitude", "Data protection consent", "Unsupported field type"):
+                assert hidden not in evidence_text, hidden
+            evidence.locator("summary").click()
+            assert not evidence.locator("dl").is_visible()
+            if screenshot:
+                source.screenshot(path=str(screenshot.with_name(screenshot.stem + "-source-card-desktop.png")))
             prepare = source.get_by_role("button", name="Prepare from this reviewed question set", exact=True)
             prepare.click()
             wait_message(page, "Review every fetched question")
@@ -183,6 +210,20 @@ def greenhouse_flow(browser, screenshot):
             assert not errors, errors
             page.set_viewport_size({"width": 390, "height": 900})
             assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            source = page.locator("#application-agent-sources [data-source-id]").first
+            source.scroll_into_view_if_needed()
+            summary = source.locator("details.agent-source-evidence > summary")
+            assert summary.bounding_box()["height"] >= 44, "evidence disclosure needs a touch-sized target"
+            card_box, first_box = source.bounding_box(), source.locator("ul > li").first.bounding_box()
+            assert first_box["y"] - card_box["y"] < 260, "the first question must start near the top of the card"
+            if screenshot:
+                source.screenshot(path=str(screenshot.with_name(screenshot.stem + "-source-card.png")))
+            summary.click()
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            assert source.locator(".agent-source-evidence dl").is_visible()
+            if screenshot:
+                source.screenshot(path=str(screenshot.with_name(screenshot.stem + "-source-evidence-open.png")))
+            summary.click()
             if screenshot:
                 page.screenshot(path=str(screenshot), full_page=True)
             context.close()

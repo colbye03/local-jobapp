@@ -23,6 +23,12 @@ STYLE = """
 #application-agent code{overflow-wrap:anywhere}
 #application-agent input:not([type=checkbox]),#application-agent textarea{max-width:100%;box-sizing:border-box}
 #application-agent .card{margin:16px 0}
+#application-agent .agent-source-status{margin:6px 0 10px}
+#application-agent .agent-source-evidence{margin:8px 0 12px}
+#application-agent .agent-source-evidence>summary,#application-agent li>details>summary{padding:12px 0;cursor:pointer}
+#application-agent .agent-source-evidence dl{margin:0;display:grid;gap:2px 0}
+#application-agent .agent-source-evidence dt{font-weight:600;margin-top:10px}
+#application-agent .agent-source-evidence dd{margin:0;overflow-wrap:anywhere}
 """
 ACTION_FIELDS = {
     "configure": {"mode", "policy"}, "emergency_stop": {"enabled"},
@@ -306,18 +312,39 @@ if (agentRoot) {
     const notice = q.source && q.source.notice ? '<details><summary>Employer notice</summary>' + agentEscape(q.source.notice) + '</details>' : '';
     return '<li><strong>' + agentEscape(q.label) + '</strong> (' + parts.map(agentEscape).join(', ') + ')' + options + unsupported + notice + '</li>';
   }
+  function agentTime(iso) {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString(undefined,
+      {year:'numeric', month:'short', day:'numeric', hour:'numeric', minute:'2-digit', timeZoneName:'short'});
+  }
+  function sourceEvidence(source) {
+    const meta = source.source;
+    const rows = [['Saved job key', source.job_key], ['Source URL', meta.url], ['Fetched at (exact)', meta.fetched_at],
+      ['Question schema digest', source.schema_digest], ['Response SHA-256', meta.response_sha256],
+      ['Response size', meta.response_bytes + ' bytes'], ['Evidence record', '#' + source.id],
+      ['Documentation', meta.documentation]];
+    return '<details class="agent-source-evidence"><summary>Source evidence &amp; audit</summary><dl>' +
+      rows.map(([name, value]) => '<dt>' + agentEscape(name) + '</dt><dd><code>' + agentEscape(value) + '</code></dd>').join('') +
+      '</dl></details>';
+  }
   function renderSources() {
-    document.getElementById('application-agent-sources').innerHTML = (agentState.question_sources || []).map(source => `
+    document.getElementById('application-agent-sources').innerHTML = (agentState.question_sources || []).map(source => {
+      const meta = source.source;
+      const required = source.questions.filter(q => q.required).length;
+      const review = source.questions.filter(q => q.kind !== 'ordinary' || q.unsupported).length;
+      return `
       <article class="card" data-source-id="${agentEscape(source.id)}">
-        <h3>${agentEscape(source.job_key)}</h3>
-        <p>Read-only Greenhouse question schema fetched ${agentEscape(source.source.fetched_at)} from <code>${agentEscape(source.source.url)}</code></p>
-        <p>${source.questions.length} fields - schema digest <code>${agentEscape(source.schema_digest)}</code> - response SHA-256 <code>${agentEscape(source.source.response_sha256)}</code></p>
-        ${source.source.ai_disclosure ? `<p><strong>Employer AI disclosure:</strong> ${agentEscape(source.source.ai_disclosure.text || 'Included without text.')}${source.source.ai_disclosure.opt_out_url ? ' (opt-out link: ' + agentEscape(source.source.ai_disclosure.opt_out_url) + ')' : ''} Review it yourself; Northstar does not opt in or out for you.</p>` : ''}
+        <h3>Greenhouse questions: ${agentEscape(meta.board_token)}</h3>
+        <p class="agent-source-status"><strong>Read-only</strong> - no candidate data sent - posting ${agentEscape(meta.job_id)} - fetched ${agentEscape(agentTime(meta.fetched_at))}<br>
+        ${source.questions.length} fields - ${required} marked required - ${review} need your explicit review</p>
+        ${sourceEvidence(source)}
+        ${meta.ai_disclosure ? `<p><strong>Employer AI disclosure:</strong> ${agentEscape(meta.ai_disclosure.text || 'Included without text.')}${meta.ai_disclosure.opt_out_url ? ' (opt-out link: ' + agentEscape(meta.ai_disclosure.opt_out_url) + ')' : ''} Review it yourself; Northstar does not opt in or out for you.</p>` : ''}
         <ul>${source.questions.map(questionSummary).join('')}</ul>
         <label>Review attestation <textarea class="agent-source-attestation" rows="2"></textarea></label>
         <label><input type="checkbox" class="agent-source-reviewed"> I reviewed every question above, including unsupported, sensitive, legal, consent, demographic and hidden fields</label>
         <button type="button" class="button" data-agent-source="prepare">Prepare from this reviewed question set</button>
-      </article>`).join('') || '<p>No employer question sets have been fetched.</p>';
+      </article>`;
+    }).join('') || '<p>No employer question sets have been fetched.</p>';
     document.querySelectorAll('#application-agent-sources [data-agent-source]').forEach(button => button.addEventListener('click', () => agentRun(async () => {
       const card = button.closest('[data-source-id]');
       const source = agentState.question_sources.find(item => String(item.id) === card.dataset.sourceId);

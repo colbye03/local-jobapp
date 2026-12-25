@@ -110,6 +110,12 @@ an employer-issued Job Board API key; it is **not implemented and never attempte
 * **Immutable provenance.** Each fetch is stored as append-only evidence
   (`questions_source:<job_key>`) with the source URL, fetch time, response SHA-256, and a canonical
   question-schema digest (volatile fields such as `updated_at` or the description do not change it).
+  The source card leads with a short summary (read-only status, posting, local fetch time, field, required
+  and needs-review counts); every exact technical value (saved job key, source URL, exact ISO fetch time,
+  schema digest, response SHA-256, response size, evidence record and documentation link) sits unchanged
+  in a native "Source evidence & audit" disclosure with a touch-sized summary. Employer notices, the AI
+  disclosure and every sensitive, legal, hidden, unsupported or unresolved question stay on the card, not
+  in that disclosure.
   Prior fetches are never rewritten.
 * **Approval binding.** Preparation consumes a stored set by `{id, digest}` (the client cannot supply
   "source" questions), requires it to be the newest fetch for that posting, less than 24 hours old and still
@@ -284,7 +290,10 @@ It exercises default assisted mode, candidate/template review, preparation, lega
 answer editing, bulk approval, a synthetic manual receipt and emergency stop, then a separate
 Greenhouse scenario (fake in-process question source): fetch, per-question review, unsupported/
 sensitive/hidden/consent pauses, prepare-from-reviewed-set, approval, schema-change invalidation,
-attested refresh to a new revision and 390px layout. It runs under the existing CSP with all non-local
+attested refresh to a new revision and 390px layout. At 390px it also checks that the source card's
+exact evidence is preserved in its closed-by-default disclosure, that the disclosure has a touch-sized
+target, that the first question starts near the top of the card and that nothing overflows horizontally.
+It runs under the existing CSP with all non-local
 requests blocked, closes its browser/server and cleans its isolated fixtures. Fake rendering, a fake
 question source and synthetic receipts do not validate real employer submission, real Greenhouse
 responses, authoritative candidate documents or autonomous operation.
