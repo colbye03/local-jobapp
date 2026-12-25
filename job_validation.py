@@ -115,12 +115,12 @@ REQUIRED_HEADING = re.compile(
     r"on day one we will expect you to have)\s*:?\s*$", re.I,
 )
 SOFT_QUALIFICATION_HEADING = re.compile(
-    r"^(?:you might be a good fit if you|"
+    r"^(?:you might be a good fit if you|as an ideal candidate, you will have|"
     r"this might be for you if you have some of the following)\s*:?\s*$", re.I,
 )
 NEXT_HEADING = re.compile(
     r"^(?:preferred(?: qualifications| requirements| skills| experience|$)|"
-    r"desired|desirable|nice to have|"
+    r"desired|desirable|nice to have|you may also have|"
     r"bonus points|about (?:us|the|our)|"
     r"salary|compensation|benefits|we offer|our commitment|equal opportunity|"
     r"this role (?:is|will)|how to apply|the pay range|job details|responsibilities|"

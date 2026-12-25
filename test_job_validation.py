@@ -81,6 +81,42 @@ def frozen_screen(company):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_ideal_candidate_minimums_survive_preferences_and_optional_section(self):
+        experience = (
+            "Ideally, 12+ years of related experience in a customer facing role, minimum 7 years "
+            "of pre-sales experience while navigating complex enterprise software sales cycles "
+            "with multiple stakeholders"
+        )
+        scripting = (
+            "Minimum of 3 years experience with modern scripting languages (e.g. Python, Node.js, SQL) "
+            "and/or popular programming languages (e.g. C/C++, Java, C#) in a professional capacity"
+        )
+        body = (
+            "<h3>As an ideal candidate, you will have:</h3>"
+            f"<ul><li>{experience}</li><li>{scripting}</li>"
+            "<li>Experience designing with scalable and highly available distributed systems "
+            "in the cloud and on-prem</li><li>The ability to travel up to 25%</li></ul>"
+            "<h3>You may also have:</h3>"
+            "<ul><li>A MongoDB Certification</li><li>A Cloud Provider Certification</li></ul>"
+        )
+        description = job_validation.posting_text(body)
+        result = job_validation.screen(employer_job(
+            company="MongoDB", title="Advisory Solutions Architect", source="Greenhouse: mongodb",
+            url="https://www.mongodb.com/careers/job/?gh_jid=8023912",
+            location="Singapore", description=description), profile=candidate_profile.defaults())
+        self.assertEqual(result["requirements"]["required"], [experience, scripting])
+        self.assertEqual(result["requirements"]["required_count"], 2)
+        self.assertIn("travel up to 25%", result["requirements"]["travel"])
+        self.assertFalse(result["requirements"]["travel_flag"])
+        self.assertEqual(result["location"]["eligibility"], "eligibility_unknown")
+        self.assertEqual(result["pay"]["status"], "unverified")
+        self.assertEqual(result["pay"]["other_components"], {})
+        self.assertEqual(result["lane"], "needs_review")
+        formal = job_validation.qualification_check(employer_job(description=
+            "Required Qualifications\n" + scripting + "\nYou may also have:\n"
+            "A MongoDB Certification\nA Cloud Provider Certification"))
+        self.assertEqual(formal["required"], [scripting])
+
     def test_perplexity_uppercase_qualifications_and_bonus_background(self):
         result = frozen_screen("Perplexity")
         self.assertEqual(result["requirements"]["required"], [
