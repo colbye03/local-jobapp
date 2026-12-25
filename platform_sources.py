@@ -21,7 +21,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import sys
-import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode
 
@@ -457,7 +456,7 @@ NOTICES = {
 }
 
 
-def report(coverage=None, *, alert_stores=None, jobs=None, duplicates=None, validation=None, connectors=None,
+def report(coverage=None, *, alert_stores=None, jobs=None, duplicates=None, connectors=None,
            connector_problems=None, watermarks=None, environ=None, now=None):
     """One row per platform (LinkedIn, Indeed, Google, Meta) in that order.
 

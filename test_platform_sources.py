@@ -1,5 +1,7 @@
+import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -7,7 +9,6 @@ import unittest
 import unittest.mock
 import urllib.error
 
-import alert_coverage
 import job_alerts
 import job_identity
 import job_search_agent
@@ -15,6 +16,7 @@ import platform_access
 import platform_sources
 import source_adapters
 import source_status
+import source_watermarks
 
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
 KEY = "LINKEDIN_FEED_KEY"
@@ -596,6 +598,24 @@ class IdentityRoundTripTests(unittest.TestCase):
         ]
         unique, records = job_identity.deduplicate(jobs)
         self.assertEqual((len(unique), len(records)), (3, 0))
+
+
+class WatermarkTests(unittest.TestCase):
+    def test_a_failed_alert_run_is_read_back_and_counts_against_the_state(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            db = Path(folder) / "northstar.sqlite3"
+            source_watermarks.begin(job_alerts.SOURCE, NOW, db=db)
+            source_watermarks.finish(job_alerts.SOURCE, "failure", error="Gmail unavailable",
+                                     now=NOW + timedelta(minutes=2), db=db)
+            marks = platform_sources.alert_watermarks(db)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(platform_sources.alert_watermarks(Path(folder) / "missing" / "x.sqlite3"), {})
+        self.assertEqual(marks[job_alerts.SOURCE]["last_status"], "failure")
+        self.assertNotIn(job_alerts.EMPLOYER_SOURCE, marks)
+        self.assertEqual(make_report([], watermarks=marks)["linkedin"]["access"], "failed")
+        stored = make_report([alert_store(linkedin_alerts())], watermarks=marks)["linkedin"]
+        self.assertEqual(stored["access"], "partial")
+        self.assertTrue(any("latest alert scan failed" in issue for issue in stored["issues"]))
 
 
 class ReportPrintingTests(unittest.TestCase):
