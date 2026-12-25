@@ -100,6 +100,12 @@ class RelevanceTests(unittest.TestCase):
         self.assertGreater(self.plan.relevance("Specialist", SPARSE, "Solutions Engineering").score, base)
         self.assertLess(self.plan.relevance("Specialist", SPARSE, "Legal").score, base + 1)
 
+    def test_triage_returns_the_keep_decision_with_the_relevance_record(self):
+        keep, relevance = self.plan.triage("Principal Data Architect", RICH)
+        self.assertTrue(keep)
+        self.assertEqual(keep, relevance.keep)
+        self.assertFalse(self.plan.triage("Office Manager", SPARSE)[0])
+
     def test_scores_are_bounded_and_deterministic(self):
         for title in ("", "x" * 5000, None):
             result = self.plan.relevance(title, RICH * 50, "Data")

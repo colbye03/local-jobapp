@@ -294,6 +294,11 @@ class SearchPlan:
         return Relevance(score=score, families=families, reasons=reasons, negative=token, strong=strong,
                          evidence={"skills": sorted(found), "role_cues": len(cues)})
 
+    def triage(self, title, text="", department=""):
+        """``(keep?, Relevance)``: kept when it scores enough or its description alone is strong evidence."""
+        relevance = self.relevance(title, text, department)
+        return relevance.keep, relevance
+
     def describe(self):
         return {"origin": self.origin, "query_budget": self.budget, "queries": self.query_terms(),
                 "skills": sorted(self.skills, key=lambda name: (-self.skills[name], name)),
