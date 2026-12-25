@@ -257,6 +257,9 @@ class ApplicationAgentTests(unittest.TestCase):
         second = {"company": "Example", "url": "https://example.test/apply?jobId=2"}
         self.assertEqual(agent.identity(first), agent.identity(tracked))
         self.assertNotEqual(agent.identity(first), agent.identity(second))
+        greenhouse = {"company": "Example", "url": "https://boards.greenhouse.io/example/jobs/123?utm_source=a"}
+        alias = {"company": "Example", "url": "https://job-boards.greenhouse.io/example/jobs/123?utm_source=b"}
+        self.assertEqual(agent.identity(greenhouse), agent.identity(alias))
 
     def test_relevant_edits_invalidate_old_approval_and_preserve_history(self):
         draft = self.f.prepare(questions=QUESTIONS + [{"id": "note", "label": "Additional note", "required": False}])
@@ -462,9 +465,22 @@ class ApplicationAgentTests(unittest.TestCase):
         alias["job_key"] = "other-source:example:1"
         lifecycle.track_job(self.f.db, alias)
         lifecycle.set_status(self.f.db, alias["job_key"], "Applied", actor="user", reason="Synthetic history", force=True)
-        draft = self.f.prepare()
         with self.assertRaisesRegex(agent.AgentError, "Another source"):
-            self.f.approve([draft])
+            self.f.prepare()
+
+    def test_rediscovered_url_and_source_changes_invalidate_approval_without_new_application_identity(self):
+        draft = self.f.prepare()
+        self.f.approve([draft])
+        changed = copy.deepcopy(self.f.job)
+        changed.update(url="https://new-employer.example.test/jobs/1?utm_source=changed", job_key="changed-source-key",
+                       source="Rediscovered ATS")
+        with self.assertRaisesRegex(agent.AgentError, "changed"):
+            self.f.dispatch(draft, manual=True, job=changed)
+        self.f.dispatch(draft, manual=True)
+        with self.assertRaisesRegex(agent.AgentError, "confirmed|dispatch"):
+            self.f.prepare(job=changed)
+        self.assertEqual(agent.identity(self.f.job), agent.identity(changed))
+        self.assertEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
 
     def test_application_history_survives_archive_and_agent_migration(self):
         lifecycle.track_job(self.f.db, self.f.job)

@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 
 import application_agent as agent
-import application_lifecycle as lifecycle
 import candidate_profile
 import job_fit
 import job_validation
@@ -51,8 +50,11 @@ def saved_jobs(latest, db=None, result_report=None, confirmed_keys=()):
 def verify_posting(db, job, data):
     if type(data.get("available")) is not bool or data.get("not_applied") is not True:
         raise agent.AgentError("Explicitly review posting availability and application history.")
-    if job.get("application_status") == "confirmed" or not lifecycle.can_apply(db, job["job_key"])[0]:
-        raise agent.AgentError("The posting already has a confirmed application.")
+    with agent.session(db) as connection:
+        duplicates = agent.duplicate_blockers(connection, agent.identity(job), job["job_key"])
+    if job.get("application_status") == "confirmed" or duplicates:
+        raise agent.AgentError("The posting already has a confirmed or uncertain application. "
+                               + " ".join(duplicates))
     body = {"job_digest": agent.digest(agent.job_binding(job)), "available": data["available"],
             "not_applied": True, "checked_at": northstar_db.now(),
             "evidence": agent.text(data.get("evidence"), "Employer posting verification evidence")}

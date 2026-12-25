@@ -22,6 +22,7 @@ from functools import wraps
 import logging
 
 import application_lifecycle as lifecycle
+import applied_jobs
 import candidate_profile
 import northstar_db
 import resume_engine
@@ -390,6 +391,9 @@ def identity(job):
     parsed = urlsplit(url)
     if not company or not url:
         raise AgentError("Verified employer and canonical posting identity are required.")
+    known_posting = applied_jobs.job_key(url)
+    if known_posting:
+        return digest({"employer": company, "posting": known_posting})
     # Preserve requisition query parameters; discard only known tracking parameters.
     query = urlencode(sorted((key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
                              if not key.lower().startswith("utm_") and key.lower() not in ("gclid", "fbclid")))
@@ -523,8 +527,9 @@ def prepare(db, job, profile, questions, *, directory=None, renderer=None, track
         raise AgentError(" ".join(blockers))
     with session(db) as connection:
         candidate, template = source_state(connection, track, directory)
-        if not lifecycle.can_apply(connection, job["job_key"])[0]:
-            raise AgentError("This requisition has already been applied to.")
+        duplicates = duplicate_blockers(connection, identity(job), job["job_key"])
+        if duplicates:
+            raise AgentError(" ".join(duplicates))
     result = resume_engine.generate(job, directory=directory, database=db, renderer=renderer, track=track)
     if result["status"] != "ready_for_review":
         raise AgentError("Tailored resume did not pass factual, format and page-count validation.")
@@ -534,6 +539,9 @@ def prepare(db, job, profile, questions, *, directory=None, renderer=None, track
         current_candidate, current_template = source_state(connection, track, directory)
         if (candidate, template) != (current_candidate, current_template):
             raise AgentError("Evidence changed during preparation; prepare again.")
+        duplicates = duplicate_blockers(connection, identity(job), job["job_key"])
+        if duplicates:
+            raise AgentError(" ".join(duplicates))
         audit_file = json.loads(Path(result["audit"]).read_text("utf-8"))
         if audit_file["master"]["sha256"] != template["master_sha256"]:
             raise AgentError("Generated resume used a different master.")
@@ -585,6 +593,18 @@ def confirmed_alias(connection, canonical_identity, job_key):
     return False
 
 
+def duplicate_blockers(connection, canonical_identity, job_key):
+    blockers = []
+    if not lifecycle.can_apply(connection, job_key)[0]:
+        blockers.append("This requisition already has an application in its lifecycle history.")
+    if confirmed_alias(connection, canonical_identity, job_key):
+        blockers.append("Another source has a confirmed application to this requisition.")
+    if connection.execute("SELECT 1 FROM application_agent_attempts WHERE identity=?",
+                          (canonical_identity,)).fetchone():
+        blockers.append("A dispatch already exists for this employer posting; reconcile it, never blindly retry.")
+    return blockers
+
+
 def draft_blockers(connection, draft, job, profile, directory):
     snapshot = draft["snapshot"]
     blockers = eligibility(job, profile)
@@ -606,12 +626,7 @@ def draft_blockers(connection, draft, job, profile, directory):
             blockers.append(f"Unresolved question: {question['label']}")
         if question["kind"] != "ordinary" and not answer:
             blockers.append(f"Explicit review needed for {question['kind']} question: {question['label']}")
-    if not lifecycle.can_apply(connection, draft["job_key"])[0]:
-        blockers.append("This requisition already has an application in its lifecycle history.")
-    if connection.execute("SELECT 1 FROM application_agent_attempts WHERE identity=?", (draft["identity"],)).fetchone():
-        blockers.append("A dispatch already exists for this employer posting; reconcile it, never blindly retry.")
-    if confirmed_alias(connection, draft["identity"], draft["job_key"]):
-        blockers.append("Another source has a confirmed application to this requisition.")
+    blockers.extend(duplicate_blockers(connection, draft["identity"], draft["job_key"]))
     return blockers
 
 
