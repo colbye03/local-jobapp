@@ -116,11 +116,15 @@ REQUIRED_HEADING = re.compile(
 NEXT_HEADING = re.compile(
     r"^(?:preferred|desired|nice to have|bonus points|about (?:us|the|our)|"
     r"salary|compensation|benefits|we offer|our commitment|equal opportunity|"
-    r"this role (?:is|will)|how to apply|the pay range|job details|responsibilities)\b", re.I,
+    r"this role (?:is|will)|how to apply|the pay range|job details|responsibilities|"
+    r"personal attributes|leveling)\b", re.I,
 )
+OPTIONAL_QUALIFICATION = re.compile(r"\b(?:preferred|nice to have|(?:a |strong |big )plus)\b", re.I)
+MANDATORY_QUALIFICATION = re.compile(r"\b(?:required|mandatory|must|minimum)\b", re.I)
+TRAVEL_PERCENTAGE = r"\d{1,3}(?:\.\d+)?(?:\s*%?\s*(?:[-–—]|to)\s*\d{1,3}(?:\.\d+)?)?\s*%"
 TRAVEL = re.compile(
-    r"\b(?:travel(?:\s+(?:is|required|of|approximately))*\s+(?:up to\s+)?\d{1,2}\s*%|"
-    r"(?:up to\s+)?\d{1,2}\s*%\s+(?:of (?:your |the )?time\s+)?travel)\b|"
+    rf"\b(?:travel(?:\s+(?:is|required|of|approximately))*\s*:?\s+(?:up to\s+)?{TRAVEL_PERCENTAGE}|"
+    rf"(?:up to\s+)?{TRAVEL_PERCENTAGE}\s+(?:of (?:your |the )?time\s+)?travel)(?!\w)|"
     r"\b(?:no travel (?:is )?required|no travel)\b", re.I,
 )
 OTHER_CHECKS = {
@@ -452,8 +456,8 @@ def base_pay_check(job, location, profile=None):
         label: clipped(description, match, 65)
         for label, pattern in {
             "OTE": r"\bon.target earnings\b|\bOTE\b", "Commission": r"\bcommission(?:able)?\b",
-            "Bonus": r"\b(?:annual |performance )?bonus\b",
-            "Equity": r"\b(?:restricted stock units|RSUs?|equity)\b",
+            "Bonus": r"\b(?:annual |performance )?bonus\b(?!\s*:\s*(?:experience|knowledge|familiarity))",
+            "Equity": r"\b(?:restricted stock units|RSUs?|equity(?!\s+in\s+the\s+workplace))\b",
             "Sign-on": r"\bsign[\s-]on (?:bonus|payment)",
             "Total compensation": r"\btotal compensation\b", "Hourly rate": r"\b(?:hourly rate|per hour)\b",
         }.items() if (match := re.search(pattern, description, re.I))
@@ -472,13 +476,15 @@ def qualification_check(job):
             continue
         if NEXT_HEADING.search(line):
             break
-        if len(line) >= 12:
+        if len(line) >= 12 and not (
+                OPTIONAL_QUALIFICATION.search(line) and not MANDATORY_QUALIFICATION.search(line)):
             requirements.append(line[:400])
-    travel = TRAVEL.search(description)
+    travel = list(TRAVEL.finditer(description))
     return {
         "required": requirements[:12], "required_count": len(requirements),
-        "travel": clipped(description, travel, 30) if travel else "",
-        "travel_flag": bool(travel and any(int(n) > 30 for n in re.findall(r"\b(\d+)\s*%", travel.group()))),
+        "travel": "; ".join(clipped(description, match, 30) for match in travel)[:500],
+        "travel_flag": any(float(n) > 30 for match in travel
+                           for n in re.findall(r"\d+(?:\.\d+)?", match.group())),
         **{label: clipped(description, match, 60) if (match := re.search(pattern, description, re.I)) else ""
            for label, pattern in OTHER_CHECKS.items()},
     }

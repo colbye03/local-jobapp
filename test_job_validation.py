@@ -24,6 +24,56 @@ def employer_job(**changes):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_optional_employer_qualification_is_not_a_requirement(self):
+        result = job_validation.qualification_check(employer_job(description=
+            "Minimum Qualifications\n"
+            "8+ years of experience in AI/ML\n"
+            "Experience with Classic Machine Learning (neural nets, training, tuning) is a strong plus\n"
+            "Knowledge of Data Engineering and SQL\n"
+            "Personal Attributes\n"
+            "Ownership: You take pride in your code\n"))
+        self.assertEqual(result["required"], [
+            "8+ years of experience in AI/ML", "Knowledge of Data Engineering and SQL"])
+        self.assertEqual(result["required_count"], 2)
+        mixed = job_validation.qualification_check(employer_job(description=
+            "Required Qualifications\n"
+            "Python is required; Java is preferred.\n"
+            "Experience with Python plus SQL.\n"
+            "Cloud experience is preferred.\n"
+            "Experience with SQL is a plus.\n"))
+        self.assertEqual(mixed["required"], [
+            "Python is required; Java is preferred.", "Experience with Python plus SQL."])
+
+    def test_travel_percentages_ranges_and_conflicting_statements(self):
+        for description, high_travel in (
+            ("This role may require travel up to 20\u201350% to attend customer meetings.", True),
+            ("Ability to travel up to 30% when needed", False),
+            ("Travel up to 50%.", True),
+            ("Travel required: 40%", True),
+            ("Up to 20% of your time travel.", False),
+            ("Travel approximately 20 to 50%.", True),
+            ("Travel up to 30.5%.", True),
+            ("No travel required. Customer engagements require travel up to 50%.", True),
+            ("No travel required.", False),
+        ):
+            with self.subTest(description=description):
+                result = job_validation.qualification_check(employer_job(description=description))
+                self.assertTrue(result["travel"])
+                self.assertEqual(result["travel_flag"], high_travel)
+        self.assertFalse(job_validation.qualification_check(employer_job(
+            description="Travel benefits include a 50% discount on hotels."))["travel_flag"])
+
+    def test_equal_opportunity_equity_and_bonus_skills_are_not_compensation(self):
+        result = job_validation.screen(employer_job(description=
+            "We are committed to inclusion, diversity, and equity in the workplace.\n"
+            "Bonus: experience deploying AI systems.\n"))["pay"]
+        self.assertNotIn("Equity", result["other_components"])
+        self.assertNotIn("Bonus", result["other_components"])
+        real = job_validation.screen(employer_job(description=
+            "Annual base salary: $190,000-$220,000. Annual bonus and equity eligible."))["pay"]
+        self.assertIn("Equity", real["other_components"])
+        self.assertIn("Bonus", real["other_components"])
+
     def test_validation_uses_saved_profile_and_rejects_invalid_profile(self):
         profile = candidate_profile.defaults()
         profile["compensation"]["target_base"] = 220000
