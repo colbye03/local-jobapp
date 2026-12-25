@@ -139,6 +139,36 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(job_product.prepare_report([job], {}, {}, {}, "start", "end", set(),
                                                         reviews=corrections)["counts"]["skip_confirmed_application"], 1)
 
+    def test_priority_ignores_the_employer_name(self):
+        def priority_of(company):
+            job = employer_job(company=company)
+            job["validation"] = job_validation.screen(job)
+            return job_validation.priority(job)
+
+        self.assertEqual(priority_of("Aardvark Data"), priority_of("Zebra Analytics"))
+
+    def test_priority_ranks_texas_remote_and_dfw_hybrid_ahead_of_other_locations_and_higher_pay_ahead(self):
+        def priority_of(**changes):
+            job = employer_job(**changes)
+            job["validation"] = job_validation.screen(job)
+            return job_validation.priority(job)
+
+        remote_texas = priority_of(location="Remote, Texas")
+        dfw_hybrid = priority_of(location="Dallas, Texas (Hybrid)")
+        onsite_dallas = priority_of(location="Dallas, Texas (On-site)")
+        other_state = priority_of(location="Seattle, Washington (Hybrid)")
+        self.assertLess(remote_texas, dfw_hybrid)
+        self.assertLess(dfw_hybrid, onsite_dallas)
+        self.assertLess(dfw_hybrid, other_state)
+        higher = priority_of(description="Annual base salary is $210,000 to $240,000 USD.\n"
+                                         "Minimum Qualifications\nExperience designing enterprise data pipelines.")
+        self.assertLess(higher, dfw_hybrid)
+        unknown = priority_of(description="Minimum Qualifications\nExperience designing enterprise data pipelines.")
+        self.assertEqual(job_validation.screen(employer_job(
+            description="Minimum Qualifications\nExperience designing enterprise data pipelines."))["lane"],
+            "needs_review")
+        self.assertGreater(unknown, dfw_hybrid)
+
 
 if __name__ == "__main__":
     unittest.main()
