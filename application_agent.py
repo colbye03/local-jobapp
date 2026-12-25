@@ -1,8 +1,10 @@
 """Local application preparation, exact-snapshot approvals and fail-closed dispatch.
 
-No network transport is installed. Employer adapters must be authorized, implement
+No submission transport is installed. Employer adapters must be authorized, implement
 fresh preflight and independent receipt verification, and be injected by trusted code.
 User-entered URLs and model output can never install a transport or enable autonomy.
+The only network read is ``greenhouse_questions``' documented anonymous question-schema GET for a
+known eligible saved posting; fetched schemas are stored as immutable evidence and bound to approvals.
 """
 
 from contextlib import contextmanager
@@ -24,11 +26,17 @@ import logging
 import application_lifecycle as lifecycle
 import applied_jobs
 import candidate_profile
+import greenhouse_questions
 import northstar_db
 import resume_engine
 import job_validation
 
 MODES = ("manual", "assisted", "autonomous")
+QUESTION_KEYS = {"id", "label", "required", "field", "kind", "options"}
+SOURCE_QUESTION_KEYS = QUESTION_KEYS | {"multiple", "any_of", "satisfied_by", "unsupported", "hidden", "source"}
+SOURCE_DETAIL_KEYS = {"group", "name", "type", "values", "unsupported_options", "compliance_type", "retention_days",
+                      "notice", "demographic_data_consent_applies", "unrecognised_keys"}
+MAX_OPTIONS = 500
 PUBLIC_JOB_FIELDS = ("job_key", "requisition_id", "url", "company", "title", "source",
                      "location", "description", "employer_posting", "posting_status")
 MAX_AGE = timedelta(hours=24)
@@ -104,7 +112,7 @@ def audited_operation(function):
         try:
             return function(db, *args, **kwargs)
         except AgentError as exc:
-            draft_id = args[0] if function.__name__ in ("edit", "dispatch") and args else None
+            draft_id = args[0] if function.__name__ in ("edit", "dispatch", "refresh_questions") and args else None
             if not isinstance(draft_id, str):
                 draft_id = None
             try:
@@ -318,16 +326,19 @@ def approve_template(db, track, *, directory=None, review_attestation):
 
 SENSITIVE = re.compile(
     r"\b(disabilit\w*|veteran|race|ethnic\w*|gender|sex|religio\w*|birth|medical|health|"
-    r"citizen\w*|visa|sponsor\w*|work authoriz\w*|criminal|convict\w*|social security|ssn)\b", re.I)
+    r"citizen\w*|visa|sponsor\w*|work authoriz\w*|authori[sz]ed to work|right to work|employment eligibility|"
+    r"security clearance|background check|drug (?:test|screen)\w*|lgbt\w*|transgender|pronouns?|marital|pregnan\w*|"
+    r"criminal|convict\w*|social security|ssn)\b", re.I)
 LEGAL = re.compile(r"\b(certif\w*|attest\w*|agree|consent|acknowledge|signature|terms|truth\w*|accurate)\b", re.I)
 
 
-def questions_schema(questions):
+def questions_schema(questions, *, trusted_source=False):
+    """Validate a question inventory. Only questions read by the trusted source adapter may carry source detail."""
     if not isinstance(questions, list) or len(questions) > 100:
         raise AgentError("Provide the complete supported application question list.")
     clean, seen = [], set()
     for item in questions:
-        if not isinstance(item, dict) or set(item) - {"id", "label", "required", "field", "kind", "options"}:
+        if not isinstance(item, dict) or set(item) - (SOURCE_QUESTION_KEYS if trusted_source else QUESTION_KEYS):
             raise AgentError("Invalid application question.")
         key = text(item.get("id"), "Question identifier", 100)
         if key in seen:
@@ -337,9 +348,14 @@ def questions_schema(questions):
         kind = item.get("kind", "ordinary")
         if kind not in ("ordinary", "sensitive", "legal"):
             raise AgentError("Unknown question kind.")
-        if LEGAL.search(label):
+        options = item.get("options", [])
+        if not isinstance(options, list) or len(options) > (MAX_OPTIONS if trusted_source else 100):
+            raise AgentError("Invalid question options.")
+        options = [text(option, "Answer option", 500) for option in options]
+        probe = " ".join([label] + options) if trusted_source else label
+        if LEGAL.search(probe):
             kind = "legal"
-        elif SENSITIVE.search(label):
+        elif SENSITIVE.search(probe):
             kind = "sensitive"
         required = item.get("required", True)
         if type(required) is not bool:
@@ -347,12 +363,71 @@ def questions_schema(questions):
         field = item.get("field", "")
         if not isinstance(field, str) or (field and not re.fullmatch(r"[a-z][a-z0-9_]{0,59}", field)):
             raise AgentError("Invalid candidate field mapping.")
-        options = item.get("options", [])
-        if not isinstance(options, list) or len(options) > 100:
-            raise AgentError("Invalid question options.")
-        clean.append({"id": key, "label": label, "kind": kind, "required": required, "field": field,
-                      "options": [text(option, "Answer option", 500) for option in options]})
+        question = {"id": key, "label": label, "kind": kind, "required": required, "field": field,
+                    "options": options}
+        if trusted_source:
+            question.update(source_question_detail(item))
+        clean.append(question)
     return clean
+
+
+def source_question_detail(item):
+    any_of, satisfied, unsupported = item.get("any_of", ""), item.get("satisfied_by", ""), item.get("unsupported", "")
+    source = item.get("source")
+    if type(item.get("multiple")) is not bool or type(item.get("hidden")) is not bool \
+            or not isinstance(any_of, str) or len(any_of) > 300 or satisfied not in ("", "resume_artifact") \
+            or not isinstance(unsupported, str) or len(unsupported) > 300 \
+            or not isinstance(source, dict) or set(source) - SOURCE_DETAIL_KEYS \
+            or source.get("group") not in greenhouse_questions.GROUPS \
+            or not isinstance(source.get("name"), str) or not isinstance(source.get("type"), str):
+        raise AgentError("Invalid employer question source detail.")
+    return {"multiple": item["multiple"], "any_of": any_of, "satisfied_by": satisfied,
+            "unsupported": unsupported, "hidden": item["hidden"], "source": copy.deepcopy(source)}
+
+
+def map_source_fields(questions, candidate):
+    """Bind only exact-name matches between plain ordinary source fields and explicitly verified candidate facts."""
+    mapped = []
+    for question in questions:
+        item = copy.deepcopy(question)
+        name = question["source"]["name"]
+        if (question["kind"] == "ordinary" and not question["unsupported"] and not question["hidden"]
+                and not question["options"] and question["source"]["type"] in ("input_text", "textarea")
+                and name in candidate["facts"] and re.fullmatch(r"[a-z][a-z0-9_]{0,59}", name)):
+            item["field"] = name
+        mapped.append(item)
+    return mapped
+
+
+def supplied_answer(question, fact, supplied):
+    shapes = ({"value", "evidence", "reviewed"}, {"declined", "evidence", "reviewed"})
+    if not isinstance(supplied, dict) or set(supplied) not in shapes:
+        raise AgentError("Each edited answer requires value, evidence and explicit review.")
+    declined = "declined" in supplied
+    value = None
+    if declined:
+        if supplied["declined"] is not True:
+            raise AgentError("Declined answers must be explicitly true.")
+        if question["required"] and not question.get("any_of"):
+            raise AgentError("A required question cannot be declined.")
+    elif question.get("multiple"):
+        value = supplied["value"]
+        if not isinstance(value, list) or not value or len(value) > MAX_OPTIONS:
+            raise AgentError("Provide the selected options for this multi-select question.")
+        value = [text(entry, "Answer option", 500) for entry in value]
+        if len(set(value)) != len(value):
+            raise AgentError("Multi-select options must be distinct.")
+    else:
+        value = text(supplied["value"], "Answer", 5000)
+    proof = text(supplied["evidence"], "Answer verification evidence")
+    reviewed = supplied["reviewed"]
+    if type(reviewed) is not bool:
+        raise AgentError("Answer reviewed must be a boolean.")
+    if declined:
+        return {"declined": True, "evidence": proof, "reviewed": reviewed}
+    if fact and value != fact["value"]:
+        raise AgentError("Answer conflicts with verified candidate information; resolve the candidate facts first.")
+    return {"value": value, "evidence": proof, "reviewed": reviewed}
 
 
 def answers_snapshot(questions, candidate, answers=None):
@@ -365,20 +440,13 @@ def answers_snapshot(questions, candidate, answers=None):
         supplied = answers.get(key)
         fact = candidate["facts"].get(field) if field else None
         if supplied is not None:
-            if not isinstance(supplied, dict) or set(supplied) != {"value", "evidence", "reviewed"}:
-                raise AgentError("Each edited answer requires value, evidence and explicit review.")
-            value = text(supplied["value"], "Answer", 5000)
-            proof = text(supplied["evidence"], "Answer verification evidence")
-            reviewed = supplied["reviewed"]
-            if type(reviewed) is not bool:
-                raise AgentError("Answer reviewed must be a boolean.")
-            if fact and value != fact["value"]:
-                raise AgentError("Answer conflicts with verified candidate information; resolve the candidate facts first.")
-            result[key] = {"value": value, "evidence": proof, "reviewed": reviewed}
-        elif fact and question["kind"] == "ordinary":
+            result[key] = supplied_answer(question, fact, supplied)
+        elif fact and question["kind"] == "ordinary" and not question.get("unsupported"):
             result[key] = {**fact, "reviewed": True}
-        if key in result and question["options"] and result[key]["value"] not in question["options"]:
-            raise AgentError("Answer is not a supported option.")
+        if key in result and "value" in result[key] and question["options"]:
+            chosen = result[key]["value"] if question.get("multiple") else [result[key]["value"]]
+            if not isinstance(chosen, list) or any(item not in question["options"] for item in chosen):
+                raise AgentError("Answer is not a supported option.")
     return result
 
 
@@ -501,6 +569,145 @@ def history(db=None, draft_id=None):
         return [{**dict(row), "body": json.loads(row["body"])} for row in rows]
 
 
+def source_kind(job_key):
+    return "questions_source:" + job_key
+
+
+def latest_sources(connection, limit=20):
+    rows = connection.execute(
+        "SELECT id,kind,body FROM application_agent_evidence WHERE substr(kind,1,17)='questions_source:' "
+        "AND id IN (SELECT MAX(id) FROM application_agent_evidence WHERE substr(kind,1,17)='questions_source:' "
+        "GROUP BY kind) ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [{"id": row["id"], "job_key": row["kind"][len("questions_source:"):], **json.loads(row["body"])}
+            for row in rows]
+
+
+def source_age_blocker(meta, at=None):
+    at = at or datetime.now(timezone.utc)
+    try:
+        fetched = datetime.fromisoformat(meta["fetched_at"])
+        fresh = fetched.tzinfo is not None and timedelta(0) <= at - fetched <= MAX_AGE
+    except (KeyError, ValueError, TypeError):
+        fresh = False
+    return None if fresh else "Employer application questions must be re-fetched within 24 hours."
+
+
+@audited_operation
+def fetch_questions(db, job, profile, *, fetcher=None, at=None):
+    """Read the employer's published question schema for one eligible saved posting and store it immutably.
+
+    Only a known saved record can name the board and posting; no candidate data is part of the request.
+    """
+    blockers = eligibility(job, profile, at=at)
+    if blockers:
+        raise AgentError("Question discovery requires an eligible current posting. " + " ".join(blockers))
+    try:
+        found = greenhouse_questions.discover(job, fetcher=fetcher, at=at)
+        questions = questions_schema(found["questions"], trusted_source=True)
+    except (greenhouse_questions.QuestionSourceError, AgentError) as exc:
+        code = getattr(exc, "code", "invalid_schema")
+        with session(db) as connection, transaction(connection):
+            audit(connection, "questions_source_failed", {"job_key": job["job_key"], "code": code,
+                                                         "reason": str(exc)})
+        raise AgentError(f"Employer question source unavailable ({code}): {exc}") from exc
+    schema_digest = digest(questions)
+    kind = source_kind(job["job_key"])
+    body = {"source": found["source"], "questions": questions, "schema_digest": schema_digest}
+    with session(db) as connection, transaction(connection):
+        previous = evidence(connection, kind)
+        evidence_id = add_evidence(connection, kind, body)
+        audit(connection, "questions_source_fetched", {
+            "job_key": job["job_key"], "evidence_id": evidence_id, "url": found["source"]["url"],
+            "fetched_at": found["source"]["fetched_at"], "schema_digest": schema_digest,
+            "previous_schema_digest": previous["schema_digest"] if previous else None,
+            "changed": bool(previous) and previous["schema_digest"] != schema_digest,
+            "question_count": len(questions),
+            "unsupported": [item["id"] for item in questions if item["unsupported"]],
+            "explicit_review": [item["id"] for item in questions if item["kind"] != "ordinary"]})
+    return {"id": evidence_id, "job_key": job["job_key"], **body}
+
+
+def load_question_source(connection, job, reference, *, at=None):
+    """Resolve a reviewed, stored source for this exact posting; stale, foreign or altered sources are refused."""
+    if not isinstance(reference, dict) or set(reference) != {"id", "digest"} or type(reference["id"]) is not int \
+            or not isinstance(reference["digest"], str):
+        raise AgentError("Review a fetched employer question set and identify its exact digest.")
+    row = connection.execute("SELECT id,kind,body FROM application_agent_evidence WHERE id=?",
+                             (reference["id"],)).fetchone()
+    if not row or row["kind"] != source_kind(job["job_key"]):
+        raise AgentError("The employer question set does not belong to this posting.")
+    body = json.loads(row["body"])
+    if digest(body["questions"]) != body["schema_digest"] or body["schema_digest"] != reference["digest"]:
+        raise AgentError("The reviewed employer question digest does not match the stored question set.")
+    latest = evidence(connection, row["kind"])
+    if latest["schema_digest"] != body["schema_digest"]:
+        raise AgentError("A newer, different employer question set was fetched; review it first.")
+    stale = source_age_blocker(body["source"], at)
+    if stale:
+        raise AgentError(stale)
+    try:
+        current = greenhouse_questions.source_reference(job)
+    except greenhouse_questions.QuestionSourceError as exc:
+        raise AgentError(str(exc)) from exc
+    if (current["board_token"], current["job_id"]) != (body["source"]["board_token"], body["source"]["job_id"]):
+        raise AgentError("The saved posting no longer maps to the reviewed employer question source.")
+    meta = {**body["source"], "evidence_id": row["id"], "schema_digest": body["schema_digest"]}
+    return {"id": row["id"], "schema_digest": body["schema_digest"], "meta": meta,
+            "questions": questions_schema(body["questions"], trusted_source=True)}
+
+
+def question_blockers(snapshot):
+    blockers, answers, groups = [], snapshot["answers"], {}
+    for question in snapshot["questions"]:
+        answer = answers.get(question["id"])
+        label, kind = question["label"], question["kind"]
+        explicit = kind != "ordinary" or bool(question.get("unsupported"))
+        if answer and not answer["reviewed"]:
+            blockers.append(f"Unresolved question: {label}")
+        group = question.get("any_of")
+        if group:
+            # The source treats aggregate fields (for example résumé file or text) as alternatives.
+            entry = groups.setdefault(group, {"label": label, "required": question["required"], "ok": False,
+                                              "touched": False, "explicit": False})
+            entry["ok"] |= bool(answer and answer["reviewed"] and not answer.get("declined")) \
+                or question.get("satisfied_by") == "resume_artifact"
+            entry["touched"] |= bool(answer and answer["reviewed"])
+            entry["explicit"] |= explicit
+        elif question.get("satisfied_by") != "resume_artifact":
+            if question["required"] and not answer:
+                blockers.append(f"Unresolved question: {label}")
+            if explicit and not answer:
+                blockers.append(f"Explicit review needed for {kind if kind != 'ordinary' else 'unsupported'} "
+                                f"question: {label}")
+    for entry in groups.values():
+        if entry["required"] and not entry["ok"]:
+            blockers.append(f"Unresolved question: {entry['label']} (provide at least one alternative)")
+        elif not entry["required"] and entry["explicit"] and not (entry["ok"] or entry["touched"]):
+            blockers.append(f"Explicit review needed for unsupported question: {entry['label']}")
+    return blockers
+
+
+def source_blockers(connection, draft, job):
+    source = draft["snapshot"].get("questions_source")
+    if not source:
+        return []
+    latest = evidence(connection, source_kind(draft["job_key"]))
+    blockers = []
+    if not latest or latest["schema_digest"] != source["schema_digest"]:
+        blockers.append("Employer application questions changed since review; refresh and review the new question set.")
+    if latest:
+        stale = source_age_blocker(latest["source"])
+        if stale:
+            blockers.append(stale)
+    try:
+        current = greenhouse_questions.source_reference(job)
+        if (current["board_token"], current["job_id"]) != (source["board_token"], source["job_id"]):
+            blockers.append("The posting no longer maps to the reviewed employer question source.")
+    except greenhouse_questions.QuestionSourceError as exc:
+        blockers.append(str(exc))
+    return blockers
+
+
 def write_version(connection, draft_id, revision, snapshot, resume):
     fingerprint = digest(snapshot)
     connection.execute("INSERT INTO application_agent_versions VALUES(?,?,?,?,?,?)",
@@ -514,22 +721,27 @@ def write_version(connection, draft_id, revision, snapshot, resume):
 
 @audited_operation
 def prepare(db, job, profile, questions, *, directory=None, renderer=None, track=None, method="manual",
-            questions_attestation=""):
+            questions_attestation="", questions_source=None):
     directory = Path(directory or resume_engine.RESUME_DIRECTORY)
     track = track or resume_engine.select_track(job, resume_engine.family_tracks_from_profile(profile))[0]
     if track not in resume_engine.TRACKS:
         raise AgentError("Unknown master track.")
     method = text(method, "Application method", 100)
-    questions = questions_schema(questions)
+    if questions_source is not None and questions is not None:
+        raise AgentError("Provide either a manual question inventory or a reviewed employer question set, not both.")
+    questions = questions_schema(questions) if questions_source is None else None
     inventory = text(questions_attestation, "Complete application form/question review attestation")
     blockers = eligibility(job, profile)
     if blockers:
         raise AgentError(" ".join(blockers))
     with session(db) as connection:
         candidate, template = source_state(connection, track, directory)
+        source = load_question_source(connection, job, questions_source) if questions_source is not None else None
         duplicates = duplicate_blockers(connection, identity(job), job["job_key"])
         if duplicates:
             raise AgentError(" ".join(duplicates))
+    if source is not None:
+        questions = map_source_fields(source["questions"], candidate)
     result = resume_engine.generate(job, directory=directory, database=db, renderer=renderer, track=track)
     if result["status"] != "ready_for_review":
         raise AgentError("Tailored resume did not pass factual, format and page-count validation.")
@@ -539,6 +751,9 @@ def prepare(db, job, profile, questions, *, directory=None, renderer=None, track
         current_candidate, current_template = source_state(connection, track, directory)
         if (candidate, template) != (current_candidate, current_template):
             raise AgentError("Evidence changed during preparation; prepare again.")
+        if source is not None and load_question_source(connection, job, questions_source)["schema_digest"] \
+                != source["schema_digest"]:
+            raise AgentError("Employer questions changed during preparation; review the new question set.")
         duplicates = duplicate_blockers(connection, identity(job), job["job_key"])
         if duplicates:
             raise AgentError(" ".join(duplicates))
@@ -556,6 +771,8 @@ def prepare(db, job, profile, questions, *, directory=None, renderer=None, track
                     "resume": {"version": result["version"], "track": track, "path": str(path),
                                "sha256": hashlib.sha256(resume).hexdigest(), "audit": audit_file},
                     "mode": settings(connection)["mode"]}
+        if source is not None:
+            snapshot["questions_source"] = source["meta"]
         return write_version(connection, draft_id, 1, snapshot, resume)
 
 
@@ -574,6 +791,46 @@ def edit(db, draft_id, expected_digest, answers):
                                  (draft_id, draft["revision"])).fetchone()
         result = write_version(connection, draft_id, draft["revision"] + 1, snapshot, row[0])
         audit(connection, "approval_invalidated", {"reason": "Answers edited."}, draft_id)
+        return result
+
+
+@audited_operation
+def refresh_questions(db, draft_id, expected_digest, reference, job, attestation):
+    """Adopt a newly reviewed employer question set as a new immutable revision, invalidating any approval.
+
+    Earlier revisions, approvals and audit entries are preserved. An explicit answer is carried over only when
+    its question is byte-for-byte unchanged; changed or new questions stay unresolved.
+    """
+    inventory = text(attestation, "Complete application form/question review attestation")
+    with session(db) as connection, transaction(connection):
+        draft = get_draft(connection, draft_id)
+        if draft["digest"] != expected_digest:
+            raise AgentError("The draft changed; reload before refreshing questions.")
+        if connection.execute("SELECT 1 FROM application_agent_attempts WHERE identity=?",
+                              (draft["identity"],)).fetchone():
+            raise AgentError("A dispatch exists; submitted or uncertain snapshots cannot be changed.")
+        snapshot = draft["snapshot"]
+        if not snapshot.get("questions_source"):
+            raise AgentError("Only drafts prepared from a reviewed employer question set can be refreshed.")
+        source = load_question_source(connection, job, reference)
+        old_digest = snapshot["questions_source"]["schema_digest"]
+        questions = map_source_fields(source["questions"], snapshot["candidate"])
+        previous = {item["id"]: item for item in snapshot["questions"]}
+        current = {item["id"]: item for item in questions}
+        carried = {key: answer for key, answer in snapshot["answers"].items()
+                   if key in current and previous.get(key) == current[key]}
+        snapshot.update(questions=questions, questions_source=source["meta"], questions_attestation=inventory,
+                        answers=answers_snapshot(questions, snapshot["candidate"], carried))
+        row = connection.execute("SELECT resume FROM application_agent_versions WHERE draft_id=? AND revision=?",
+                                 (draft_id, draft["revision"])).fetchone()
+        result = write_version(connection, draft_id, draft["revision"] + 1, snapshot, row[0])
+        audit(connection, "questions_refreshed", {
+            "from_schema_digest": old_digest, "to_schema_digest": source["schema_digest"],
+            "carried": sorted(carried), "new": sorted(set(current) - set(previous)),
+            "removed": sorted(set(previous) - set(current)),
+            "changed": sorted(key for key in set(current) & set(previous) if previous[key] != current[key])},
+            draft_id)
+        audit(connection, "approval_invalidated", {"reason": "Employer question set refreshed."}, draft_id)
         return result
 
 
@@ -620,12 +877,8 @@ def draft_blockers(connection, draft, job, profile, directory):
             blockers.append("Resume artifact changed or is unavailable; regenerate and review.")
     except (AgentError, OSError) as exc:
         blockers.append(str(exc))
-    for question in snapshot["questions"]:
-        answer = snapshot["answers"].get(question["id"])
-        if (question["required"] and not answer) or (answer and not answer["reviewed"]):
-            blockers.append(f"Unresolved question: {question['label']}")
-        if question["kind"] != "ordinary" and not answer:
-            blockers.append(f"Explicit review needed for {question['kind']} question: {question['label']}")
+    blockers.extend(question_blockers(snapshot))
+    blockers.extend(source_blockers(connection, draft, job))
     blockers.extend(duplicate_blockers(connection, draft["identity"], draft["job_key"]))
     return blockers
 
@@ -856,7 +1109,8 @@ def dispatch(db, draft_id, expected_digest, job, profile, *, directory=None, tra
                         set(PUBLIC_JOB_FIELDS) | {"application_posting"}):
                     raise AgentError("Invalid authorized transport preflight evidence.")
                 if digest(public_posting(fresh_public)) != digest(public_posting(job)) \
-                        or questions_schema(fresh_questions) != snapshot["questions"]:
+                        or questions_schema(fresh_questions, trusted_source="questions_source" in snapshot) \
+                        != snapshot["questions"]:
                     blockers.append("Employer evidence or application questions changed; prepare and review again.")
                 fresh_job = {**job, **fresh_public}
                 fresh_job["application_posting"] = fresh_public.get("application_posting", {})

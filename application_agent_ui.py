@@ -1,7 +1,8 @@
 """Application-agent HTTP contract and progressively enhanced, local review panel.
 
-All job and file paths come from trusted server state, never the request. This
-module makes no network calls and does not install submission adapters.
+All job and file paths come from trusted server state, never the request. The only network read is the
+documented read-only Greenhouse question schema for a known saved posting (see ``greenhouse_questions``);
+no submission adapter is installed.
 """
 
 import copy
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import application_agent as agent
 import candidate_profile
+import greenhouse_questions
 import job_fit
 import job_validation
 import northstar_db
@@ -26,16 +28,23 @@ ACTION_FIELDS = {
     "configure": {"mode", "policy"}, "emergency_stop": {"enabled"},
     "verify_candidate": {"facts", "attestation"}, "approve_template": {"track", "attestation"},
     "verify_posting": {"job_key", "available", "not_applied", "evidence"},
-    "prepare": {"job_key", "questions", "track", "attestation"},
+    "fetch_questions": {"job_key"},
+    "prepare": {"job_key", "questions", "track", "attestation", "source_id", "source_digest"},
+    "refresh_questions": {"id", "digest", "source_id", "source_digest", "attestation"},
     "edit": {"id", "digest", "answers"}, "approve": {"selections"},
     "confirm_manual": {"id", "digest", "confirmation"}, "submit": {"id", "digest"},
 }
 CAPABILITIES = {
     "preparation": True, "manual_confirmation": True,
-    "authorized_transports": [], "real_submission": False,
+    "question_discovery": {"greenhouse": {
+        "mode": "read_only", "sends_candidate_data": False, "documentation": greenhouse_questions.DOCUMENTATION,
+        "scope": "Eligible saved Greenhouse postings only; documented anonymous question schema read."}},
+    "authorized_transports": [], "real_submission": False, "live_form_completion": False,
     "form_completion": "Local verified-answer preparation only; no live employer form filling.",
     "autonomous_submission": False,
-    "limitation": "No real employer submission integration is installed. Use manual preparation. "
+    "limitation": "No real employer submission integration is installed. Greenhouse question discovery is "
+                  "read-only; submitting a Greenhouse application needs an employer-issued API key that Northstar "
+                  "does not hold. Use manual preparation. "
                   "CAPTCHA, sign-in and restricted methods must be completed by the user on the employer site.",
 }
 
@@ -99,14 +108,23 @@ def payload(db=None, *, latest=None, directory=None, profile_path=None, result_r
     with agent.session(db) as connection:
         candidate = agent.evidence(connection, "candidate")
         templates = {track: agent.evidence(connection, "template:" + track) for track in resume_engine.TRACKS}
+        sources = agent.latest_sources(connection)
+    newest = {source["job_key"]: source for source in sources}
+    for draft in drafts:
+        used, latest = draft["snapshot"].get("questions_source"), newest.get(draft["job_key"])
+        if used and latest and latest["schema_digest"] != used["schema_digest"] \
+                and draft["state"] in ("review", "approved"):
+            draft["source_update"] = {"id": latest["id"], "digest": latest["schema_digest"]}
     return {"settings": agent.settings(db), "capabilities": CAPABILITIES, "drafts": drafts,
             "report_available": report_available,
             "candidate_verified": bool(candidate),
             "approved_tracks": [track for track, entry in templates.items() if entry],
+            "question_sources": sources,
             "audit": agent.history(db)}
 
 
-def action(data, latest, db=None, *, directory=None, profile_path=None, confirmed_keys=(), result_report=None):
+def action(data, latest, db=None, *, directory=None, profile_path=None, confirmed_keys=(), result_report=None,
+           question_fetcher=None):
     if not isinstance(data, dict):
         raise agent.AgentError("Expected one application-agent action.")
     directory = Path(directory or resume_engine.RESUME_DIRECTORY)
@@ -131,7 +149,7 @@ def action(data, latest, db=None, *, directory=None, profile_path=None, confirme
         agent.edit(db, data.get("id"), data.get("digest"), data.get("answers"))
     elif name == "confirm_manual":
         agent.confirm_manual(db, data.get("id"), data.get("digest"), data.get("confirmation"))
-    elif name in ("verify_posting", "prepare", "approve", "submit"):
+    elif name in ("verify_posting", "fetch_questions", "prepare", "refresh_questions", "approve", "submit"):
         jobs = saved_jobs(latest, db, result_report, confirmed_keys)
         profile = candidate_profile.load(profile_path)
         if name == "approve":
@@ -148,22 +166,32 @@ def action(data, latest, db=None, *, directory=None, profile_path=None, confirme
             agent.approve(db, data.get("selections"), current, profile, directory=directory)
         else:
             key = data.get("job_key")
-            if name == "submit":
+            if name in ("submit", "refresh_questions"):
                 key = agent.get_draft(db, data.get("id"))["job_key"]
             if key not in jobs:
                 raise agent.AgentError("Select a posting from the current saved report.")
             if key in set(confirmed_keys):
                 raise agent.AgentError("This requisition is confirmed in the application ledger.")
-            if name in ("prepare", "submit") and (jobs[key].get("result_visibility", "active") != "active"
-                                                  or jobs[key].get("result_in_latest", True) is not True):
+            if name in ("prepare", "submit", "fetch_questions", "refresh_questions") and (
+                    jobs[key].get("result_visibility", "active") != "active"
+                    or jobs[key].get("result_in_latest", True) is not True):
                 raise agent.AgentError("Prepare/dispatch only active results from the current report; restore first.")
             if name == "verify_posting":
                 verify_posting(db, jobs[key], data)
             else:
                 job = current_job(db, jobs[key], profile, directory)
-                if name == "prepare":
+                reference = None
+                if name != "submit" and ("source_id" in data or "source_digest" in data):
+                    reference = {"id": data.get("source_id"), "digest": data.get("source_digest")}
+                if name == "fetch_questions":
+                    agent.fetch_questions(db, job, profile, fetcher=question_fetcher)
+                elif name == "prepare":
                     agent.prepare(db, job, profile, data.get("questions"), directory=directory,
-                                  track=data.get("track"), questions_attestation=data.get("attestation"))
+                                  track=data.get("track"), questions_attestation=data.get("attestation"),
+                                  questions_source=reference)
+                elif name == "refresh_questions":
+                    agent.refresh_questions(db, data.get("id"), data.get("digest"), reference, job,
+                                            data.get("attestation"))
                 else:
                     agent.dispatch(db, data.get("id"), data.get("digest"), job, profile, directory=directory,
                                    transport=None)
@@ -206,12 +234,24 @@ Review both documents, including every master claim. Importing a file alone does
 <option value="data-engineering">Data engineering</option><option value="applied-ai">Applied AI</option>
 </select></label><label>Master/template review attestation <textarea name="attestation" required rows="2"></textarea></label>
 <button class="button" type="submit">Approve exact master/template bytes</button></form></details>
-<details><summary>Prepare a saved posting</summary>
+<details><summary>Verify a saved posting</summary>
 <form id="application-agent-posting"><label>Saved job key <input name="job_key" required maxlength="300"></label>
 <label>Employer availability and history evidence <textarea name="evidence" required rows="2"></textarea></label>
 <label><input type="checkbox" name="available" required> I checked that the employer still accepts this posting</label>
 <label><input type="checkbox" name="not_applied" required> I checked my complete history and have not applied</label>
-<button class="button" type="submit">Record posting/history verification</button></form>
+<button class="button" type="submit">Record posting/history verification</button></form></details>
+<details><summary>Fetch official application questions (Greenhouse, read-only)</summary>
+<p>For an eligible, verified saved Greenhouse posting, Northstar reads the employer's published question list from
+Greenhouse's documented public Job Board API. The request names only the board and posting already in your saved
+result; no résumé, answers or personal information are sent, and nothing is submitted. Unsupported question types
+stay unresolved. Sensitive, legal, consent, demographic and hidden location questions always need your explicit
+answer (or an explicit decline when optional). Submitting to Greenhouse needs an employer API key that Northstar
+does not hold, so you complete the real application yourself on the employer site.</p>
+<form id="application-agent-fetch"><label>Saved job key <input name="job_key" required maxlength="300"></label>
+<button class="button" type="submit">Fetch question schema (read-only)</button></form>
+<div id="application-agent-sources"></div></details>
+<details><summary>Prepare a saved posting from a manual question inventory</summary>
+<p>Use this when the employer is not on Greenhouse or its questions could not be read.</p>
 <form id="application-agent-prepare"><label>Saved job key <input name="job_key" required maxlength="300"></label>
 <label>Complete employer question inventory (JSON)
 <textarea name="questions" required rows="6" spellcheck="false"
@@ -252,7 +292,42 @@ if (agentRoot) {
     try { await callback(); agentMessage.textContent = 'Local queue updated. No automatic submission occurred.'; }
     catch (error) { agentMessage.textContent = error.message; }
   }
+  function questionSummary(q) {
+    const parts = [q.required ? 'required' : 'optional', q.kind, q.source ? (q.source.type || 'unknown type') : 'manual'];
+    if (q.hidden) parts.push('hidden field');
+    if (q.multiple) parts.push('multi-select');
+    if (q.any_of) parts.push('at least one alternative');
+    if (q.satisfied_by) parts.push('satisfied by the reviewed résumé file');
+    if (q.source && q.source.unsupported_options) parts.push('free-form option(s) not supported locally');
+    if (q.source && q.source.retention_days !== undefined) parts.push('data retained ' + q.source.retention_days + ' days');
+    if (q.source && q.source.unrecognised_keys) parts.push('unrecognised requirement(s): ' + q.source.unrecognised_keys.join(', '));
+    const options = q.options.length ? ' [' + q.options.map(agentEscape).join(' | ') + ']' : '';
+    const unsupported = q.unsupported ? ' - <em>' + agentEscape(q.unsupported) + ' Unresolved until you answer or decline.</em>' : '';
+    const notice = q.source && q.source.notice ? '<details><summary>Employer notice</summary>' + agentEscape(q.source.notice) + '</details>' : '';
+    return '<li><strong>' + agentEscape(q.label) + '</strong> (' + parts.map(agentEscape).join(', ') + ')' + options + unsupported + notice + '</li>';
+  }
+  function renderSources() {
+    document.getElementById('application-agent-sources').innerHTML = (agentState.question_sources || []).map(source => `
+      <article class="card" data-source-id="${agentEscape(source.id)}">
+        <h3>${agentEscape(source.job_key)}</h3>
+        <p>Read-only Greenhouse question schema fetched ${agentEscape(source.source.fetched_at)} from <code>${agentEscape(source.source.url)}</code></p>
+        <p>${source.questions.length} fields - schema digest <code>${agentEscape(source.schema_digest)}</code> - response SHA-256 <code>${agentEscape(source.source.response_sha256)}</code></p>
+        ${source.source.ai_disclosure ? `<p><strong>Employer AI disclosure:</strong> ${agentEscape(source.source.ai_disclosure.text || 'Included without text.')}${source.source.ai_disclosure.opt_out_url ? ' (opt-out link: ' + agentEscape(source.source.ai_disclosure.opt_out_url) + ')' : ''} Review it yourself; Northstar does not opt in or out for you.</p>` : ''}
+        <ul>${source.questions.map(questionSummary).join('')}</ul>
+        <label>Review attestation <textarea class="agent-source-attestation" rows="2"></textarea></label>
+        <label><input type="checkbox" class="agent-source-reviewed"> I reviewed every question above, including unsupported, sensitive, legal, consent, demographic and hidden fields</label>
+        <button type="button" class="button" data-agent-source="prepare">Prepare from this reviewed question set</button>
+      </article>`).join('') || '<p>No employer question sets have been fetched.</p>';
+    document.querySelectorAll('#application-agent-sources [data-agent-source]').forEach(button => button.addEventListener('click', () => agentRun(async () => {
+      const card = button.closest('[data-source-id]');
+      const source = agentState.question_sources.find(item => String(item.id) === card.dataset.sourceId);
+      if (!card.querySelector('.agent-source-reviewed').checked) throw new Error('Review every fetched question first.');
+      await agentRequest({action:'prepare', job_key:source.job_key, source_id:source.id, source_digest:source.schema_digest,
+        attestation:card.querySelector('.agent-source-attestation').value});
+    })));
+  }
   function renderAgent() {
+    renderSources();
     document.getElementById('application-agent-mode').value = agentState.settings.mode;
     document.getElementById('application-agent-rules').elements.policy.value = JSON.stringify(agentState.settings.policy,null,2);
     document.getElementById('application-agent-stop').disabled = agentState.settings.emergency_stop;
@@ -271,9 +346,14 @@ if (agentRoot) {
         <p>Résumé v${s.resume.version} - SHA-256 <code>${agentEscape(s.resume.sha256)}</code>
         <a href="${download}" target="_blank" rel="noopener">Review Word résumé</a>
         <a href="${comparison}" target="_blank" rel="noopener">Compare with master</a></p>
+        ${s.questions_source ? `<p>Questions read from Greenhouse ${agentEscape(s.questions_source.fetched_at)} - schema digest <code>${agentEscape(s.questions_source.schema_digest)}</code></p>` : ''}
+        ${draft.source_update ? `<div class="notice"><p>The employer's question set changed after this draft was reviewed. Review the newer set under "Fetch official application questions", then adopt it as a new revision. This invalidates any approval.</p>
+          <label>Review attestation <textarea class="agent-refresh-attestation" rows="2"></textarea></label>
+          <button type="button" class="button" data-agent-action="refresh_questions"${disabled}>Adopt the newer reviewed question set</button></div>` : ''}
         <ul>${(draft.blockers||[]).map(item=>'<li>'+agentEscape(item)+'</li>').join('')}</ul>
         <details><summary>Review candidate, template, job evidence and exact answers</summary>
         <pre>${agentEscape(JSON.stringify(s,null,2))}</pre></details>
+        <p class="muted">To intentionally leave an optional question blank, answer it with {"declined":true,"evidence":"...","reviewed":true}. Required questions cannot be declined.</p>
         <label>Answers (JSON with value, evidence, reviewed) <textarea class="agent-answers" rows="8" spellcheck="false">${agentEscape(JSON.stringify(s.answers,null,2))}</textarea></label>
         <button type="button" class="button" data-agent-action="edit"${disabled}>Save edits (invalidates approval)</button>
         <label><input type="checkbox" class="agent-reviewed"> I reviewed this exact résumé, all answers and sensitive/legal questions</label>
@@ -298,6 +378,9 @@ if (agentRoot) {
         await agentRequest({action:'approve', selections:[{id:draft.id,digest:draft.digest}]});
       } else if (name === 'edit') {
         await agentRequest({action:'edit', id:draft.id, digest:draft.digest, answers:JSON.parse(card.querySelector('.agent-answers').value)});
+      } else if (name === 'refresh_questions') {
+        await agentRequest({action:'refresh_questions', id:draft.id, digest:draft.digest, source_id:draft.source_update.id,
+          source_digest:draft.source_update.digest, attestation:card.querySelector('.agent-refresh-attestation').value});
       } else {
         if (!card.querySelector('.agent-confirmation-reviewed').checked) throw new Error('Review the employer receipt and exact submitted snapshot first.');
         await agentRequest({action:'confirm_manual', id:draft.id, digest:draft.digest,
@@ -329,7 +412,7 @@ if (agentRoot) {
     if (!selections.length) throw new Error('Select reviewed snapshots first.');
     await agentRequest({action:'approve',selections});
   }));
-  for (const [id,name] of [['candidate','verify_candidate'],['template','approve_template'],['posting','verify_posting'],['prepare','prepare'],['rules','configure']]) {
+  for (const [id,name] of [['candidate','verify_candidate'],['template','approve_template'],['posting','verify_posting'],['fetch','fetch_questions'],['prepare','prepare'],['rules','configure']]) {
     document.getElementById('application-agent-'+id).addEventListener('submit', event => {
       event.preventDefault();
       agentRun(async()=> {

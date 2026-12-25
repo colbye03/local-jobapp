@@ -18,11 +18,13 @@ import application_lifecycle as lifecycle
 import applied_jobs
 import candidate_profile
 import dashboard_auth
+import greenhouse_questions
 import job_dashboard
 import job_product
 import job_validation
 import northstar_db
 import resume_engine
+from test_greenhouse_questions import EXPECTED_URL, FakeFetcher, greenhouse_response, text_field
 from test_northstar_panels import Client
 from test_resume_engine import ARCH, build_docx, two_pages
 
@@ -32,9 +34,22 @@ FACTS = {"name": {"value": "Pat Example", "evidence": "Approved synthetic candid
 QUESTIONS = [{"id": "name", "label": "Full name", "field": "name", "required": True},
              {"id": "email", "label": "Email", "field": "email", "required": True}]
 ATTESTATION = "Explicitly approved synthetic fixture only; not a real candidate or employer validation."
+GREENHOUSE_JOB = {"url": "https://boards.greenhouse.io/exampleco/jobs/4012345", "source": "Greenhouse: exampleco"}
+_NETWORK_GUARD = None
 
 
-def posting(number=1):
+def setUpModule():
+    global _NETWORK_GUARD
+    _NETWORK_GUARD = patch.object(greenhouse_questions, "fetch_over_https",
+                                  side_effect=AssertionError("Tests must never use the network."))
+    _NETWORK_GUARD.start()
+
+
+def tearDownModule():
+    _NETWORK_GUARD.stop()
+
+
+def posting(number=1, **overrides):
     return {"job_key": f"greenhouse:example:{number}", "requisition_id": str(number),
             "company": "Example", "title": "Principal Data Architect", "source": "Synthetic",
             "url": f"https://employer.example.test/jobs/{number}", "location": "Remote, Texas",
@@ -51,11 +66,12 @@ def posting(number=1):
                            "location": {"status": "verified", "arrangement": "remote"},
                            "pay": {"status": "meets", "low": 190000, "high": 210000}},
             "application_posting": {"available": True, "checked_at": northstar_db.now(),
-                                    "evidence": "Approved synthetic employer availability fixture"}}
+                                    "evidence": "Approved synthetic employer availability fixture"},
+            **overrides}
 
 
 class Fixture:
-    def __init__(self):
+    def __init__(self, **overrides):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.db = self.root / "northstar.sqlite3"
@@ -68,7 +84,7 @@ class Fixture:
         self.profile = candidate_profile.defaults()
         self.profile_path = self.root / "candidate-profile.json"
         self.profile_path.write_text(json.dumps(self.profile), encoding="utf-8")
-        self.job = posting()
+        self.job = posting(**overrides)
         self.job["validation"] = job_validation.screen(self.job)
         self.latest = self.root / "latest.json"
         self.report = job_product.prepare_report([copy.deepcopy(self.job)], {}, {}, {}, "start", "end", set())
@@ -89,6 +105,19 @@ class Fixture:
     def approve(self, drafts, jobs=None):
         return agent.approve(self.db, [{"id": draft["id"], "digest": draft["digest"]} for draft in drafts],
                              jobs or {self.job["job_key"]: self.job}, self.profile, directory=self.directory)
+
+    def fetch(self, fetcher=None, job=None):
+        return agent.fetch_questions(self.db, job or self.job, self.profile, fetcher=fetcher or FakeFetcher())
+
+    def prepare_from_source(self, source, job=None):
+        return agent.prepare(self.db, job or self.job, self.profile, None, directory=self.directory,
+                             renderer=two_pages, track="architecture", questions_attestation=ATTESTATION,
+                             questions_source={"id": source["id"], "digest": source["schema_digest"]})
+
+    def blockers(self, draft):
+        with agent.session(self.db) as connection:
+            return agent.draft_blockers(connection, agent.get_draft(connection, draft["id"]), self.job,
+                                        self.profile, self.directory)
 
     def dispatch(self, draft, transport=None, manual=False, job=None):
         kwargs = {"transport": transport}
@@ -684,6 +713,336 @@ class ApplicationAgentRouteTests(unittest.TestCase):
             response = client.connection.getresponse()
             self.assertEqual(response.status, 401)
             response.read()
+
+
+def explicit(value):
+    return {"value": value, "evidence": "Synthetic explicit user answer", "reviewed": True}
+
+
+DECLINE = {"declined": True, "evidence": "Synthetic explicit user decision", "reviewed": True}
+CONSENTS = ("requires_consent", "requires_processing_consent", "requires_retention_consent")
+
+
+def complete_answers(draft):
+    return {**draft["snapshot"]["answers"],
+            "questions:first_name": explicit("Pat"), "questions:last_name": explicit("Example"),
+            "questions:question_100": explicit("Synthetic reviewed motivation."),
+            "questions:question_101": explicit("Yes"), "questions:cover_letter": DECLINE,
+            "questions:question_103": DECLINE, "questions:question_104": DECLINE,
+            "location_questions:location": explicit("Remote, Texas"),
+            "location_questions:latitude": explicit("30.0"), "location_questions:longitude": explicit("-97.0"),
+            "compliance:gender": DECLINE, "demographic_questions:7": DECLINE,
+            **{f"data_compliance:gdpr:{name}": explicit("I consent") for name in CONSENTS}}
+
+
+class GreenhouseQuestionFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(**GREENHOUSE_JOB)
+        self.addCleanup(self.f.temp.cleanup)
+        self.f.verify()
+
+    def prepared(self, fetcher=None):
+        source = self.f.fetch(fetcher)
+        draft = self.f.prepare_from_source(source)
+        return source, agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
+
+    def test_discovery_reads_only_the_known_posting_and_stores_an_immutable_digest(self):
+        fetcher = FakeFetcher()
+        source = self.f.fetch(fetcher)
+        self.assertEqual(fetcher.urls, [EXPECTED_URL])
+        self.assertNotIn("Pat Example", EXPECTED_URL + json.dumps(source["source"]))
+        self.assertEqual(source["schema_digest"], agent.digest(source["questions"]))
+        with agent.session(self.f.db) as connection:
+            stored = agent.evidence(connection, "questions_source:" + self.f.job["job_key"])
+            self.assertEqual(stored["schema_digest"], source["schema_digest"])
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+                connection.execute("UPDATE application_agent_evidence SET body='{}' WHERE id=?", (source["id"],))
+        events = [item for item in agent.history(self.f.db) if item["event"] == "questions_source_fetched"]
+        self.assertEqual(events[0]["body"]["url"], EXPECTED_URL)
+        self.assertEqual(events[0]["body"]["schema_digest"], source["schema_digest"])
+        # Volatile response fields do not change the canonical question schema digest.
+        volatile = FakeFetcher(greenhouse_response(updated_at="2027-01-01T00:00:00Z", content="Revised text."))
+        self.assertEqual(self.f.fetch(volatile)["schema_digest"], source["schema_digest"])
+
+    def test_every_unresolved_sensitive_legal_hidden_and_unsupported_question_pauses_approval(self):
+        draft = self.f.prepare_from_source(self.f.fetch())
+        blockers = " | ".join(agent.question_blockers(draft["snapshot"]))
+        for expected in ("Unresolved question: First Name", "Unresolved question: Last Name",
+                         "sensitive question: Are you legally authorized", "sensitive question: Latitude",
+                         "sensitive question: Longitude", "legal question: Data protection consent",
+                         "legal question: Consent to retention", "unsupported question: Cover Letter",
+                         "unsupported question: Upload a portfolio", "unsupported question: Available start date",
+                         "sensitive question: Gender", "sensitive question: Favorite color"):
+            self.assertIn(expected, blockers)
+        self.assertNotIn("Resume", blockers)
+        self.assertNotIn("Email", blockers)
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved question"):
+            self.f.approve([draft])
+        edited = agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
+        self.assertEqual(agent.question_blockers(edited["snapshot"]), [])
+        self.assertEqual(self.f.approve([edited])[0]["state"], "approved")
+        meta = edited["snapshot"]["questions_source"]
+        self.assertEqual((meta["url"], meta["board_token"], meta["job_id"]), (EXPECTED_URL, "exampleco", "4012345"))
+
+    def test_only_exact_verified_fact_names_prefill_and_nothing_sensitive_is_inferred(self):
+        draft = self.f.prepare_from_source(self.f.fetch())
+        answers = draft["snapshot"]["answers"]
+        self.assertEqual(set(answers), {"questions:email"})
+        self.assertEqual(answers["questions:email"]["value"], "pat@example.test")
+        mapped = {item["id"]: item["field"] for item in draft["snapshot"]["questions"] if item["field"]}
+        self.assertEqual(mapped, {"questions:email": "email"})
+
+    def test_resume_file_or_text_is_one_alternative_not_two_requirements(self):
+        response = greenhouse_response(questions=[
+            text_field("Email", "email"),
+            {"required": True, "label": "Resume", "fields": [{"name": "resume", "type": "input_file"},
+                                                               {"name": "resume_text", "type": "textarea"}]},
+            {"required": True, "label": "Cover Letter", "fields": [
+                {"name": "cover_letter", "type": "input_file"}, {"name": "cover_letter_text", "type": "textarea"}]}],
+            location_questions=None, compliance=None, demographic_questions=None, data_compliance=None)
+        draft = self.f.prepare_from_source(self.f.fetch(FakeFetcher(response)))
+        blockers = agent.question_blockers(draft["snapshot"])
+        self.assertEqual(blockers, ["Unresolved question: Cover Letter (provide at least one alternative)"])
+        declined = agent.edit(self.f.db, draft["id"], draft["digest"], {
+            **draft["snapshot"]["answers"], "questions:cover_letter_text": DECLINE})
+        self.assertEqual(len(agent.question_blockers(declined["snapshot"])), 1)
+        answered = agent.edit(self.f.db, declined["id"], declined["digest"], {
+            **declined["snapshot"]["answers"], "questions:cover_letter_text": explicit("Synthetic letter text.")})
+        self.assertEqual(agent.question_blockers(answered["snapshot"]), [])
+        self.assertEqual(self.f.approve([answered])[0]["state"], "approved")
+
+    def test_option_validation_multi_select_and_decline_rules(self):
+        draft = self.f.prepare_from_source(self.f.fetch())
+        base = draft["snapshot"]["answers"]
+
+        def attempt(key, answer, pattern):
+            with self.assertRaisesRegex(agent.AgentError, pattern):
+                agent.edit(self.f.db, draft["id"], draft["digest"], {**base, key: answer})
+        attempt("questions:question_101", explicit("Maybe"), "supported option")
+        attempt("questions:question_102", explicit("Azure"), "multi-select")
+        attempt("questions:question_102", explicit(["Azure", "Azure"]), "distinct")
+        attempt("questions:question_102", explicit(["Azure", "Oracle"]), "supported option")
+        attempt("demographic_questions:7", explicit(["Prefer to type my own"]), "supported option")
+        attempt("questions:question_100", DECLINE, "cannot be declined")
+        attempt("questions:email", explicit("different@example.test"), "conflicts")
+        attempt("questions:question_104", {**DECLINE, "declined": False}, "explicitly true")
+        ok = agent.edit(self.f.db, draft["id"], draft["digest"], {
+            **base, "questions:question_102": explicit(["Azure", "Fabric"])})
+        self.assertEqual(ok["snapshot"]["answers"]["questions:question_102"]["value"], ["Azure", "Fabric"])
+
+    def test_changed_employer_questions_invalidate_approval_and_new_revision_preserves_history(self):
+        fetcher = FakeFetcher()
+        source, edited = self.prepared(fetcher)
+        approved = self.f.approve([edited])[0]
+        again = self.f.fetch(fetcher)
+        self.assertEqual((again["schema_digest"], again["id"] > source["id"]), (source["schema_digest"], True))
+        self.assertEqual(self.f.blockers(approved), [])
+        fetcher.response["questions"].append(text_field("Security clearance level", "question_200"))
+        changed = self.f.fetch(fetcher)
+        self.assertNotEqual(changed["schema_digest"], source["schema_digest"])
+        self.assertIn("Employer application questions changed", " ".join(self.f.blockers(approved)))
+        with self.assertRaisesRegex(agent.AgentError, "questions changed"):
+            self.f.approve([approved])
+        with self.assertRaisesRegex(agent.AgentError, "newer, different"):
+            self.f.prepare_from_source(source)
+        refreshed = agent.refresh_questions(
+            self.f.db, approved["id"], approved["digest"],
+            {"id": changed["id"], "digest": changed["schema_digest"]}, self.f.job, ATTESTATION)
+        self.assertEqual((refreshed["revision"], refreshed["state"]), (approved["revision"] + 1, "review"))
+        self.assertNotEqual(refreshed["digest"], approved["digest"])
+        answers = refreshed["snapshot"]["answers"]
+        self.assertEqual(answers["questions:first_name"], edited["snapshot"]["answers"]["questions:first_name"])
+        self.assertNotIn("questions:question_200", answers)
+        self.assertIn("sensitive question: Security clearance level",
+                      " ".join(agent.question_blockers(refreshed["snapshot"])))
+        with self.assertRaisesRegex(agent.AgentError, "Stale approval"):
+            self.f.approve([approved])
+        with agent.session(self.f.db) as connection:
+            revisions = [row[0] for row in connection.execute(
+                "SELECT revision FROM application_agent_versions WHERE draft_id=? ORDER BY revision",
+                (approved["id"],))]
+            approvals = connection.execute("SELECT revision,digest FROM application_agent_approvals "
+                                           "WHERE draft_id=?", (approved["id"],)).fetchall()
+        self.assertEqual(revisions, [1, 2, 3])
+        self.assertEqual([(row[0], row[1]) for row in approvals], [(2, approved["digest"])])
+        events = [item["event"] for item in agent.history(self.f.db, approved["id"])]
+        self.assertIn("questions_refreshed", events)
+        self.assertIn("approval_invalidated", events)
+        reviewed = agent.edit(self.f.db, refreshed["id"], refreshed["digest"], {
+            **answers, "questions:question_200": explicit("Synthetic clearance answer")})
+        self.assertEqual(self.f.approve([reviewed])[0]["state"], "approved")
+
+    def test_editing_a_source_draft_still_invalidates_its_approval(self):
+        _, edited = self.prepared()
+        approved = self.f.approve([edited])[0]
+        revised = agent.edit(self.f.db, approved["id"], approved["digest"], {
+            **approved["snapshot"]["answers"], "questions:question_100": explicit("Changed reviewed text.")})
+        self.assertEqual(revised["state"], "review")
+        with self.assertRaisesRegex(agent.AgentError, "Stale approval"):
+            self.f.approve([approved])
+
+    def test_failures_and_mismatches_are_audited_and_store_no_question_set(self):
+        for fetcher, code in ((FakeFetcher(status=404), "http_error"), (FakeFetcher(error=TimeoutError()), "timeout"),
+                              (FakeFetcher(body=b"not json"), "invalid_json"),
+                              (FakeFetcher(greenhouse_response(id=1)), "identity_mismatch"),
+                              (FakeFetcher(greenhouse_response(questions=[{"label": "x"}])), "invalid_schema")):
+            with self.subTest(code=code), self.assertRaisesRegex(agent.AgentError, code):
+                self.f.fetch(fetcher)
+        with agent.session(self.f.db) as connection:
+            self.assertIsNone(agent.evidence(connection, "questions_source:" + self.f.job["job_key"]))
+        failures = [item["body"]["code"] for item in agent.history(self.f.db)
+                    if item["event"] == "questions_source_failed"]
+        self.assertEqual(failures, ["http_error", "timeout", "invalid_json", "identity_mismatch", "invalid_schema"])
+
+    def test_ineligible_or_non_greenhouse_postings_never_cause_a_request(self):
+        fetcher = FakeFetcher()
+        stale = {**self.f.job, "application_posting": {**self.f.job["application_posting"], "checked_at": (
+            datetime.now(timezone.utc) - timedelta(days=2)).isoformat()}}
+        with self.assertRaisesRegex(agent.AgentError, "eligible current posting"):
+            agent.fetch_questions(self.f.db, stale, self.f.profile, fetcher=fetcher)
+        other = {**self.f.job, "url": "https://employer.example.test/jobs/9", "source": "Synthetic"}
+        with self.assertRaisesRegex(agent.AgentError, "unsupported_source"):
+            agent.fetch_questions(self.f.db, other, self.f.profile, fetcher=fetcher)
+        self.assertEqual(fetcher.urls, [])
+
+    def test_foreign_tampered_stale_or_mixed_question_sources_are_refused(self):
+        source = self.f.fetch()
+        reference = {"id": source["id"], "digest": source["schema_digest"]}
+
+        def prepare(**changes):
+            arguments = {"questions": None, "questions_source": reference, **changes}
+            return agent.prepare(self.f.db, self.f.job, self.f.profile, arguments.pop("questions"),
+                                 directory=self.f.directory, renderer=two_pages, track="architecture",
+                                 questions_attestation=ATTESTATION, **arguments)
+        with self.assertRaisesRegex(agent.AgentError, "digest does not match"):
+            prepare(questions_source={**reference, "digest": "0" * 64})
+        with self.assertRaisesRegex(agent.AgentError, "not both"):
+            prepare(questions=QUESTIONS)
+        with self.assertRaisesRegex(agent.AgentError, "identify its exact digest"):
+            prepare(questions_source={"id": "1", "digest": reference["digest"]})
+        with agent.session(self.f.db) as connection:
+            with self.assertRaisesRegex(agent.AgentError, "does not belong"):
+                agent.load_question_source(connection, {**self.f.job, "job_key": "other"}, reference)
+            candidate_id = agent.evidence(connection, "candidate")["id"]
+            with self.assertRaisesRegex(agent.AgentError, "does not belong"):
+                agent.load_question_source(connection, self.f.job, {"id": candidate_id, "digest": reference["digest"]})
+            with self.assertRaisesRegex(agent.AgentError, "re-fetched within 24 hours"):
+                agent.load_question_source(connection, self.f.job, reference,
+                                           at=datetime.now(timezone.utc) + timedelta(hours=25))
+            moved = {**self.f.job, "url": "https://boards.greenhouse.io/otherco/jobs/4012345",
+                     "source": "Greenhouse: otherco"}
+            with self.assertRaisesRegex(agent.AgentError, "no longer maps"):
+                agent.load_question_source(connection, moved, reference)
+        self.assertIsNotNone(agent.source_age_blocker(source["source"], datetime.now(timezone.utc) + timedelta(days=2)))
+        self.assertIsNone(agent.source_age_blocker(source["source"]))
+
+    def test_discovery_adds_no_transport_and_no_dispatch_capability(self):
+        _, edited = self.prepared()
+        approved = self.f.approve([edited])[0]
+        with self.assertRaisesRegex(agent.AgentError, "No authorized employer transport"):
+            self.f.dispatch(approved)
+        self.assertFalse(ui.CAPABILITIES["real_submission"])
+        self.assertFalse(ui.CAPABILITIES["live_form_completion"])
+        self.assertEqual(ui.CAPABILITIES["authorized_transports"], [])
+        self.assertEqual(ui.CAPABILITIES["question_discovery"]["greenhouse"]["mode"], "read_only")
+        self.assertFalse(ui.CAPABILITIES["question_discovery"]["greenhouse"]["sends_candidate_data"])
+        with agent.session(self.f.db) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM application_agent_attempts").fetchone()[0], 0)
+
+    def test_authorized_transport_must_return_the_same_source_questions(self):
+        transport = SyntheticTransport()
+        source = self.f.fetch()
+        draft = agent.prepare(self.f.db, self.f.job, self.f.profile, None, directory=self.f.directory,
+                              renderer=two_pages, track="architecture", method=transport.name,
+                              questions_attestation=ATTESTATION,
+                              questions_source={"id": source["id"], "digest": source["schema_digest"]})
+        edited = agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
+        approved = self.f.approve([edited])[0]
+        result = self.f.dispatch(approved, transport)
+        self.assertEqual(result["state"], "confirmed")
+        self.assertEqual(transport.preflight_calls[0][1], approved["snapshot"]["questions"])
+
+
+class GreenhouseRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(**GREENHOUSE_JOB)
+        self.addCleanup(self.f.temp.cleanup)
+        renderer = patch.object(resume_engine, "default_renderer", side_effect=two_pages)
+        renderer.start()
+        self.addCleanup(renderer.stop)
+        self.f.verify()
+        self.fetcher = FakeFetcher()
+
+    def act(self, data, **kwargs):
+        return ui.action(data, self.f.latest, self.f.db, directory=self.f.directory,
+                         profile_path=self.f.profile_path, question_fetcher=self.fetcher, **kwargs)
+
+    def verify_posting(self):
+        self.act({"action": "verify_posting", "job_key": self.f.job["job_key"], "available": True,
+                  "not_applied": True, "evidence": ATTESTATION})
+
+    def test_fetch_prepare_and_refresh_actions_use_only_saved_identity_and_report_capabilities(self):
+        self.verify_posting()
+        key = self.f.job["job_key"]
+        for extra in ({"url": "https://evil.example.test/"}, {"board_token": "other"}, {"job_id": "1"}):
+            with self.assertRaisesRegex(agent.AgentError, "Unsupported application action or fields"):
+                self.act({"action": "fetch_questions", "job_key": key, **extra})
+        with self.assertRaisesRegex(agent.AgentError, "current saved report"):
+            self.act({"action": "fetch_questions", "job_key": "https://boards.greenhouse.io/other/jobs/1"})
+        self.assertEqual(self.fetcher.urls, [])
+        body = self.act({"action": "fetch_questions", "job_key": key})
+        self.assertEqual(self.fetcher.urls, [EXPECTED_URL])
+        source = body["question_sources"][0]
+        self.assertEqual(source["job_key"], key)
+        self.assertEqual(body["capabilities"]["question_discovery"]["greenhouse"]["mode"], "read_only")
+        self.assertFalse(body["capabilities"]["real_submission"])
+        reference = {"source_id": source["id"], "source_digest": source["schema_digest"]}
+        with self.assertRaisesRegex(agent.AgentError, "not both"):
+            self.act({"action": "prepare", "job_key": key, "attestation": ATTESTATION, "questions": QUESTIONS,
+                      **reference})
+        body = self.act({"action": "prepare", "job_key": key, "attestation": ATTESTATION, **reference})
+        draft = body["drafts"][0]
+        self.assertEqual(draft["snapshot"]["questions_source"]["schema_digest"], source["schema_digest"])
+        self.assertTrue(draft["blockers"])
+        self.assertNotIn("source_update", draft)
+        self.fetcher.response["questions"].append(text_field("Extra question", "question_300"))
+        body = self.act({"action": "fetch_questions", "job_key": key})
+        update = body["drafts"][0]["source_update"]
+        body = self.act({"action": "refresh_questions", "id": draft["id"], "digest": draft["digest"],
+                         "source_id": update["id"], "source_digest": update["digest"], "attestation": ATTESTATION})
+        self.assertEqual(body["drafts"][0]["revision"], 2)
+        self.assertNotIn("source_update", body["drafts"][0])
+
+    def test_inactive_results_cannot_fetch_or_refresh_questions(self):
+        self.verify_posting()
+
+        def inactive(report, db, confirmed_keys=()):
+            result = copy.deepcopy(report)
+            result["jobs"][0]["result_visibility"] = "dismissed"
+            return result
+        with self.assertRaisesRegex(agent.AgentError, "active"):
+            self.act({"action": "fetch_questions", "job_key": self.f.job["job_key"]}, result_report=inactive)
+        self.assertEqual(self.fetcher.urls, [])
+
+    def test_http_route_uses_the_default_fixed_fetcher_and_csrf(self):
+        with fixture_dashboard(self.f) as (client, _, _):
+            data = {"action": "fetch_questions", "job_key": self.f.job["job_key"]}
+            with patch.object(greenhouse_questions, "fetch_over_https", self.fetcher):
+                post = lambda body, **kwargs: client.post("/api/application-agent", body, **kwargs)
+                self.assertEqual(post(data, csrf=False)[0], 403)
+                self.assertEqual(post({"action": "verify_posting", "job_key": self.f.job["job_key"],
+                                       "available": True, "not_applied": True, "evidence": ATTESTATION})[0], 200)
+                self.assertEqual(post({**data, "url": "https://evil.example.test/"})[0], 409)
+                self.assertEqual(self.fetcher.urls, [])
+                status, body = post(data)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(self.fetcher.urls, [EXPECTED_URL])
+                self.assertEqual(body["question_sources"][0]["questions"][0]["source"]["group"], "questions")
+                self.fetcher.status = 404
+                status, body = post(data)
+                self.assertEqual(status, 409)
+                self.assertIn("http_error", body["error"])
+            self.assertIn('id="application-agent-fetch"', client.page)
 
 
 if __name__ == "__main__":

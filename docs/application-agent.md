@@ -3,7 +3,17 @@
 The **Application review** view is a local preparation and review queue, not a live employer
 form-filling service. Assisted mode is the default. Manual preparation is also available.
 **No real submission transport is installed and autonomous submission is disabled.**
-Discovery adapters do not imply application API authorization.
+Discovery adapters do not imply application API authorization. The one network read is the
+documented, anonymous, read-only Greenhouse question-schema lookup described below; it does not
+fill, authenticate to or submit anything.
+
+| Capability | Status |
+|---|---|
+| Local verified-answer preparation, approvals, manual (user-verified) receipts | Available |
+| Read-only Greenhouse application-question discovery for eligible saved postings | Available (synthetic fakes only in tests; never exercised against a real employer here) |
+| Live form filling on an employer site | **Unavailable** |
+| Application submission (Greenhouse POST needs an employer-issued Job Board API key Northstar does not hold; every other ATS is unsupported) | **Unavailable** |
+| Autonomous submission | **Locked** |
 
 ## Prepare and review
 
@@ -19,11 +29,15 @@ Discovery adapters do not imply application API authorization.
    This does not invent missing employer evidence or override the active screening policy.
    Closed/unverified postings, unresolved geography, insufficient verified compensation,
    qualification blockers, conflicting information and previous applications remain blocked.
-4. Enter the complete application-question inventory from the employer form and attest to its
-   completeness. Required questions are identified explicitly; ordinary supported fields
-   can be populated from verified candidate facts. Unknown questions remain unresolved.
-   Sensitive and legal questions are never automatically answered and require explicit
-   review of their exact answer and evidence, including optional disclosures.
+4. Identify the application questions. For an eligible, verified saved Greenhouse posting,
+   **fetch the official question schema** (read-only; see below), review every question and
+   prepare from that reviewed set. Otherwise enter the complete question inventory from the
+   employer form manually and attest to its completeness. Required questions are identified
+   explicitly; ordinary supported fields are populated only from verified candidate facts.
+   Unknown or unsupported questions remain unresolved. Sensitive, legal, consent, demographic and
+   hidden location questions are never automatically answered and require explicit review of
+   their exact answer and evidence, including optional disclosures (an optional question may be
+   explicitly declined with a reviewed `{"declined": true, ...}` answer; required ones cannot).
 5. Prepare a tailored résumé. The existing résumé engine is used without changing its factual,
    formatting or two-page validation. It copies source text rather than generating career
    claims. Failed or unvalidated rendering cannot produce a submission-ready draft.
@@ -37,6 +51,59 @@ Bulk approval is atomic: one stale or blocked selection rejects the entire batch
 an application never submits it or marks it Applied. Relevant candidate, template, profile,
 job, answer or résumé changes prevent use of old approvals. Editing an answer creates a
 new immutable revision and returns the draft to review.
+
+## Read-only Greenhouse question discovery
+
+`greenhouse_questions.py` reads only the documented anonymous endpoint
+`GET https://boards-api.greenhouse.io/v1/boards/{board_token}/jobs/{job_id}?questions=true`
+([Job Board API](https://docs.greenhouse.io/job-board.html)). The separate application POST requires
+an employer-issued Job Board API key; it is **not implemented and never attempted**.
+
+* **Identity from saved records only.** The board token and numeric posting id are derived from a
+  saved, eligible, active/current result: a Greenhouse-hosted URL (`boards.greenhouse.io`,
+  `job-boards.greenhouse.io`) or a custom careers URL with a single `gh_jid` plus the record's own
+  `Greenhouse: <board>` source. Conflicting boards, missing or ambiguous ids and non-Greenhouse
+  postings are refused as `unsupported_source`. No request field can carry a URL, board or id.
+* **Fixed, isolated transport.** One HTTPS request to the fixed host and path, no redirects, no
+  proxies, no cookies, no authentication or credentials, a 10-second socket timeout, a 20-second overall
+  deadline and a 512 KiB body limit. No candidate, résumé or answer data is part of the request.
+* **Explicit errors.** HTTP failures (including 404 and redirects), timeouts, oversize or non-JSON
+  responses, schema problems and identity mismatches (different posting id, title, requisition or
+  posting link) raise a stable error code and are audited as `questions_source_failed`; they are never an empty
+  question list and never store a question set.
+* **Normalization.** `questions`, `location_questions`, `compliance` (flat or with nested
+  `questions`), `demographic_questions` and `data_compliance` become one local question per source field,
+  keeping the source group, field name and type, option labels/values and required status. Hidden
+  coordinates, compliance (EEOC) and demographic questions are `sensitive`; each GDPR consent flag is a
+  `legal` consent question. Unsupported field types, file uploads other than the résumé, selects with
+  no or ambiguous options and unrecognised consent entries are flagged `unsupported` and stay
+  unresolved until you answer or explicitly decline them. Free-form demographic options are
+  recorded but cannot be selected locally. Employer notices (EEOC and demographic descriptions, the
+  GDPR retention period, `demographic_data_consent_applies`, any unrecognised consent keys) are kept as
+  plain text in `source` so they are part of the schema digest (a reworded notice invalidates approval)
+  and are shown to you under "Employer notice" before you attest. An `include_ai_disclaimer`/
+  `ai_disclaimer`/`ai_opt_out_request_url` disclosure is stored with the fetch provenance and shown on
+  the source card; Northstar never opts in or out for you.
+* **Aggregate fields.** Fields grouped under one source question (for example Resume file and text)
+  are alternatives: at least one must be satisfied, not both. The Resume file is satisfied by the
+  exact reviewed résumé artifact in the snapshot; any other required group needs a reviewed answer
+  to one member.
+* **Prefill only from verified facts.** A plain text field is prefilled only when its source field name
+  equals the key of a verified candidate fact (for example `email`, `first_name`) and it is not sensitive,
+  legal, hidden or unsupported. Nothing is inferred (for example, a full name is not split).
+* **Immutable provenance.** Each fetch is stored as append-only evidence
+  (`questions_source:<job_key>`) with the source URL, fetch time, response SHA-256, and a canonical
+  question-schema digest (volatile fields such as `updated_at` or the description do not change it).
+  Prior fetches are never rewritten.
+* **Approval binding.** Preparation consumes a stored set by `{id, digest}` (the client cannot supply
+  "source" questions), requires it to be the newest fetch for that posting, less than 24 hours old and still
+  mapped to the same board/posting. The snapshot records the source and digest, so edits, a changed question
+  set, a stale fetch or a changed posting identity block approval and dispatch. `refresh_questions` adopts a
+  newly reviewed set as a **new revision** (answers are carried only for byte-for-byte unchanged questions),
+  invalidates the approval and preserves earlier revisions, approvals and audit entries.
+
+Discovery adds no transport: `submit` stays unavailable, live form completion stays unavailable and
+`capabilities.question_discovery.greenhouse.mode` is `read_only`.
 
 ## Submission and historical confirmation
 
@@ -110,10 +177,13 @@ authenticated HTML, candidate facts, answers, approvals or résumé artifacts of
 ```json
 {
   "settings": {"mode": "assisted", "emergency_stop": false, "policy": {}, "autonomy_approval": null, "independent_validation": null},
-  "capabilities": {"preparation": true, "manual_confirmation": true, "real_submission": false, "authorized_transports": [], "autonomous_submission": false},
+  "capabilities": {"preparation": true, "manual_confirmation": true,
+                   "question_discovery": {"greenhouse": {"mode": "read_only", "sends_candidate_data": false}},
+                   "real_submission": false, "live_form_completion": false, "authorized_transports": [], "autonomous_submission": false},
   "drafts": [],
   "candidate_verified": false,
   "approved_tracks": [],
+  "question_sources": [],
   "report_available": true,
   "audit": []
 }
@@ -121,6 +191,10 @@ authenticated HTML, candidate facts, answers, approvals or résumé artifacts of
 
 Capabilities also describe live form filling as unavailable. Verification summary flags do
 not imply current eligibility; preparation checks the actual source bytes.
+`question_sources` lists the newest fetched question set per posting: `{id, job_key, source: {kind,
+url, board_token, job_id, fetched_at, documentation, response_sha256, response_bytes}, schema_digest,
+questions}`. A draft prepared from one has `snapshot.questions_source` (the same metadata plus
+`evidence_id` and `schema_digest`) and, when a newer different set exists, `source_update: {id, digest}`.
 Each draft has `id`, `job_key`, `identity`, `revision`, `state`, `digest` and `snapshot`;
 the snapshot includes job/profile binding, verified candidate/template versions, résumé
 version/hash/audit, question inventory, exact answers and preparation mode. Queue responses
@@ -134,8 +208,10 @@ include current `blockers` and `stale`. States are `review`, `approved`, `unconf
 | `verify_candidate` | `facts`: `{field: {value, evidence}}`; `attestation`: complete career-source review |
 | `approve_template` | `track`, `attestation`: exact master/template review |
 | `verify_posting` | `job_key`, boolean `available`, `not_applied: true`, `evidence` |
-| `prepare` | `job_key`, `questions`, optional `track`, `attestation`: complete employer-question review |
-| `edit` | `id`, `digest`, `answers`: `{question_id: {value, evidence, reviewed}}`; complete edited answer map |
+| `fetch_questions` | `job_key` only: read-only Greenhouse schema for that eligible, active/current saved posting |
+| `prepare` | `job_key`, `attestation` and either `questions` (manual inventory) or `source_id` + `source_digest` (reviewed fetched set), optional `track`; supplying both is rejected |
+| `refresh_questions` | `id`, `digest`, `source_id`, `source_digest`, `attestation`: adopt the newest reviewed set as a new revision |
+| `edit` | `id`, `digest`, `answers`: `{question_id: {value, evidence, reviewed}}` or, for optional questions and alternative-group members, `{declined: true, evidence, reviewed}`; complete edited answer map. A multi-select `value` is a list of distinct options |
 | `approve` | `selections`: 1–100 `{id, digest}` items, atomic |
 | `confirm_manual` | `id`, `digest`, `confirmation`: `{confirmation_id, evidence, submitted_digest, reviewed: true}` |
 | `configure` | `mode` and/or complete `policy`; requesting autonomous mode is locked |
@@ -146,6 +222,11 @@ Questions have `id`, `label`, boolean `required` (default true), optional verifi
 `field`, `kind` (`ordinary`, `sensitive`, `legal`) and `options`. Sensitive/legal label detection
 can elevate ordinary declarations; it never downgrades explicitly marked sensitive questions.
 Sensitive/legal answers are not populated automatically even when a matching candidate field exists.
+Questions read from a source additionally carry `multiple`, `any_of` (aggregate-alternative group),
+`satisfied_by` (`resume_artifact`), `unsupported` (reason, empty when answerable), `hidden` and
+`source: {group, name, type, values?, unsupported_options?, compliance_type?, retention_days?, notice?,
+demographic_data_consent_applies?, unrecognised_keys?}`.
+Manually supplied inventories cannot set these fields.
 
 `GET /application-agent-resume?id=<draft-id>&revision=<positive-integer>` downloads immutable
 revision bytes, even if the original generated file was changed or removed.
@@ -164,15 +245,16 @@ are replaced.
 
 `application_agent_ui.action` and `.payload` accept the trusted `result_report` callback.
 When integrating result management, pass `job_results.result_report` plus authoritative
-confirmed ledger keys from the dashboard to **both** routes. Preparation/dispatch require
+confirmed ledger keys from the dashboard to **both** routes. Preparation/dispatch and question discovery/refresh require
 active/current results and approval requires active results. Client result flags are never
 application history authority. Historical receipt recording does not require an active/current
 result and never changes its visibility.
 
-Focused tests use explicitly approved synthetic fixtures and isolated SQLite databases:
+Focused tests use explicitly approved synthetic fixtures and isolated SQLite databases. The
+application tests install a guard so any accidental real network request fails the test:
 
 ```sh
-python -m unittest test_application_agent -q
+python -m unittest test_application_agent test_greenhouse_questions -q
 python -m unittest discover -q
 ```
 
@@ -183,7 +265,10 @@ python check_application_agent_ui.py
 ```
 
 It exercises default assisted mode, candidate/template review, preparation, legal-question pause,
-answer editing, bulk approval, a synthetic manual receipt, emergency stop and 390px layout,
-under the existing CSP with all non-local requests blocked. It closes its browser/server and
-cleans its isolated fixtures. Fake rendering and receipts do not validate real employer submission,
-authoritative candidate documents or autonomous operation.
+answer editing, bulk approval, a synthetic manual receipt and emergency stop, then a separate
+Greenhouse scenario (fake in-process question source): fetch, per-question review, unsupported/
+sensitive/hidden/consent pauses, prepare-from-reviewed-set, approval, schema-change invalidation,
+attested refresh to a new revision and 390px layout. It runs under the existing CSP with all non-local
+requests blocked, closes its browser/server and cleans its isolated fixtures. Fake rendering, a fake
+question source and synthetic receipts do not validate real employer submission, real Greenhouse
+responses, authoritative candidate documents or autonomous operation.
