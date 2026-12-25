@@ -40,10 +40,13 @@ import job_recheck
 import lifecycle_sync
 import local_inference
 import market_intel
+import mobile_ui
 import northstar_db
 import northstar_panels
 import northstar_ui
 import platform_panels
+import private_access
+import pwa
 import report_email
 import resume_brief
 import resume_engine
@@ -465,9 +468,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
                 f"{fit_counts.get('already_applied', 0)} already applied." if fit_counts else "")
     report_link = '<a href="/report">Download readable search report</a>'
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light"><title>Northstar — Search desk</title>
-<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}</style></head><body><div class="shell">
+<html lang="en"><head><meta charset="utf-8">{pwa.VIEWPORT}
+<meta name="color-scheme" content="dark light">{pwa.HEAD_TAGS}<title>Northstar — Search desk</title>
+<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}{mobile_ui.STYLE}</style></head><body><div class="shell">
 <aside class="sidebar" aria-label="Northstar workspace">
 <a class="brand" href="#jobs"><span class="brand-mark" aria-hidden="true"></span><span class="brand-text">Northstar<small>Career workspace</small></span></a>
 <nav class="nav" aria-label="Workspace">
@@ -577,7 +580,7 @@ Every sentence in a generated résumé is copied from your own résumés; nothin
 <button class="button" type="submit">Save and update</button> <span id="review-result" role="status"></span></form></div>
 <aside class="chat-side panel"><strong>Private local inference</strong><p>Qwen runs on the mini PC. Chat uses saved search results and source excerpts, not Gmail message bodies. Answers may be wrong; check linked evidence.</p>
 <p>Corrections recheck the exact employer posting when supported, save your note, and rerank the list. Chat cannot run commands, apply, or email.</p></aside></div></section>
-</main><footer class="footer">Northstar · Local job-search workspace · No external frontend services</footer></div></div></div>
+</main><footer class="footer">Northstar · Local job-search workspace · No external frontend services</footer></div></div></div>{mobile_ui.chrome(len(watchlist))}
 <script nonce="{esc(script_nonce)}">
 {northstar_ui.NAVIGATION_SCRIPT}
 const csrf={json.dumps(csrf_token)};
@@ -691,30 +694,35 @@ document.querySelectorAll('.generate-resume').forEach(button=>button.addEventLis
 }}));
 document.querySelectorAll('.resume-upload').forEach(form=>form.addEventListener('submit',async e=>{{e.preventDefault();const file=form.querySelector('input[type=file]').files[0];const out=form.querySelector('.upload-result');if(!file)return;out.textContent='Validating local DOCX…';try{{const replace=form.dataset.replace==='true';if(replace&&!window.confirm('Replace this mini-PC source document with the selected file?')){{out.textContent='Not changed.';return;}}const headers={{'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}};if(replace)headers['X-Resume-Replace']='1';const r=await fetch('/api/resumes/'+encodeURIComponent(form.dataset.slot),{{method:'POST',headers,body:file}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Document import failed.');out.textContent=d.message;out.className='upload-result success';setTimeout(()=>window.location.reload(),900);}}catch(x){{out.textContent=x.message;out.className='upload-result error';}}}}));
 {northstar_panels.SCRIPT}
+{mobile_ui.SCRIPT}
 </script></body></html>"""
 
 
 def render_connect(nonce, exchange=False):
-    script = f"""<script nonce="{escape(nonce)}">
+    exchange_script = """
 const token=location.hash.slice(1);
-if(token){{
+if(token){
   history.replaceState(null,'','/connect');
   const status=document.getElementById('connect-status');
-  status.textContent='Signing in on this mini PC...';
-  fetch('/api/session',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token}})}})
-    .then(r=>{{if(!r.ok)throw new Error('Sign-in did not complete. Open the desktop shortcut again.');location.replace('/');}})
-    .catch(e=>{{status.textContent=e.message;}});
-}}
-</script>""" if exchange else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Northstar sign-in</title>
-<style>{northstar_ui.SIGN_IN_STYLE}</style></head><body>
+  status.textContent='Signing in...';
+  fetch('/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})})
+    .then(r=>{if(!r.ok)throw new Error('Sign-in did not complete. Create a new sign-in link.');location.replace('/');})
+    .catch(e=>{status.textContent=e.message;});
+}
+""" if exchange else ""
+    script = f'<script nonce="{escape(nonce)}">{pwa.REGISTRATION_SCRIPT}{mobile_ui.PAIRING_SCRIPT}{exchange_script}</script>'
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">{pwa.VIEWPORT}
+{pwa.HEAD_TAGS}<title>Northstar sign-in</title>
+<style>{northstar_ui.SIGN_IN_STYLE}{mobile_ui.SIGN_IN_STYLE}</style></head><body>
 <main class="sign-in"><span class="brand-mark" aria-hidden="true"></span><h1>Northstar Job Search</h1>
 <p id="connect-status" role="status">Open <strong>Northstar Job Search</strong> from the mini PC's Windows desktop to sign in without a password.</p>
+{mobile_ui.PAIRING_FORM}
 <p class="footnote">This browser remembers your sign-in for {dashboard_auth.SESSION_DAYS} days.</p></main>{script}</body></html>"""
 
 
-def sign_in_link(sessions):
+def sign_in_link(sessions, host=None):
+    if host:
+        return f"https://{host}/connect#{sessions.issue_link()}"
     return f"http://localhost:{PORT}/connect#{sessions.issue_link()}"
 
 
@@ -985,10 +993,12 @@ def discovery_panel(report, db):
         discovery.get("employer_discovery") if isinstance(discovery, dict) else None)
 
 
-def handler_for(sessions, latest=job_product.LATEST):
+def handler_for(sessions, latest=job_product.LATEST, access=None):
     csrf_token = secrets.token_urlsafe(32)
     used_email_reviews = {}
     email_review_lock = Lock()
+    # Loopback only unless the owner configured trusted private hosts (see private_access.py).
+    policy = access if access is not None else private_access.load(ROOT)
 
     def sign_email_review(browser, digest, expiry, review_id):
         return hmac.new(csrf_token.encode("ascii"), f"email:{browser}:{digest}:{expiry}:{review_id}".encode("ascii"),
@@ -997,24 +1007,30 @@ def handler_for(sessions, latest=job_product.LATEST):
     class Handler(BaseHTTPRequestHandler):
         server_version = "PrivateJobSearch"
         sys_version = ""
+        access = None
 
         def log_message(self, format, *args):
             pass
 
-        def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce=""):
+        def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce="",
+                    cache="no-store"):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; "
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; worker-src 'self'; "
                 + (f"script-src 'nonce-{nonce}'; " if nonce else "")
                 + "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             )
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+            if self.access is not None and self.access.private:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
             for name, value in extra_headers:
                 self.send_header(name, value)
             self.end_headers()
@@ -1026,7 +1042,8 @@ def handler_for(sessions, latest=job_product.LATEST):
                          content_type="application/json; charset=utf-8")
 
         def valid_host(self):
-            return self.headers.get("Host", "") in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+            self.access = policy.check(self.headers, PORT)
+            return self.access.allowed
 
         def load_cycle(self):
             try:
@@ -1133,7 +1150,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 self.respond_json(503, {"error": "Send could not be confirmed. Check Gmail Sent before taking further action."})
 
         def valid_post(self, path):
-            if self.headers.get("Origin") != f'http://{self.headers["Host"]}':
+            if self.headers.get("Origin") != self.access.origin:
                 self.respond_json(403, {"error": "Cross-origin request rejected."})
                 return False
             if path != "/api/session":
@@ -1160,9 +1177,12 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
 
         def do_GET(self):
             if not self.valid_host():
-                self.respond(400, "Invalid host.")
+                self.respond(self.access.status, self.access.message)
                 return
             path = urlsplit(self.path).path
+            if public := pwa.public_asset(path):
+                self.respond(200, public.body, content_type=public.content_type, cache=public.cache_control)
+                return
             nonce = secrets.token_urlsafe(24)
             if path == "/connect":
                 self.respond(200, render_connect(nonce, exchange=True), nonce=nonce)
@@ -1175,7 +1195,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 return
             if not signed_in:
                 if path == "/":
-                    self.respond(200, render_connect(nonce))
+                    self.respond(200, render_connect(nonce), nonce=nonce)
                 else:
                     self.respond_json(401, {"error": "Open the Northstar shortcut to sign in."})
                 return
@@ -1324,7 +1344,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
 
         def do_POST(self):
             if not self.valid_host():
-                self.respond(400, "Invalid host.")
+                self.respond(self.access.status, self.access.message)
                 return
             path = urlsplit(self.path).path
             try:
@@ -1574,24 +1594,44 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--sign-in-link", action="store_true", help="Issue a short-lived, one-use local browser link")
+    group.add_argument("--phone-link", action="store_true",
+                       help="Issue a short-lived, one-use sign-in link for your phone's private HTTPS address")
+    group.add_argument("--revoke-sessions", action="store_true",
+                       help="End every signed-in browser, phone included, and cancel unused sign-in links")
     group.add_argument("--open-browser", action="store_true", help="Open Northstar in the Windows default browser")
     group.add_argument("--serve", action="store_true")
+    parser.add_argument("--private-host", help="With --phone-link: which configured private host to use")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         sessions = dashboard_auth.BrowserSessions(SESSION_DB)
         if args.sign_in_link:
             print(sign_in_link(sessions))
+        elif args.phone_link:
+            hosts = private_access.load(ROOT).hosts
+            host = (args.private_host or "").strip().lower() or (hosts[0] if hosts else "")
+            if host not in hosts:
+                print("No private host is configured. Approve and complete the setup in docs/mobile-access.md first.",
+                      file=sys.stderr)
+                return 1
+            print(sign_in_link(sessions, host))
+            print(f"Open or paste this on your phone within {dashboard_auth.LINK_SECONDS // 60} minutes. "
+                  "It works once; do not share it.", file=sys.stderr)
+        elif args.revoke_sessions:
+            print(f"Ended {sessions.revoke_all()} sign-in record(s). Every browser must sign in again.")
         elif args.open_browser:
             open_windows_browser(sessions)
         else:
-            server = ThreadingHTTPServer((HOST, PORT), handler_for(sessions))
+            policy = private_access.load(ROOT)
+            server = ThreadingHTTPServer((HOST, PORT), handler_for(sessions, access=policy))
             print(f"Dashboard listening on {HOST}:{PORT} only.", flush=True)
+            if policy.enabled:
+                print("Accepting private HTTPS proxy requests for: " + ", ".join(policy.hosts), flush=True)
             server.serve_forever()
     except subprocess.SubprocessError:
         print("Could not start the Northstar service or open the Windows browser.", file=sys.stderr)
         return 1
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, RuntimeError, sqlite3.Error, private_access.ConfigError) as exc:
         print(f"Dashboard failed ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
     return 0

@@ -82,6 +82,10 @@ On Windows, run `Start-Northstar.ps1` to start the dashboard and open its one-us
 
 The search timer runs three cycles a day at 8 AM, noon and 5 PM Central, with a systemd timeout that exceeds the worst-case total of every stage timeout so a running stage is never killed. Authorize the optional Gmail connector first if you want email stages to succeed. The machine and WSL must be running; the timer does not wake a sleeping machine, but a missed slot is detected and its coverage is recovered by the next successful run.
 
+## Use it from your phone
+
+The dashboard is an installable Progressive Web App with a phone layout (bottom tabs, full-screen posting detail, touch-sized controls) that reuses the same backend, database and local model. The recommended private route is Tailscale Serve over HTTPS to the loopback dashboard: no public exposure and no router port forwarding. Nothing is enabled by default; with no configuration the dashboard accepts only `127.0.0.1` and `localhost`. See [`docs/mobile-access.md`](docs/mobile-access.md) for the design, the approval-gated setup, and iPhone and Android installation. `python check_northstar_mobile.py` screenshots every view at phone, tablet and desktop sizes using synthetic data.
+
 ## Backups
 
 `backup_northstar.py` captures code, both SQLite databases (consistent snapshots), JSON state, résumés, the installed systemd units and the model identity into one hash-verified, owner-only archive, daily at 03:30 Central. See [`docs/backup-and-recovery.md`](docs/backup-and-recovery.md) for restoring a complete installation.
