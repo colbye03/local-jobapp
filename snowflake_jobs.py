@@ -103,7 +103,7 @@ def normalized_posting(data, url, plain):
         regions = [regions]
     remote_region_conflict = any(
         address.get("addressLocality", "").casefold() == "remote"
-        and address.get("addressRegion", "").casefold() not in {"", "tx", "texas"}
+        and address.get("addressRegion", "").casefold() not in {"", "tx", "texas", "state not applicable"}
         for item in regions if isinstance(item, dict)
         if isinstance(address := item.get("address"), dict)
     )

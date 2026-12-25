@@ -35,6 +35,13 @@ class SnowflakeJobsTests(unittest.TestCase):
         })[0]
         self.assertEqual(remote, "Remote (state eligibility requires verification)")
         self.assertNotIn("Texas", remote)
+        placeholder = snowflake_jobs.normalized_posting({
+            "jobLocationType": "TELECOMMUTE",
+            "applicantLocationRequirements": {"@type": "Country", "name": "United States"},
+            "jobLocation": {"address": {"addressLocality": "Remote",
+                                        "addressRegion": "State not Applicable", "addressCountry": "US"}},
+        }, "https://careers.snowflake.com/us/en/job/REQ123/Solutions-Architect", job_search_agent.plain)
+        self.assertFalse(placeholder["remote_region_conflict"])
 
     def test_malformed_posting_is_reported_as_partial(self):
         url = "https://careers.snowflake.com/us/en/job/REQ123/Solutions-Architect"

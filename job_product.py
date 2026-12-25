@@ -353,9 +353,9 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
 
 def fit_sort_key(job):
     """Lane first (never reordered), then higher fit, then the existing arrangement/pay ordering."""
-    lane, *rest = job_validation.priority(job)
+    priority = job_validation.priority(job)
     total = (job.get("fit") or {}).get("total")
-    return lane, -(total if isinstance(total, int) else -1), *rest
+    return priority[0], -(total if isinstance(total, int) else -1), *priority[1:-2]
 
 
 def update_screening_summary(report, context=None):

@@ -15,8 +15,10 @@ model.
 * **Nothing disappears silently.** A posting dropped before qualification carries a recorded reason, and the counts
   appear in the run's coverage, the metrics, the markdown report and the dashboard.
 * **A failing source never shrinks the results.** Each source is its own failure domain with its own checkpoint.
-* **Hard rules are unchanged.** $170K base floor, generic "Remote" is not proof of Texas eligibility, a shortlist is
-  not an APPLY, nothing is applied for without the user, and sources are read only through access their terms allow.
+* **Hard rules are unchanged.** $170K base floor, generic "Remote" is not proof of Texas eligibility, and explicit
+  employer state lists determine whether Texas is allowed; generic U.S. metadata cannot override a state restriction.
+  A shortlist is not an APPLY, nothing is applied for without the user, and sources are read only through access their
+  terms allow.
 
 ## Stages
 

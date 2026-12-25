@@ -122,6 +122,18 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(snowflake_location["eligibility"], "conflicting_evidence")
         self.assertIn("Location Requirement", snowflake_location["evidence"])
         self.assertNotEqual(job_validation.screen(snowflake)["lane"], "shortlist")
+        texas_remote = employer_job(
+            location="Remote (state eligibility requires verification)",
+            description="Location Requirement: Must be in North Carolina, South Carolina, Georgia, Florida, Texas, or Tennessee.",
+            plain_us_remote=True,
+            remote_region_conflict=True,
+        )
+        self.assertEqual(job_validation.location_check(texas_remote)["eligibility"], "verified_eligible")
+        generic_us = employer_job(location="Remote (state eligibility requires verification)",
+                                  plain_us_remote=True, remote_region_conflict=True)
+        self.assertEqual(job_validation.location_check(generic_us)["eligibility"], "eligibility_unknown")
+        contradictory = employer_job(location="Remote - Texas", plain_us_remote=True, remote_region_conflict=True)
+        self.assertEqual(job_validation.location_check(contradictory)["eligibility"], "conflicting_evidence")
         dfw = employer_job(location="Plano, TX", description="We build hybrid cloud solutions.")
         self.assertEqual(job_validation.location_check(dfw)["arrangement"], "unspecified")
         nationwide = employer_job(location="Remote - US", plain_us_remote=True, remote_region_conflict=True)
