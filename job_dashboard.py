@@ -35,6 +35,7 @@ import discovery_metrics
 import feedback_loop
 import gmail_reader
 import job_product
+import job_results
 import job_recheck
 import lifecycle_sync
 import local_inference
@@ -339,6 +340,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             '<p>No résumé comparisons are available for this posting.</p>'
         )
     cards = {lane: [] for lane in ("shortlist", "needs_review", "excluded")}
+    latest_jobs = [job for job in report["jobs"] if job.get("result_in_latest") is not False]
+    evidence_counts = {lane: sum(job.get("validation", {}).get("lane") == lane for job in latest_jobs)
+                       for lane in cards}
     job_options = []
     current_jobs = {job.get("job_key") for job in report["jobs"]}
     preferred = sum(job.get("validation", {}).get("lane") == "shortlist"
@@ -355,6 +359,8 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         )
     for job in report["jobs"]:
         key = job.get("job_key", "")
+        result_key = job.get("result_key", key)
+        visibility = job.get("result_visibility", "active")
         validation = job.get("validation", {})
         lane = validation.get("lane", "needs_review")
         arrangement = validation.get("location", {}).get("arrangement", "unknown")
@@ -391,12 +397,25 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         model_error = (f'<p>Local-model draft unavailable: {esc(job["model_draft_error"])}</p>'
                        if job.get("model_draft_error") else "")
         cards[lane].append(
-            f'<details class="job-row" data-lane="{esc(lane)}" data-arrangement="{esc(arrangement)}" '
+            f'<details class="job-row" data-result-key="{esc(result_key)}" data-visibility="{esc(visibility)}" '
+            f'data-applied="{"true" if job.get("result_applied", job.get("application_status") == "confirmed") else "false"}" '
+            f'{"hidden " if visibility != "active" else ""}data-lane="{esc(lane)}" data-arrangement="{esc(arrangement)}" '
             f'data-search="{esc(" ".join([job["title"], job["company"], job["location"], key, *job.get("recognized_keywords", [])]))}">'
-            f'<summary><span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
+            f'<summary><label class="result-selection"><input type="checkbox" class="select-result" '
+            f'aria-label="Select {esc(job["title"])} at {esc(job["company"])}"></label>'
+            f'<span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
             f'<span class="row-pay"><strong>{esc(pay_label)}{" base" if "low" in pay else ""}</strong><small>{esc(label)}'
             f'{" · New" if job.get("new_since_previous_run") else ""}</small>{northstar_panels.fit_badge(job)}</span></summary>'
             '<div class="job-evidence">'
+            f'<p class="result-state">{esc(visibility.capitalize())}'
+            f'{(" · Dismissal reason: " + esc(job.get("dismissal_reason"))) if job.get("dismissal_reason") else ""}</p>'
+            f'<p class="result-reconsidered muted">{esc(job.get("result_reconsidered"))}</p>'
+            + ('<p class="muted">Not seen in the latest search; current employer posting status is unknown.</p>'
+               if job.get("result_in_latest") is False else '') +
+            f'<div class="toolbar result-actions">'
+            f'<button type="button" class="button result-action" data-action="dismiss">Dismiss</button>'
+            f'<button type="button" class="button result-action" data-action="archive">Archive result</button>'
+            f'<button type="button" class="button result-action" data-action="restore">Restore / reconsider</button></div>'
             f'<p class="muted">{esc(job["location"])} · {esc(job["source"])} · {esc(key)}</p>'
             f'{northstar_panels.render_fit(job)}{render_screening(job)}'
             f'<div class="toolbar">{link}'
@@ -488,9 +507,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <div class="metric alerts"><span class="metric-label">Unverified alerts</span><strong>{len(report.get("job_alerts", []))}</strong><small>Email leads to verify</small></div>
 </div>
 <div class="screening-distribution" aria-label="Employer posting evidence distribution">
-<div class="distribution-label"><strong>{len(report["jobs"])} employer postings</strong><span>{counts.get("new_since_previous_run", 0)} new in latest run</span></div>
-<div class="distribution-track" role="img" aria-label="{len(cards['shortlist'])} shortlisted, {len(cards['needs_review'])} need verification, {len(cards['excluded'])} screened out">
-{''.join(f'<span class="distribution-segment {lane}" style="flex:{len(cards[lane])}"></span>' for lane in ("shortlist","needs_review","excluded") if cards[lane])}
+<div class="distribution-label"><strong>{len(latest_jobs)} employer postings</strong><span>{counts.get("new_since_previous_run", 0)} new in latest run</span></div>
+<div class="distribution-track" role="img" aria-label="{evidence_counts['shortlist']} shortlisted, {evidence_counts['needs_review']} need verification, {evidence_counts['excluded']} screened out">
+{''.join(f'<span class="distribution-segment {lane}" style="flex:{evidence_counts[lane]}"></span>' for lane in ("shortlist","needs_review","excluded") if evidence_counts[lane])}
 </div></div>
 <p class="evidence-note">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review. Open a posting for its explainable fit score and the checks still open. {esc(fit_line)}</p></section>
 <section id="jobs" class="section"><div class="toolbar"><h2>Employer postings</h2>{report_link}</div>
@@ -498,6 +517,18 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <label>Find a role, employer or skill<input id="job-query" type="search" placeholder="Title, company, location, skill or requisition"></label>
 <label>Work arrangement<select id="job-arrangement"><option value="">Any arrangement</option><option value="remote">Texas-eligible remote</option><option value="hybrid">DFW hybrid</option><option value="onsite">DFW onsite</option><option value="unknown">Unknown or unspecified</option></select></label>
 <label>Review status<select id="job-lane"><option value="">All statuses</option><option value="shortlist">Shortlisted</option><option value="needs_review">Needs verification</option><option value="excluded">Screened out</option></select></label></div>
+<div id="result-controls" class="result-controls" hidden>
+<label>Result view<select id="job-visibility"><option value="active">Active</option><option value="dismissed">Dismissed</option><option value="archived">Archived</option><option value="applied">Applied</option><option value="cleared">Cleared results</option></select></label>
+<label>Optional dismissal reason<input id="dismissal-reason" type="text" maxlength="{job_results.MAX_REASON}" placeholder="Local note for future calibration"></label>
+<div class="toolbar">
+<label class="result-selection"><input id="select-all-results" type="checkbox">Select visible results</label>
+<span id="result-selection-count" role="status">0 selected</span>
+<button type="button" class="button bulk-result-action" data-action="dismiss">Dismiss selected</button>
+<button type="button" class="button bulk-result-action" data-action="archive">Archive selected</button>
+<button type="button" class="button bulk-result-action" data-action="restore">Restore selected</button>
+<button type="button" class="button quiet" id="clear-results">Clear Results</button></div>
+<p class="muted">Visibility only: no historical records are deleted. Clear Results hides the visible active results; restore them from Cleared results. Evidence totals describe the latest search, before visibility filters. Reasons do not change scoring policy.</p>
+<p><span id="result-action-status" role="status"></span> <button type="button" class="button" id="undo-results" hidden>Undo last action</button></p></div>
 <p id="job-filter-result" role="status"></p>
 <details class="job-group shortlist" open><summary>Employer shortlist ({len(cards['shortlist'])})</summary>
 {''.join(cards['shortlist']) or '<p>No posting currently clears the evidence screen.</p>'}</details>
@@ -552,10 +583,11 @@ Every sentence in a generated résumé is copied from your own résumés; nothin
 const csrf={json.dumps(csrf_token)};
 const filters=document.querySelector('.filters');
 const query=document.getElementById('job-query'), arrangement=document.getElementById('job-arrangement'), lane=document.getElementById('job-lane');
+const resultView=document.getElementById('job-visibility');
 const groups=[...document.querySelectorAll('.job-group')].map(group=>[group,[...group.querySelectorAll('.job-row')],group.open]);
 function filterJobs(){{
   const terms=query.value.toLowerCase().trim().split(/\\s+/).filter(Boolean);
-  const filtering=Boolean(terms.length||arrangement.value||lane.value);
+  const filtering=Boolean(terms.length||arrangement.value||lane.value||resultView.value!=='active');
   let total=0;
   for(const [group,rows,initiallyOpen] of groups){{
     let matches=0;
@@ -563,16 +595,21 @@ function filterJobs(){{
       const place=row.dataset.arrangement;
       const actual=['remote','hybrid','onsite'].includes(place)?place:'unknown';
       row.hidden=!(terms.every(term=>row.dataset.search.toLowerCase().includes(term))
-        &&(!arrangement.value||arrangement.value===actual)&&(!lane.value||lane.value===row.dataset.lane));
+        &&(!arrangement.value||arrangement.value===actual)&&(!lane.value||lane.value===row.dataset.lane)
+        &&(resultView.value==='applied' ? row.dataset.applied==='true'&&row.dataset.visibility==='active'
+          : row.dataset.visibility===resultView.value));
+      if(row.hidden)row.querySelector('.select-result').checked=false;
       if(!row.hidden)matches++;
     }}
-    group.hidden=filtering&&!matches;
+    group.hidden=!matches;
     group.open=filtering?matches>0:initiallyOpen;
+    const summary=group.querySelector(':scope > summary');
+    summary.textContent=summary.textContent.replace(/\\(\\d+\\)$/, '('+matches+')');
     total+=matches;
   }}
-  document.getElementById('job-filter-result').textContent=filtering
-    ? (total?`${{total}} matching employer postings`:'No employer postings match these filters.')
-    : '';
+  document.getElementById('job-filter-result').textContent=total
+    ? `${{total}} matching employer postings`:'No employer postings match these filters.';
+  document.dispatchEvent(new Event('result-filtered'));
 }}
 filters.addEventListener('input',filterJobs);
 filters.hidden=false;
@@ -592,6 +629,7 @@ async function postJSON(route,payload){{
   const r=await fetch(route,{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf}},body:JSON.stringify(payload)}});
   const d=await r.json();if(!r.ok)throw new Error(d.error||'Request did not complete.');return d;
 }}
+{northstar_ui.RESULT_SCRIPT}
 document.querySelectorAll('.watch-job').forEach(button=>button.addEventListener('click',async()=>{{
   button.disabled=true;
   try{{
@@ -1112,6 +1150,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 length = -1
             limit = (MAX_RESUME_UPLOAD if path.startswith("/api/resumes/") else
                      MAX_PROFILE_POST if path == "/api/profile" else
+                     128 * 1024 if path == "/api/results" else
                      MAX_LIFECYCLE_POST if path == "/api/lifecycle" else
                      256 if path == "/api/session" else 4096)
             if not 0 <= length <= limit:
@@ -1273,12 +1312,13 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 with latest.open(encoding="utf-8") as handle:
                     report = json.load(handle)
                 watchlist = applied_jobs.read_json(WATCHLIST, {})
-                self.respond(200, render(report, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
+                displayed = job_results.result_report(report, NORTHSTAR_DB, confirmed_application_keys())
+                self.respond(200, render(displayed, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
                                          resume_engine.dashboard_state(), panel_extras(report)),
                              nonce=nonce)
             except FileNotFoundError:
                 self.respond(503, "No completed search is available yet.")
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
                 print(f"Dashboard could not load report: {type(exc).__name__}: {exc}", file=sys.stderr)
                 self.respond(500, "Could not load the saved search report.")
 
@@ -1318,6 +1358,30 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 return
             if path == "/api/email":
                 self.approve_email()
+                return
+            if path == "/api/results":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    with latest.open(encoding="utf-8") as stream:
+                        job_results.observe_report(json.load(stream), NORTHSTAR_DB)
+                    result = job_results.manage(data, NORTHSTAR_DB)
+                    with job_results.session(NORTHSTAR_DB) as connection:
+                        updates = [{name: row[name] for name in
+                                    ("result_key", "visibility", "reason", "revision", "reconsidered")}
+                                   for row in job_results.rows(connection)]
+                    self.respond_json(200, {**result, "results": updates})
+                except job_results.ResultConflict as exc:
+                    self.respond_json(409, {"error": str(exc)})
+                except (ValueError, UnicodeError) as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except (OSError, sqlite3.Error, KeyError) as exc:
+                    print(f"Result management unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond_json(503, {"error": "Result state could not be saved. Reload before retrying."})
                 return
             if path == "/api/watchlist":
                 if self.headers.get_content_type() != "application/json":

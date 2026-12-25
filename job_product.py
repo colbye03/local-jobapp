@@ -23,6 +23,7 @@ import discovery_metrics
 import gmail_reader
 import job_alerts
 import job_fit
+import job_results
 import job_search_agent
 import job_validation
 import lifecycle_sync
@@ -530,6 +531,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
 
 
 def save_report_update(report, latest, database):
+    job_results.observe_report(report, lifecycle_sync.database_path(database))
     with closing(open_database(database)) as connection, connection:
         run_id = report.get("run_id")
         if run_id is not None:
@@ -689,6 +691,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
                     "ON CONFLICT(job_key) DO UPDATE SET last_seen=excluded.last_seen",
                     (job["job_key"], started, report["completed_at"]),
                 )
+            job_results.observe_report(report, lifecycle_sync.database_path(database))
             cursor = connection.execute(
                 "INSERT INTO runs(started_at, completed_at, status, report) VALUES(?, ?, ?, ?)",
                 (started, report["completed_at"], report["status"],

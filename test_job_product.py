@@ -455,7 +455,9 @@ class DiscoveryIntegrationTests(unittest.TestCase):
                               side_effect=[{"candidates": []}, {"confirmed": []}, {}]):
                 rescreened = job_product.rescreen_saved(latest, database, root / "lock")
             self.assertNotIn("discovery", rescreened)
-            self.assertFalse((root / "northstar.sqlite3").exists())
+            with closing(sqlite3.connect(root / "northstar.sqlite3")) as connection:
+                self.assertIsNone(connection.execute(
+                    "SELECT name FROM sqlite_master WHERE name='discovery_runs'").fetchone())
 
 
 if __name__ == "__main__":

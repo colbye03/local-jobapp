@@ -8,13 +8,14 @@ Reference deployment: a GMKtec M6 Ultra mini PC, Ubuntu on WSL, CPU-only inferen
 
 ```sh
 pip install -r requirements-gmail.txt
-python -m unittest discover -v     # 674 tests; 13 skipped on Windows
+python -m unittest discover -v
 ```
 
 * The suite passes on Python 3.14 (Windows, and Linux on the mini PC) and on Python 3.12 (Linux, clean virtual environment with only `requirements-gmail.txt`). On Windows with Python 3.12 (not a supported target), two dashboard tests fail: one is a confirmed missing `os.fchmod` (Windows only gained it in Python 3.13); the other is a dropped HTTP connection in the dashboard test that was not investigated further.
 * 13 tests skip on Windows (Linux file locks and POSIX file modes) and run on Linux.
 * `.github/workflows/ci.yml` runs the suite on 3.12 and 3.14 and fails if a résumé, database, token, key, model or backup archive is tracked.
 * The suite uses recorded fixtures and fakes for employer sites, Gmail, LibreOffice and the model. **There are no contract tests against the live employer sites**, so a changed upstream format is caught by the live run, not by CI.
+* The result-management increment passed the complete **692-test suite, with 13 Windows skips**, on Python 3.14. Its 18 focused tests cover durable rediscovery, material/cosmetic changes, exact historical preservation, authenticated API controls, and a real local Edge UI flow including cleared-job restoration after refresh with an empty latest search. The optional browser test skips when local Playwright/Edge is unavailable; neither is a new production dependency. Desktop and mobile fixture screenshots were checked locally; this increment was not deployed or tested on the production mini PC.
 
 ## Roadmap status
 
@@ -27,6 +28,7 @@ python -m unittest discover -v     # 674 tests; 13 skipped on Windows
 | P1 Candidate profile | Implemented | `candidate_profile.py`: validated, owner-only file, editable in the app. |
 | P1 Persistent local inference | Implemented | `llm_server.py`, `local_inference.py`: loopback llama.cpp server, API key, interactive-priority queue, response cache, per-call metrics, idle sleep (900 s). On the reference machine, the mean on representative saved prompts was 4.7 s against 11.7 s for one-shot processes. A 7B model was benchmarked and **not** adopted after it produced an incorrect location claim. |
 | P1 Application lifecycle | Implemented | `application_lifecycle.py`: 13 statuses, append-only history, only the user can record Applied/Withdrawn/Offer received, re-applying blocked. Live: 304 postings tracked, none yet shortlisted or applied. |
+| P1 Result management | Implemented, staging-only | `job_results.py`: separate SQLite visibility, stable requisition/ATS/URL aliases, local dismissal reasons, atomic bulk confirmation/undo and restoration. The existing UI has selection and active/dismissed/archived/applied/cleared filters. Clear Results hides filtered active employer results without deleting history; Cleared results remains available after refresh or reopening, even when the posting is absent from the latest search. Deterministic normalized employer evidence can reconsider dismissals; scores, run IDs, timestamps, formatting, carried-forward and aggregator copies cannot. Focused persistence/API regressions and a real headless Edge fixture exercise the flows; no production access or deployment was performed. |
 | P1 Analytics | Implemented, little data | `career_analytics.py`. Most panels are sparse until applications and outcomes exist. |
 | P1 Feedback loop | Implemented | `feedback_loop.py`: feedback produces *proposed* scoring adjustments that the user approves; career facts are never modified automatically. |
 | P2 Interview agent | **Not started** | |

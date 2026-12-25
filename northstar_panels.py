@@ -601,6 +601,11 @@ SCRIPT = r"""
   });
   function renderLifecycle(holder, key, data, message, isError) {
     const app = data.application, labels = data.labels;
+    const row = holder.closest('.job-row');
+    if (row && data.history.some(event => event.to_status === 'Applied')) {
+      row.dataset.applied = 'true';
+      filterJobs();
+    }
     const nodes = [];
     if (message) nodes.push(el('p', {class: isError ? 'error' : 'success', role: 'status', text: message}));
     nodes.push(el('p', {}, el('span', {class: 'pill ' + pillClass(app.status), text: app.status.toUpperCase()}),
