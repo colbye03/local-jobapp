@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.1"
+ENGINE_VERSION = "fit-1.2"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -509,7 +509,6 @@ def _snippet(text, focus=None, limit=320):
 _HEADINGS = (
     ("ignore", re.compile(r"\b(?:benefits?|perks|compensation|salary|pay|about us|who we are|equal|eeo|culture|"
                           r"values|why join|accommodations?|privacy)\b", re.I)),
-    ("preferred", re.compile(r"\b(?:preferred|nice to have|bonus|desired|a plus)\b", re.I)),
     ("responsibility", re.compile(r"\b(?:responsibilit\w+|what you(?:'|’)?ll do|what you will do|the role|your "
                                   r"impact|duties|day[- ]to[- ]day|in this role|accountabilit\w+|you will)\b", re.I)),
     ("required", re.compile(r"\b(?:required|requirements?|qualifications?|must have|what you(?:'|’)?ll need|what "
@@ -527,14 +526,24 @@ SKILL_LINE_WEIGHT = {"required": 2.0, "preferred": 1.5, "responsibility": 1.0, "
 
 def _heading_kind(line):
     stripped = line.rstrip().rstrip(":").strip()
+    qualification = job_validation.qualification_heading_kind(stripped)
+    if qualification:
+        return qualification
     words = stripped.split()
     colon = line.rstrip().endswith(":")
     if (not 1 <= len(words) <= 7 or len(stripped) > 60 or stripped.endswith(".")
             or any(char.isdigit() for char in stripped)):
         return None
-    if not colon and not all(word[0].isupper() for word in words if word[0].isalpha()):
+    preferred = job_validation.PREFERRED_QUALIFICATION_HEADING.search(stripped)
+    if not colon and not preferred and not all(word[0].isupper() for word in words if word[0].isalpha()):
         return None
-    return next((kind for kind, pattern in _HEADINGS if pattern.search(stripped)), "general" if colon else None)
+    heading = next((kind for kind, pattern in _HEADINGS if pattern.search(stripped)),
+                   "general" if colon else None)
+    if heading == "ignore":
+        return heading
+    if preferred or job_validation.OPTIONAL_QUALIFICATION.search(stripped):
+        return "preferred"
+    return heading
 
 
 def extract_lines(description):
@@ -552,10 +561,14 @@ def extract_lines(description):
             continue
         for piece in re.split(r"(?<=[.;!?])\s+(?=[A-Z])", line) if len(line) > 300 else [line]:
             piece = piece.strip()
-            if len(piece) >= 20 and piece not in seen and counts[section] < LINE_CAPS[section]:
+            kind = section
+            if section in {"required", "preferred"}:
+                kind = ("required" if job_validation.qualification_is_required(piece, section == "required")
+                        else "preferred")
+            if len(piece) >= 20 and piece not in seen and counts[kind] < LINE_CAPS[kind]:
                 seen.add(piece)
-                counts[section] += 1
-                lines.append({"text": piece, "kind": section})
+                counts[kind] += 1
+                lines.append({"text": piece, "kind": kind})
     return lines
 
 

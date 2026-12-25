@@ -118,10 +118,13 @@ SOFT_QUALIFICATION_HEADING = re.compile(
     r"^(?:you might be a good fit if you|as an ideal candidate, you will have|"
     r"this might be for you if you have some of the following)\s*:?\s*$", re.I,
 )
-NEXT_HEADING = re.compile(
+PREFERRED_QUALIFICATION_HEADING = re.compile(
     r"^(?:preferred(?: qualifications| requirements| skills| experience|$)|"
     r"desired|desirable|nice to have|you may also have|"
-    r"bonus points|about (?:us|the|our)|"
+    r"bonus points)\b", re.I,
+)
+NEXT_HEADING = re.compile(
+    PREFERRED_QUALIFICATION_HEADING.pattern + r"|^(?:about (?:us|the|our)|"
     r"salary|compensation|benefits|we offer|our commitment|equal opportunity|"
     r"this role (?:is|will)|how to apply|the pay range|job details|responsibilities|"
     r"personal attributes|leveling)\b", re.I,
@@ -485,6 +488,24 @@ def base_pay_check(job, location, profile=None):
     return pay
 
 
+def qualification_heading_kind(line):
+    line = line.strip().rstrip(":")
+    if REQUIRED_HEADING.fullmatch(line):
+        return "required"
+    if SOFT_QUALIFICATION_HEADING.fullmatch(line):
+        return "preferred"
+    return None
+
+
+def qualification_is_required(line, default_required=False):
+    """Keep independent mandatory clauses; a soft section alone never makes an item required."""
+    mandatory = MANDATORY_QUALIFICATION.search(NEGATED_QUALIFICATION.sub("", line))
+    clauses = re.split(r";|,\s*(?=(?:ideally|preferably|preferred|bonus|nice to have)\b)|"
+                       r"(?<=[.!?])\s+", line, flags=re.I)
+    return bool(mandatory or default_required and any(
+        len(clause.strip()) >= 12 and not OPTIONAL_QUALIFICATION.search(clause) for clause in clauses))
+
+
 def qualification_check(job):
     description = job.get("description", "")
     started = False
@@ -492,22 +513,15 @@ def qualification_check(job):
     requirements = []
     for line in description.splitlines():
         line = line.strip().lstrip("- ").rstrip(":")
-        if REQUIRED_HEADING.fullmatch(line):
-            started = default_required = True
-            continue
-        if SOFT_QUALIFICATION_HEADING.fullmatch(line):
-            started, default_required = True, False
+        heading = qualification_heading_kind(line)
+        if heading:
+            started, default_required = True, heading == "required"
             continue
         if not started:
             continue
         if NEXT_HEADING.search(line):
             break
-        mandatory = MANDATORY_QUALIFICATION.search(NEGATED_QUALIFICATION.sub("", line))
-        clauses = re.split(r";|,\s*(?=(?:ideally|preferably|preferred|bonus|nice to have)\b)|"
-                           r"(?<=[.!?])\s+", line, flags=re.I)
-        if len(line) >= 12 and (mandatory or default_required and any(
-                len(clause.strip()) >= 12 and not OPTIONAL_QUALIFICATION.search(clause)
-                for clause in clauses)):
+        if len(line) >= 12 and qualification_is_required(line, default_required):
             requirements.append(line[:400])
     travel = list(TRAVEL.finditer(description))
     return {

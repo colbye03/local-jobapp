@@ -163,6 +163,91 @@ class CorpusTests(unittest.TestCase):
         self.assertIn("Designed Snowflake models for a different synthetic client.", [i["text"] for i in second])
 
 
+class QualificationAlignmentTests(unittest.TestCase):
+    def test_optional_source_items_are_preferred_and_not_required_technical_gaps(self):
+        for source, text in (
+            ("Lever: egen", "Experience with Classic Machine Learning (neural nets, training, tuning) "
+             "is a strong plus"),
+            ("Ashby: perplexity", "Bonus: background in browser security, endpoint management, "
+             "or data loss prevention."),
+        ):
+            with self.subTest(source=source):
+                heading = "Minimum Qualifications" if source == "Lever: egen" else "QUALIFICATIONS"
+                body = (heading + "\nExperience with Azure Data Factory pipelines.\n"
+                        + text + "\nCompensation\n" + BAND + "\nAbout us:\n"
+                        + "This fictional employer builds data platforms for enterprise customers. " * 5)
+                job = make_job(source=source, description=body)
+                lines = job_fit.extract_lines(body)
+                self.assertEqual(next(line["kind"] for line in lines if line["text"] == text), "preferred")
+                self.assertNotIn(text, job["validation"]["requirements"]["required"])
+                technical = evaluate(job)["categories"]["technical"]
+                self.assertFalse(technical["neutral"])
+                self.assertFalse(any(gap["text"].startswith("Requirement not matched") and
+                                     gap["excerpt"] == text for gap in technical["gaps"]))
+                if source == "Lever: egen":
+                    required = evaluate(make_job(description=body.replace(
+                        "is a strong plus", "is required")))["categories"]["technical"]
+                    self.assertGreater(technical["score"], required["score"])
+                    self.assertTrue(any(gap["text"].startswith("Requirement not matched")
+                                        for gap in required["gaps"]))
+
+    def test_mixed_and_negated_clauses_keep_the_same_requirement_kind_as_validation(self):
+        items = [
+            ("Python is required; Java is preferred but not required.", "required"),
+            ("Professional fluency in English is mandatory; Arabic is a bonus.", "required"),
+            ("5+ years of technical pre-sales experience, ideally with Open Source technologies.", "required"),
+            ("Experience with Python plus SQL.", "required"),
+            ("Technical pre-sales experience is preferred but not required.", "preferred"),
+            ("Cloud experience is not required.", "preferred"),
+            ("Bonus: background in browser security.", "preferred"),
+        ]
+        body = "Required Qualifications\n" + "\n".join(text for text, _ in items)
+        self.assertEqual(job_fit.extract_lines(body), [{"text": text, "kind": kind} for text, kind in items])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         [text for text, kind in items if kind == "required"])
+
+    def test_soft_headings_keep_explicit_minimums_without_hardening_unmarked_preferences(self):
+        mixed = ("Ideally, 12+ years of related experience in a customer facing role, minimum 7 years "
+                 "of pre-sales experience while navigating complex enterprise software sales cycles "
+                 "with multiple stakeholders")
+        items = [
+            (mixed, "required"),
+            ("Must have: Professional fluency in English", "required"),
+            ("Preferred: Professional fluency in Arabic", "preferred"),
+            ("Comfortable working with AI coding tools, and building AI agents", "preferred"),
+        ]
+        for heading in ("As an ideal candidate, you will have:",
+                        "YOU MIGHT BE A GOOD FIT IF YOU",
+                        "This might be for you if you have some of the following:"):
+            with self.subTest(heading=heading):
+                body = heading + "\n" + "\n".join(text for text, _ in items)
+                self.assertEqual(job_fit.extract_lines(body),
+                                 [{"text": text, "kind": kind} for text, kind in items])
+                self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                                 [text for text, kind in items if kind == "required"])
+        body = "Required Qualifications\n" + mixed + "\nYou may also have:\nA MongoDB Certification"
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": mixed, "kind": "required"}, {"text": "A MongoDB Certification", "kind": "preferred"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"], [mixed])
+        body = "Desirable Skills, Knowledge, and Experience\nBusiness Fluency in German\nBonus Points"
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Business Fluency in German", "kind": "preferred"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required_count"], 0)
+        for heading in ("Bonus compensation:", "Preferred benefits:"):
+            with self.subTest(heading=heading):
+                body = "Required Qualifications\n" + mixed + "\n" + heading + "\nAnnual stock awards."
+                self.assertEqual(job_fit.extract_lines(body), [{"text": mixed, "kind": "required"}])
+
+    def test_optional_lines_use_their_own_cap_without_hiding_later_requirements(self):
+        optional = [f"Experience with cloud platform {number} is a strong plus." for number in range(26)]
+        required = "Experience with Python plus SQL."
+        lines = job_fit.extract_lines("Minimum Qualifications\n" + "\n".join(optional + [required]))
+        self.assertEqual(lines, [{"text": text, "kind": "preferred"} for text in optional[:10]] +
+                         [{"text": required, "kind": "required"}])
+
+
 class ExplanationTests(unittest.TestCase):
     def test_result_is_json_serialisable_and_explains_every_category(self):
         result = evaluate()
