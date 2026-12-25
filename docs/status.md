@@ -8,7 +8,7 @@ Reference deployment: a GMKtec M6 Ultra mini PC, Ubuntu on WSL, CPU-only inferen
 
 ```sh
 pip install -r requirements-gmail.txt
-python -m unittest discover -v     # 328 tests; no private data, credentials, network or model required
+python -m unittest discover -v     # 656 tests; 13 skipped on Windows
 ```
 
 * The suite passes on Python 3.14 (Windows, and Linux on the mini PC) and on Python 3.12 (Linux, clean virtual environment with only `requirements-gmail.txt`). On Windows with Python 3.12 (not a supported target), two dashboard tests fail: one is a confirmed missing `os.fchmod` (Windows only gained it in Python 3.13); the other is a dropped HTTP connection in the dashboard test that was not investigated further.
@@ -35,6 +35,17 @@ python -m unittest discover -v     # 328 tests; no private data, credentials, ne
 | Observability | Partial | Cycle, source-run and inference-call records live in SQLite and the dashboard. No structured JSON logging or metrics export. |
 | Backup and recovery | Implemented | See [`backup-and-recovery.md`](backup-and-recovery.md). A real backup (123 files) was verified, restored to a scratch directory, compared file by file and database by row count, and the full suite then passed from the restored copy. Backups are on the same machine until copied elsewhere. |
 | Frontend | Implemented | The redesigned UI plus pipeline, analytics, profile and operations views were exercised in a real browser (desktop and mobile widths). That check is a manual script, **not part of CI**. |
+
+## P1 mini-PC qualification benchmark
+
+The first controlled run used `benchmark_qualification.py` and its 14-case, synthetic, manually labeled dataset against the already-running `qwen-3b.gguf` inference server on 2026-12-25. Reproduce on the mini PC with `python3 benchmark_qualification.py`; run the focused harness tests with `python -m unittest -q test_benchmark_qualification`. The runner prefers the ignored, host-local `qualification_benchmark_cases.json` when present; otherwise it uses the checked-in, sanitized fictional fixture at `data/qualification_benchmark_cases.json`. The host-local run and checked-in fixture use different candidate settings, so their scores are not directly comparable. The benchmark does not invoke Northstar's deterministic screening rules, so these measurements describe raw model extraction/classification, not end-to-end recommendations.
+
+* **Output validity:** 14/14 schema-valid JSON responses.
+* **Decision quality:** location 4/14 exact (eligible precision 1/1, recall 1/9); Texas salary region 3/14; salary low/high 6/14 each; target status 6/14; qualification 3/14 (strong precision 3/3, recall 3/11); application history 12/14; travel 11/14.
+* **Evidence:** 19/39 required evidence claims had exact source quotes; 14 were missing and 6 were supplied without an exact source match. Of 35 nonempty quotes, 28 matched exactly (20% quote-mismatch rate). This literal citation check is **not** a semantic hallucination-rate measurement.
+* **Performance:** mean serial request latency 9.262 s; p95 12.684 s; mean generation throughput 20.39 tokens/s. Linear inference-only estimates are 7.7 minutes for 50 jobs, 15.4 minutes for 100, and 46.3 minutes for 300; discovery and persistence are excluded.
+* **Resources and limits:** server RSS after the run was 3,803 MiB and the reported high-water mark was 3,803 MiB; sampled CPU use averaged 198% of one core. Model initialization, true time-to-first-token (the client uses non-streaming responses), and GPU utilization were not measured. One benchmark run is not a stability estimate.
+* **Assessment:** do not use this 3B configuration for autonomous qualification without substantial improvement; valid JSON did not translate into reliable eligibility, pay, or qualification decisions. Do not replace the working model based on this run alone. Afterward, the loopback health endpoint still returned 200 while `systemctl` reported `ed-northstar-llm.service` inactive, so service supervision/ownership also remains to be investigated before model swaps.
 
 ## Discovery coverage today
 
