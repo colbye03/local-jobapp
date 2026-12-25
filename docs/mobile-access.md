@@ -53,7 +53,7 @@ Tailscale references (check them again at setup time; commands and console wordi
 | Host / Origin / CSRF | A private request is accepted only under a `*.ts.net` host that **you configured**, and only if the proxy context is consistent (HTTPS, matching `X-Forwarded-Host`, a single tailnet source address, no unexpected proxy headers). A *loopback* request that carries any forwarding header is rejected, so a local process cannot impersonate the proxy. The expected `Origin` is derived from the accepted Host, never from a header. CSRF tokens and the existing session checks are unchanged. |
 | Optional account allowlist | `tailscale_users` limits access to named Tailscale logins, in addition to the application sign-in. |
 | Résumé downloads and private career data | Same authenticated, `Cache-Control: no-store` routes as on desktop. The service worker never handles them. |
-| Data on the phone | The service worker keeps an **exact allowlist of public assets** (icons, mark, offline page) and nothing else. It never stores pages, API responses, chat, approvals or downloads. No IndexedDB and no offline copy of your jobs. `localStorage` holds only the theme choice. Signing out clears the cookie. |
+| Data on the phone | The service worker keeps an **exact allowlist of public assets** (icons, mark, offline page) and nothing else. It never stores pages, API responses, chat, approvals or downloads. No IndexedDB and no offline copy of your jobs. `localStorage` holds only the theme choice. Signing out clears the cookie. When the result-management change is present, it keeps one opaque, short-lived undo token in `sessionStorage` for the current tab (no job data); the phone layout adds nothing of its own to storage. |
 | Offline | Opening the app offline shows a notice, never a stale private page. Writes attempted offline fail visibly with "Nothing was saved or sent." and are never queued or replayed. |
 | Lost phone | `job_dashboard.py --revoke-sessions` ends every browser session; remove the device from the Tailscale admin console. |
 
@@ -75,11 +75,35 @@ desktop layout unchanged. Tablets in portrait use the phone layout.
 | Application and interview status | **Pipeline** |
 | Chat with Northstar | **Chat** (composer stays above the tab bar) |
 | Scheduled searches and source health | **Schedule & agents** and **Source health** under **More** |
-| Dismiss, archive, restore, clear results | Provided by the result-management change; the phone layout reuses its controls (touch-sized, confirmation and undo preserved) |
+| Dismiss, archive, restore, clear results | Provided by the result-management change; the phone layout reuses its controls and its confirmation and undo (see *Managing results on the phone* below) |
 | Review and approve application drafts | Provided by the application-review change (**Application review** under **More**). The phone never submits an application: approval is not "Applied", and real submission stays disabled until that feature enables it |
 
 If the two features in the last rows are not merged into your installation, those controls simply do not appear; the
 mobile layout detects them rather than depending on them.
+
+### Managing results on the phone
+
+When the result-management change is present, the phone presents its original controls differently; it adds no
+business logic and calls the same endpoint with the same session, Origin and CSRF checks.
+
+* Every posting row has a 44 px selection checkbox. Selecting one or more rows opens a bar above the tab bar with the
+  count and **Clear**, **Dismiss**, **Archive** and **Restore**. These press the original bulk buttons, so the same
+  confirmation (the browser's own dialog) appears for multiple results and declining changes nothing.
+* The outcome appears as a snackbar with **Undo** while an undo is available. Dismissing, archiving or restoring from
+  inside an open posting returns you to the list and updates it.
+* **Filters** includes a *Result view* row of chips: Active, Dismissed, Archived, Applied and Cleared results. Cleared
+  results are hidden, not deleted, and can be restored from the Cleared view.
+* The optional dismissal reason, **Select visible results** and **Clear Results** sit behind **Manage results** so the
+  postings stay on screen.
+
+Résumé links (Word, PDF preview, Compare with master) are 44 px buttons on phones; on desktop they are unchanged.
+
+### Application review on the phone
+
+**More → Application review** shows the queue only after you tap **Load queue**. It reports what the feature can
+really do: manual confirmation requires the employer's receipt and the exact submitted snapshot, and there is no
+built-in submission. Emergency stop is always reachable. The draft's résumé comes from an authenticated, uncached
+route; nothing from the queue is stored on the phone.
 
 ## Production setup (requires approval)
 
@@ -240,6 +264,7 @@ Use **Chrome**.
 ```sh
 python -m unittest test_private_access test_pwa test_mobile_ui          # policy, service worker, structure
 python -m unittest test_mobile_browser                                  # real browser; skips without Playwright
+python -m unittest test_mobile_integration                              # result controls and Application review; skips if those modules are absent
 python check_northstar_mobile.py out/                                   # screenshots of every view at every size
 ```
 
