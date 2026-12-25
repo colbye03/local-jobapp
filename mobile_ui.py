@@ -71,7 +71,9 @@ def chrome(watchlist_count=0):
 
 STYLE = r"""
 /* ---- Mobile and installed-app presentation (see mobile_ui.py). Desktop rules above are untouched. ---- */
-#m-chrome,.m-detail-bar,.m-chips,.m-filter-more{display:none}
+#m-chrome,.m-detail-bar,.m-chips,.m-filter-more,.m-chip-caption{display:none}
+/* The dashboard's own button:not(.nav button) rule is more specific than one class, so double the class. */
+.m-manage-toggle.m-manage-toggle{display:none}
 .filters .m-filter-toggle{display:none}
 .m-searchrow{display:contents}
 @media (pointer:coarse) and (min-width:851px){
@@ -198,11 +200,16 @@ STYLE = r"""
   .job-group>p,.alert-group>p{padding:8px 4px}
   .job-row{border:1px solid var(--line);border-radius:16px;margin:0 0 10px;overflow:hidden;box-shadow:var(--shadow)}
   .job-row>summary{display:grid;grid-template-columns:minmax(0,1fr) 20px;gap:10px 8px;align-items:start;padding:14px;min-height:72px}
+  .job-row>summary:has(>.result-selection){grid-template-columns:44px minmax(0,1fr) 20px;gap:10px 6px;padding-left:4px}
   .job-row>summary:active{background:var(--surface-3)}
-  .job-row>summary>span:first-child{grid-column:1;min-width:0}
+  .job-row>summary>span:not(.row-pay){grid-column:1;min-width:0}
+  .job-row>summary:has(>.result-selection)>span:not(.row-pay){grid-column:2}
+  .job-row>summary>.result-selection{grid-column:1;grid-row:1/3;align-self:start;justify-content:center;width:44px;height:44px;min-height:44px;margin:-6px 0 0}
   .job-row>summary::after{grid-column:2;grid-row:1;align-self:center}
-  .job-row>summary>span:first-child strong{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;font-size:1rem}
+  .job-row>summary:has(>.result-selection)::after{grid-column:3}
+  .job-row>summary>span:not(.row-pay) strong{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;font-size:1rem}
   .job-row>summary>.row-pay{grid-column:1/-1;grid-row:2;display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
+  .job-row>summary:has(>.result-selection)>.row-pay{grid-column:2/-1}
   .job-row>summary>.row-pay small{margin:0}
   .job-row>summary .fit-chip{order:-1;margin:0;padding:4px 9px;font-size:.78rem;border-radius:8px}
   .job-row[open]{overflow:visible;box-shadow:none}
@@ -211,23 +218,63 @@ STYLE = r"""
   .job-row[open]>.job-evidence{position:fixed;inset:0;z-index:50;display:flex;flex-direction:column;overflow-y:auto;overscroll-behavior:contain;
     -webkit-overflow-scrolling:touch;background:var(--page);padding:0 var(--m-gap) calc(env(safe-area-inset-bottom,0px) + 40px);border:0}
   .job-row[open]>.job-evidence>*{flex:none}
-  .m-detail-bar{display:flex;order:-3;position:sticky;top:0;z-index:3;align-items:center;gap:6px;margin:0 calc(var(--m-gap) * -1);
+  .m-detail-bar{display:flex;order:-4;position:sticky;top:0;z-index:3;align-items:center;gap:6px;margin:0 calc(var(--m-gap) * -1);
     padding:calc(env(safe-area-inset-top,0px) + 6px) var(--m-gap) 6px 6px;background:var(--page);border-bottom:1px solid var(--line)}
   .m-detail-bar button.m-back{width:48px;min-height:48px;padding:0;border:0;background:transparent;color:var(--accent);border-radius:12px;flex:none}
   .m-detail-bar .m-svg{width:26px;height:26px}
   .m-detail-title{min-width:0;flex:1;line-height:1.25}
   .m-detail-title strong{display:block;font-size:1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .m-detail-title small{display:block;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .job-evidence>.fit-panel{order:-2;margin:14px 0 4px}
-  .job-evidence>.toolbar{order:-1;display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}
+  .job-evidence>.fit-panel{order:-3;margin:14px 0 4px}
+  .job-evidence>.toolbar{order:-2;display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}
   .job-evidence>.toolbar>a,.job-evidence>.toolbar>button,.job-evidence>.toolbar>span{width:100%;min-height:48px;text-align:center;justify-content:center}
   .job-evidence>.toolbar>.generate-resume{grid-column:1/-1}
   .job-evidence>.toolbar>span{display:flex;align-items:center;color:var(--muted)}
+  .job-evidence>.result-state,.job-evidence>.result-reconsidered,.job-evidence>.result-actions{order:-1}
+  .job-evidence>.result-state{padding:14px 2px 0;font-size:.8rem;font-weight:650;color:var(--muted)}
+  .job-evidence>.result-state::before{content:"Result status: ";font-weight:500}
+  .job-evidence>.result-reconsidered:empty{display:none}
+  .job-evidence>.result-actions{margin:4px 0 8px!important}
   .job-evidence>.muted{padding-top:12px}
   .fit-total{font-size:2.4rem}
   .evidence-grid{grid-template-columns:1fr}
   .description{max-height:55vh;-webkit-overflow-scrolling:touch}
   .resume-versions{order:0}
+
+  /* Result management (supplied by the result-management change). Every rule is inert when its markup is absent.
+     The panel is collapsed behind a toggle, the result view is a chip row, bulk actions live in a thumb-reach bar
+     and the last outcome (with Undo) is a snackbar. All of them drive the original controls. */
+  .m-manage-toggle.m-manage-toggle{display:flex;align-items:center;justify-content:space-between;width:100%;min-height:48px;margin:8px 0 0;padding:0 14px;border-radius:14px;
+    border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:.9rem;font-weight:650}
+  .m-manage-toggle::after{content:"";width:8px;height:8px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin-right:4px;transition:transform .15s}
+  .m-manage-toggle[aria-expanded="true"]{border-color:var(--accent);color:var(--accent);background:var(--accent-bg)}
+  .m-manage-toggle[aria-expanded="true"]::after{transform:rotate(-135deg)}
+  #result-controls{margin:8px 0 4px;padding:12px 14px;border-radius:14px}
+  #result-controls:not(.m-open){display:none}
+  #result-controls label.m-chipped,#result-controls .bulk-result-action,#result-controls #undo-results{display:none}
+  #result-controls>label{margin-bottom:10px}
+  #result-controls .toolbar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+  #result-controls .toolbar label.result-selection{min-height:44px}
+  #result-controls #clear-results{margin-left:auto}
+  #result-controls .muted{font-size:.8rem;line-height:1.5}
+  #result-action-status:empty{display:none}
+  .m-chip-caption{display:block;margin:12px 2px 0;font-size:.72rem;font-weight:680;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+  .m-filter-more .m-chips{padding-top:6px}
+  #m-chrome .m-selbar{position:fixed;left:0;right:0;bottom:var(--m-bottom);z-index:29;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;
+    padding:8px max(var(--m-gap),env(safe-area-inset-right)) 10px max(var(--m-gap),env(safe-area-inset-left));background:var(--sidebar);border-top:1px solid var(--line);
+    box-shadow:0 -10px 24px rgba(0,0,0,.28)}
+  #m-chrome .m-selbar[hidden],#m-chrome .m-snack[hidden]{display:none}
+  html.m-locked #m-chrome .m-selbar{display:none}
+  #m-chrome .m-selbar .m-selcount{grid-column:1/3;align-self:center;font-size:.9rem;font-weight:700;min-width:0}
+  #m-chrome .m-selbar button{min-height:46px;padding:0 6px;font-size:.84rem;font-weight:650;white-space:nowrap}
+  #m-chrome .m-selbar button[data-action="dismiss"]{color:var(--negative)}
+  #m-chrome .m-selbar button:disabled{opacity:.45}
+  #m-chrome .m-snack{position:fixed;left:var(--m-gap);right:var(--m-gap);bottom:calc(var(--m-bottom) + 12px);z-index:71;display:flex;align-items:center;gap:10px;
+    padding:6px 8px 6px 16px;border-radius:14px;background:var(--surface-3);color:var(--ink);border:1px solid var(--line-strong);box-shadow:0 12px 32px rgba(0,0,0,.4)}
+  html.m-selecting #m-chrome .m-snack{bottom:calc(var(--m-bottom) + 122px)}
+  #m-chrome .m-snack[data-tone="error"]{border-color:var(--negative);color:var(--negative)}
+  #m-chrome .m-snack span{flex:1;min-width:0;padding:6px 0;font-size:.88rem;line-height:1.4}
+  #m-chrome .m-snack button{min-height:44px;padding:0 14px;border:0;background:transparent;color:var(--accent);font-weight:720}
 
   /* Tables become cards (labels are added by the script). */
   .table-wrap{overflow:visible;margin:8px 0}
@@ -563,9 +610,11 @@ SCRIPT = pwa.REGISTRATION_SCRIPT + r"""
       return [option.value, chip];
     });
     const sync = () => chips.forEach(([value, chip]) => chip.setAttribute('aria-checked', String(select.value === value)));
-    filters.addEventListener('input', sync);
+    select.addEventListener('input', sync);
+    select.addEventListener('change', sync);
     sync();
     select.closest('label')?.classList.add('m-chipped');
+    if (into) into.append(el('span', {class: 'm-chip-caption', text: label}));
     (into || filters).append(group);
     return select;
   }
@@ -592,8 +641,16 @@ SCRIPT = pwa.REGISTRATION_SCRIPT + r"""
     filters.append(more);
     const arrangement = chipGroup('job-arrangement', 'Work arrangement',
       {'': 'Any arrangement', remote: 'Remote', hybrid: 'DFW hybrid', onsite: 'DFW onsite', unknown: 'Unknown'}, more);
-    const flag = () => { toggle.dataset.active = String(Boolean(arrangement?.value)); toggle.textContent = arrangement?.value ? 'Filters ·1' : 'Filters'; };
+    // Provided by the result-management change; absent otherwise.
+    const visibility = chipGroup('job-visibility', 'Result view',
+      {active: 'Active', dismissed: 'Dismissed', archived: 'Archived', applied: 'Applied', cleared: 'Cleared'}, more);
+    const flag = () => {
+      const changed = (arrangement?.value ? 1 : 0) + (visibility && visibility.value !== 'active' ? 1 : 0);
+      toggle.dataset.active = String(changed > 0);
+      toggle.textContent = changed ? `Filters ·${changed}` : 'Filters';
+    };
     filters.addEventListener('input', flag);
+    visibility?.addEventListener('change', flag);
     flag();
   })();
 
@@ -661,6 +718,82 @@ SCRIPT = pwa.REGISTRATION_SCRIPT + r"""
     else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
+
+  // ---- Result management: phone presentation of the controls supplied by the result-management change ----
+  // Everything here drives the original buttons and reads their state, so the confirmation, undo and API contract
+  // stay in one place. Nothing is stored: the outcome message is mirrored from the page and never persisted.
+  (() => {
+    const controls = document.getElementById('result-controls');
+    const count = document.getElementById('result-selection-count');
+    const selectAll = document.getElementById('select-all-results');
+    const status = document.getElementById('result-action-status');
+    const undo = document.getElementById('undo-results');
+    if (!controls || !count || !selectAll || !status || !undo) return;
+    const bulk = new Map($$('.bulk-result-action').map(button => [button.dataset.action, button]));
+
+    const toggle = el('button', {type: 'button', class: 'm-manage-toggle', 'aria-expanded': 'false', 'aria-controls': 'result-controls', text: 'Manage results'});
+    toggle.addEventListener('click', () => {
+      const open = !controls.classList.contains('m-open');
+      controls.classList.toggle('m-open', open);
+      toggle.setAttribute('aria-expanded', String(open));
+    });
+    controls.before(toggle);
+
+    const bar = el('div', {id: 'm-selbar', class: 'm-selbar', role: 'region', 'aria-label': 'Selected postings', hidden: ''});
+    const selected = el('span', {class: 'm-selcount', 'aria-live': 'polite'});
+    const clear = el('button', {type: 'button', 'aria-label': 'Clear selection', text: 'Clear'});
+    const labels = {dismiss: 'Dismiss', archive: 'Archive', restore: 'Restore'};
+    const proxies = [...bulk.keys()].filter(action => labels[action]).map(action => {
+      const proxy = el('button', {type: 'button', 'data-action': action, text: labels[action]});
+      proxy.addEventListener('click', () => bulk.get(action).click());
+      return proxy;
+    });
+    bar.append(selected, clear, ...proxies);
+    clear.addEventListener('click', () => {
+      selectAll.checked = false;
+      selectAll.dispatchEvent(new Event('change', {bubbles: true}));
+    });
+    const syncSelection = () => {
+      const number = Number.parseInt(count.textContent, 10) || 0;
+      selected.textContent = number === 1 ? '1 selected' : `${number} selected`;
+      bar.hidden = number === 0;
+      root.classList.toggle('m-selecting', number > 0 && phone.matches);
+      for (const proxy of proxies) proxy.disabled = bulk.get(proxy.dataset.action).disabled;
+    };
+    new MutationObserver(syncSelection).observe(count, {childList: true, characterData: true, subtree: true});
+    for (const button of bulk.values()) new MutationObserver(syncSelection).observe(button, {attributes: true, attributeFilter: ['disabled']});
+    phone.addEventListener('change', syncSelection);
+
+    const snack = el('div', {id: 'm-snack', class: 'm-snack', role: 'status', 'aria-live': 'polite', hidden: ''});
+    const message = el('span');
+    const undoProxy = el('button', {type: 'button', text: 'Undo', hidden: ''});
+    snack.append(message, undoProxy);
+    undoProxy.addEventListener('click', () => { snack.hidden = true; undo.click(); });
+    let snackTimer = 0;
+    const syncUndo = () => { undoProxy.hidden = undo.hidden || status.className !== 'success'; undoProxy.disabled = undo.disabled; };
+    const showOutcome = () => {
+      const text = status.textContent.trim();
+      clearTimeout(snackTimer);
+      if (!text || !phone.matches) { snack.hidden = true; return; }
+      message.textContent = text;
+      snack.dataset.tone = status.className === 'error' ? 'error' : 'info';
+      snack.hidden = false;
+      syncUndo();
+      if (status.className !== 'error' && !/^Saving/.test(text)) snackTimer = setTimeout(() => { snack.hidden = true; }, 10000);
+    };
+    new MutationObserver(showOutcome).observe(status, {childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class']});
+    new MutationObserver(syncUndo).observe(undo, {attributes: true, attributeFilter: ['hidden', 'disabled']});
+    chrome.append(bar, snack);
+    syncSelection();
+
+    // A posting that no longer matches (for example after Dismiss) must not leave its full-screen detail open.
+    // Closing it through the normal path also pops the history entry the detail pushed.
+    document.addEventListener('result-filtered', () => { if (openRow && openRow.hidden) openRow.open = false; });
+    // A previous outcome must not sit on top of the next posting's detail.
+    document.addEventListener('toggle', event => {
+      if (event.target instanceof HTMLElement && event.target.matches('.job-row') && event.target.open && !/^Saving/.test(message.textContent)) snack.hidden = true;
+    }, true);
+  })();
 
   // ---- Tables become labelled cards on phones (CSS does the layout; this supplies labels and roles) -----
   function labelTable(table) {
