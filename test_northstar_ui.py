@@ -77,7 +77,8 @@ class PresentationTests(unittest.TestCase):
         self.assertIn('nonce="test-nonce"', body)
         self.assertIn("/api/session", body)
         self.assertIn("Windows desktop", body)
-        self.assertNotIn("/api/session", job_dashboard.render_connect("test-nonce"))
+        self.assertIn("location.hash", body)
+        self.assertNotIn("location.hash", job_dashboard.render_connect("test-nonce"))
 
 
 if __name__ == "__main__":

@@ -95,3 +95,8 @@ class BrowserSessions:
         with closing(self.connect()) as db, db:
             db.execute("DELETE FROM browser_tokens WHERE token_hash = ? AND purpose = 'session'",
                        (token_hash(token),))
+
+    def revoke_all(self):
+        """End every browser session and discard unused sign-in links (for example after losing a phone)."""
+        with closing(self.connect()) as db, db:
+            return db.execute("DELETE FROM browser_tokens").rowcount
