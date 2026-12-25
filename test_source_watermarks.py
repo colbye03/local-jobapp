@@ -150,6 +150,20 @@ class CoverageTests(WatermarkCase):
         self.assertEqual(marks.carry_forward(previous, [], coverage, marks._iso(now - 8 * DAY),
                                              key=lambda job: job["url"], now=now), [])
 
+    def test_partial_sources_keep_their_previous_postings_and_never_shrink_the_result_set(self):
+        now = at(2026, 1, 13, 18)
+        previous = [{"url": "u1", "source": "Greenhouse: acme"}, {"url": "u2", "source": "Greenhouse: acme"},
+                    {"url": "u3", "source": "Lever: other"}]
+        coverage = {"Greenhouse: acme": {"status": "partial", "issues": ["page 2 failed"]},
+                    "Lever: other": {"status": "searched", "matches": 0}}
+        current = [{"url": "u1", "source": "Greenhouse: acme"}]
+        carried = marks.carry_forward(previous, current, coverage, marks._iso(now - HOUR),
+                                      key=lambda job: job["url"], now=now)
+        self.assertEqual([job["url"] for job in carried], ["u2"])
+        self.assertEqual(carried[0]["carried_forward"]["outcome"], "partial")
+        self.assertEqual(carried[0]["carried_forward"]["reason"], "page 2 failed")
+        self.assertGreaterEqual(len(current) + len(carried), 2)
+
     def test_consecutive_failures_exhaust_retries_and_success_resets(self):
         start = at(2026, 1, 13, 14)
         for number in range(marks.MAX_CONSECUTIVE_FAILURES):
@@ -181,6 +195,58 @@ class CoverageTests(WatermarkCase):
             marks.finish("Gmail", "success", db=self.db)
         with self.assertRaises(ValueError):
             marks.finish("Gmail", "bogus", db=self.db)
+
+
+class CheckpointIsolationTests(WatermarkCase):
+    """Each registry board, platform source and the Gmail alert source has its own checkpoint and window."""
+
+    SOURCES = ("Greenhouse: acme", "Lever: other", "Platform: example feed", "Gmail: LinkedIn and Indeed alert emails")
+
+    def run_all(self, started, outcomes):
+        coverage = {name: ({"status": "searched", "matches": 3} if outcomes.get(name, "ok") == "ok"
+                           else {"status": "failed", "error": "down"}) for name in self.SOURCES}
+        return marks.record_coverage(coverage, started, started + timedelta(minutes=5), db=self.db)
+
+    def test_one_source_failing_while_others_succeed_keeps_its_previous_results(self):
+        first, second = at(2026, 1, 13, 14), at(2026, 1, 13, 18)
+        self.run_all(first, {})
+        self.run_all(second, {"Lever: other": "down"})
+        coverage = {name: ({"status": "searched", "matches": 3} if name != "Lever: other"
+                           else {"status": "failed", "error": "down"}) for name in self.SOURCES}
+        previous = [{"url": f"u{number}", "source": name} for number, name in enumerate(self.SOURCES)]
+        current = [job for job in previous if job["source"] != "Lever: other"]
+        carried = marks.carry_forward(previous, current, coverage, marks._iso(first), key=lambda job: job["url"],
+                                      now=second)
+        self.assertEqual([job["source"] for job in carried], ["Lever: other"])
+        self.assertEqual(len(current) + len(carried), len(previous))
+        failing = marks.get("Lever: other", db=self.db)
+        self.assertEqual((failing["last_status"], failing["good_retrieved"]), ("failure", 3))
+        self.assertEqual(marks.get("Greenhouse: acme", db=self.db)["last_status"], "success")
+
+    def test_a_missed_run_is_recovered_with_that_sources_wider_window(self):
+        eight, noon, five = at(2026, 1, 13, 14), at(2026, 1, 13, 18), at(2026, 1, 13, 23)
+        self.run_all(eight, {})
+        self.run_all(noon, {"Gmail: LinkedIn and Indeed alert emails": "down"})
+        plans = marks.recovery_windows(self.SOURCES, five, default_lookback=HOUR, overlap=HOUR, db=self.db)
+        self.assertEqual(plans["Gmail: LinkedIn and Indeed alert emails"]["start"], eight - HOUR)
+        self.assertEqual(plans["Greenhouse: acme"]["start"], noon - HOUR)
+        self.assertLess(plans["Gmail: LinkedIn and Indeed alert emails"]["start"], plans["Greenhouse: acme"]["start"])
+        self.assertEqual(set(plans), set(self.SOURCES))
+        brand_new = marks.recovery_windows(["Greenhouse: new"], five, default_lookback=HOUR, overlap=HOUR,
+                                           db=self.db)["Greenhouse: new"]
+        self.assertEqual((brand_new["start"], brand_new["last_success_end"]), (five - HOUR, None))
+
+    def test_a_successful_run_moves_only_its_own_checkpoint(self):
+        first, second = at(2026, 1, 13, 14), at(2026, 1, 13, 18)
+        self.run_all(first, {})
+        before = {name: marks.get(name, db=self.db) for name in self.SOURCES}
+        marks.record_coverage({"Lever: other": {"status": "searched", "matches": 1}}, second,
+                              second + timedelta(minutes=5), db=self.db)
+        after = {name: marks.get(name, db=self.db) for name in self.SOURCES}
+        self.assertGreater(after["Lever: other"]["window_end"], before["Lever: other"]["window_end"])
+        for name in self.SOURCES:
+            if name != "Lever: other":
+                self.assertEqual(after[name], before[name], name)
 
 
 class RetryTests(unittest.TestCase):

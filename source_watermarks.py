@@ -371,6 +371,19 @@ def recovery_window(source, now=None, default_lookback=timedelta(days=7), overla
     return recovery_plan(source, now, default_lookback, overlap, max_lookback, db=db)["start"]
 
 
+def recovery_windows(sources, now=None, default_lookback=timedelta(days=7), overlap=timedelta(days=1),
+                     max_lookback=timedelta(days=30), *, db=None):
+    """``recovery_plan`` for each of ``sources``, keyed by name.
+
+    Every source has its own checkpoint, so one source's failure never widens or narrows another's window: a
+    source that missed runs resumes from its own last success, while a healthy one resumes from its latest.
+    """
+    names = list(dict.fromkeys(sources))
+    with _session(db) as connection:
+        return {name: recovery_plan(name, now, default_lookback, overlap, max_lookback, db=connection)
+                for name in names}
+
+
 def lookback_days(start, now=None):
     """Whole days (at least 1, rounded up) from ``start`` to ``now``, for day-granular source queries."""
     return max(1, math.ceil((_dt(now) - _dt(start)).total_seconds() / 86400))
@@ -429,14 +442,16 @@ def stale_sources(now=None, stale_after=DEFAULT_STALE_AFTER, *, db=None):
 
 
 def carry_forward(previous_jobs, current_jobs, coverage, retrieved_at, key, now=None, max_age=timedelta(days=7)):
-    """Earlier jobs of failed or deferred sources, so a failure is never read as "those jobs are gone".
+    """Earlier jobs of failed or partial sources, so an outage is never read as "those jobs are gone".
 
-    ``key`` maps a job to its identity (requisition key). A job already found this run is not repeated. Jobs
-    older than ``max_age`` since originally retrieved are dropped. Returned jobs are copies flagged with
-    ``carried_forward`` (source, original retrieval time, reason).
+    A failed source returned nothing and a partial one returned an incomplete set, so in both cases the earlier
+    postings it supplied stay until a complete run replaces them. ``key`` maps a job to its identity (requisition
+    key). A job already found this run is not repeated. Jobs older than ``max_age`` since originally retrieved are
+    dropped. Returned jobs are copies flagged with ``carried_forward`` (source, original retrieval time, reason and
+    the outcome that kept them).
     """
     now = _dt(now)
-    failed = {name: item for name, item in coverage.items() if _outcome(item) == "failure"}
+    failed = {name: item for name, item in coverage.items() if _outcome(item) in ("failure", "partial")}
     current = {key(job) for job in current_jobs}
     carried = []
     for job in previous_jobs:
@@ -451,7 +466,7 @@ def carry_forward(previous_jobs, current_jobs, coverage, retrieved_at, key, now=
         item = failed[name]
         reason = item.get("error") or "; ".join(str(issue) for issue in item.get("issues", [])) or item.get("status")
         carried.append({**job, "carried_forward": {"source": name, "retrieved_at": _iso(retrieved),
-                                                    "reason": str(reason)[:300]}})
+                                                    "reason": str(reason)[:300], "outcome": _outcome(item)}})
     return carried
 
 

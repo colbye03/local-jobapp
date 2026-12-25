@@ -38,6 +38,7 @@ CATEGORY_LABELS = {
     "growth": "Career growth & strategic value",
 }
 DEFAULT_WEIGHTS = dict(zip(CATEGORIES, (30, 25, 15, 10, 10, 5, 5)))
+DEFAULT_MIN_FIT = 70   # the recommendation threshold out of 100; a saved profile may override it (thresholds.min_fit)
 STRENGTH_LEVELS = ("hands_on", "poc", "customer_architecture", "conceptual")
 ARRANGEMENTS = ("remote", "hybrid", "onsite", "unspecified")
 EMPLOYMENT_TYPES = ("full-time", "contract-to-hire", "contract", "part-time", "temporary")
@@ -157,7 +158,7 @@ FIELDS = (
     _field("weights", "map", DEFAULT_WEIGHTS, "Category weights (%)",
            "Relative importance of each scoring category; they must total 100 (see normalize_weights).",
            keys=CATEGORIES, value_kind="number", min=0, max=100),
-    _field("thresholds.min_fit", "int", 70, "Minimum fit for APPLY/MAYBE",
+    _field("thresholds.min_fit", "int", DEFAULT_MIN_FIT, "Minimum fit for APPLY/MAYBE",
            "Scores below this are SKIP (specification §11).", min=0, max=100),
     _field("thresholds.priority_fit", "int", 85, "Priority fit", "APPLY recommendations at or above this are "
            "marked priority.", min=0, max=100),

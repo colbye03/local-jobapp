@@ -41,11 +41,13 @@ class Context:
     """What an adapter needs from the application, so adapters never import the screening module.
 
     ``plan`` is the candidate-driven ``candidate_search_plan.SearchPlan``; without one the built-in defaults are used,
-    so triage never depends on whether a profile was loaded.
+    so triage never depends on whether a profile was loaded. ``windows`` maps a source's coverage name to its own
+    missed-run recovery plan (``source_watermarks.recovery_windows``); a source that can filter by date asks
+    ``window_start`` rather than assuming the last run succeeded.
     """
 
     def __init__(self, fetch, plain, title_tier, location_decision, *, sleep=time.sleep, clock=time.monotonic,
-                 safety_limit=SAFETY_LIMIT, attempts=3, backoff=2.0, plan=None):
+                 safety_limit=SAFETY_LIMIT, attempts=3, backoff=2.0, plan=None, windows=None):
         self.fetch = fetch
         self.plain = plain
         self.title_tier = title_tier
@@ -56,12 +58,18 @@ class Context:
         self.attempts = attempts
         self.backoff = backoff
         self.plan = plan
+        self.windows = windows or {}
 
     def active_plan(self):
         if self.plan is None:
             import candidate_search_plan
             self.plan = candidate_search_plan.build()
         return self.plan
+
+    def window_start(self, source, default=None):
+        """Start of the recovery window for ``source``; ``default`` when the source has no checkpoint yet."""
+        plan = self.windows.get(source)
+        return plan["start"] if plan else default
 
 
 class RateLimiter:
