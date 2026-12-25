@@ -45,10 +45,10 @@ def chrome(watchlist_count=0):
 <button type="button" class="m-icon" id="m-refresh" aria-label="Refresh">{icon("refresh")}</button></div>
 <div class="m-banner" id="m-banner" role="status" aria-live="polite" hidden></div></header>
 <nav class="m-tabbar" aria-label="Primary">
-<a class="m-tab" data-view="jobs" href="#jobs">{icon("search")}<span>Search</span></a>
-<a class="m-tab" data-view="watchlist" href="#watchlist">{icon("saved")}<span>Saved</span>{badge}</a>
-<a class="m-tab" data-view="pipeline" href="#pipeline">{icon("pipeline")}<span>Pipeline</span></a>
-<a class="m-tab" data-view="chat" href="#chat">{icon("chat")}<span>Chat</span></a>
+<button type="button" class="m-tab" data-view="jobs">{icon("search")}<span>Search</span></button>
+<button type="button" class="m-tab" data-view="watchlist">{icon("saved")}<span>Saved</span>{badge}</button>
+<button type="button" class="m-tab" data-view="pipeline">{icon("pipeline")}<span>Pipeline</span></button>
+<button type="button" class="m-tab" data-view="chat">{icon("chat")}<span>Chat</span></button>
 <button type="button" class="m-tab" id="m-more-tab" aria-haspopup="dialog" aria-expanded="false" aria-controls="m-more">{icon("more")}<span>More</span></button>
 </nav>
 <div class="m-backdrop" id="m-backdrop" hidden></div>
@@ -469,8 +469,12 @@ SCRIPT = pwa.REGISTRATION_SCRIPT + r"""
   addEventListener('pageshow', syncChrome);
   $('#m-refresh').addEventListener('click', () => location.reload());
   for (const tab of tabs) {
+    // The tabs are buttons so the page keeps exactly one set of navigation links (the desktop sidebar).
     // Tapping the current tab returns to the top, as native tab bars do.
-    tab.addEventListener('click', () => { if (tab.getAttribute('aria-current') === 'page') scrollTo({top: 0}); });
+    tab.addEventListener('click', () => {
+      if (tab.getAttribute('aria-current') === 'page') scrollTo({top: 0});
+      else location.hash = '#' + tab.dataset.view;
+    });
   }
 
   // ---- "More" sheet --------------------------------------------------------------------------------------
@@ -601,8 +605,9 @@ SCRIPT = pwa.REGISTRATION_SCRIPT + r"""
     const evidence = $(':scope > .job-evidence', row);
     if (!evidence) return;
     $(':scope > .m-detail-bar', evidence)?.remove();
-    const name = $('summary > span:first-child strong', row)?.textContent || 'Posting';
-    const place = $('summary > span:first-child small', row)?.textContent || '';
+    const summaryText = $('summary > span:not(.row-pay)', row);
+    const name = $('strong', summaryText || row)?.textContent || 'Posting';
+    const place = $('small', summaryText || row)?.textContent || '';
     const back = el('button', {type: 'button', class: 'm-back', 'aria-label': 'Back to results'});
     back.innerHTML = '<svg class="m-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m14.5 5-7 7 7 7"/></svg>';
     back.addEventListener('click', () => { row.open = false; });

@@ -125,13 +125,18 @@ class RenderedPage(unittest.TestCase):
         self.assertGreater(self.html.index('id="m-chrome"'), self.html.index('class="main-content"'))
 
     def test_primary_tabs_point_at_real_sections_and_are_labelled(self):
-        tabs = [attrs for tag, attrs, _ in self.page.tags if tag == "a" and "m-tab" in attrs.get("class", "")]
+        tabs = [attrs for tag, attrs, _ in self.page.tags if tag == "button" and "m-tab" in attrs.get("class", "")
+                and "data-view" in attrs]
         self.assertEqual([tab["data-view"] for tab in tabs], ["jobs", "watchlist", "pipeline", "chat"])
         for tab in tabs:
-            self.assertEqual(tab["href"], "#" + tab["data-view"])
+            self.assertEqual(tab["type"], "button")
             self.assertIn(tab["data-view"], self.page.ids)
         navigation = self.page.find("nav", **{"aria-label": "Primary"})
         self.assertEqual(len(navigation), 1)
+
+    def test_the_phone_shell_adds_no_navigation_links_beside_the_desktop_sidebar(self):
+        chrome = self.html[self.html.index('id="m-chrome"'):]
+        self.assertNotRegex(chrome, r'<a\b[^>]*href="[#/]', "tabs are buttons; the More menu is built from the sidebar at run time")
 
     def test_more_sheet_is_an_accessible_modal_dialog(self):
         sheet = self.page.find("section", id="m-more")[0]
