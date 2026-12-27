@@ -64,7 +64,9 @@ CAPABILITIES = {
     "factual_review": {"acknowledgement_required": True, "contradiction_blocks_approval": True,
                        "semantic_verification": False,
                        "scope": "Keyword review of the headline, tailored résumé slots and free-text answers "
-                                "against verified facts; it never proves a statement is true."},
+                                "against verified facts; only a specific people-management claim against an explicit "
+                                "verified no-direct-reports fact blocks (titles, team sizes and unknown scope are "
+                                "review-only); it never proves a statement is true."},
     "form_completion": "Local verified-answer preparation only; no live employer form filling.",
     "autonomous_submission": False,
     "limitation": "No real employer submission integration is installed. Greenhouse, Lever, Ashby and "

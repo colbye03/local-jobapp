@@ -1412,9 +1412,14 @@ class ResumeReviewGateTests(unittest.TestCase):
     def test_resume_contradicting_a_verified_fact_blocks_approval_until_the_facts_are_corrected(self):
         f = self.start(NO_REPORTS, manager=True)
         draft = f.prepare(questions=SCOPE_QUESTIONS)
-        # The résumé text is verbatim from the user's own résumés, yet it contradicts the verified scope.
-        self.assertTrue({"resume:headline", "resume:summary", "resume:csa.2"}
-                        <= {entry["where"] for entry in self.review(draft)["contradictions"]})
+        # The résumé text is verbatim from the user's own résumés, yet a specific "Managed a team" claim contradicts
+        # the explicit verified scope. The posting-derived manager title and the team-size summary are review items,
+        # not proven contradictions.
+        review = self.review(draft)
+        self.assertEqual([entry["where"] for entry in review["contradictions"]], ["resume:csa.2"])
+        self.assertEqual(review["verified_scope"], {"state": "explicit_none", "basis": f"management_scope: {NO_REPORTS['value']}"})
+        self.assertTrue({"resume:headline", "resume:summary"}
+                        <= {entry["where"] for entry in review["items"] if entry["severity"] == "review"})
         self.assertTrue(any("contradicts the verified candidate fact" in item for item in f.blockers(draft)))
         with self.assertRaisesRegex(agent.AgentError, "contradicts the verified candidate fact"):
             f.approve([draft])
@@ -1492,6 +1497,62 @@ class ResumeReviewGateTests(unittest.TestCase):
         self.assertEqual(f.blockers(honest), [])
         self.assertEqual(f.approve([honest])[0]["state"], "approved")
 
+    def test_valid_ic_target_title_and_team_collaboration_are_review_items_not_blocks(self):
+        f = self.start(NO_REPORTS, title="Director of Engineering")
+        draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
+        edited = self.edit(f, draft, leadership=explicit(
+            "As a senior individual contributor I supported a 20-engineer team on architecture reviews."))
+        review = self.review(edited)
+        # Nothing here is a proven contradiction: a target title and a supported team size are not direct reports.
+        self.assertEqual(review["contradictions"], [])
+        self.assertEqual(f.blockers(edited), [])
+        self.assertEqual(review["verified_scope"]["state"], "explicit_none")
+        title = next(entry for entry in review["items"]
+                     if entry["kind"] == "unverified_claim" and entry["where"] == "resume:headline")
+        self.assertIn("title", {claim["kind"] for claim in title["claims"]})
+        self.assertIn("not proof of direct reports", title["basis"])
+        self.assertTrue(any(entry["kind"] == "headline" for entry in review["items"]))
+        answer = next(entry for entry in review["items"] if entry["where"] == "answer:leadership")
+        self.assertIn("team_size", {claim["kind"] for claim in answer["claims"]})
+        self.assertTrue(all(claim["strength"] == "weak" for claim in answer["claims"]))
+        with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
+            f.approve([edited], acknowledge=False)
+        self.assertEqual(f.approve([edited])[0]["state"], "approved")
+        self.assertEqual(self.approvals(f, edited["id"])[0]["review"]["digest"], review["digest"])
+
+    def test_explicit_no_direct_reports_still_blocks_a_specific_management_claim_in_free_text(self):
+        f = self.start(NO_REPORTS)
+        draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
+        for text in ("Managed a team of 20 engineers.", "I had 5 direct reports.",
+                     "I have no direct reports on paper but managed 20 engineers."):
+            draft = claim = self.edit(f, draft, leadership=explicit(text))
+            self.assertEqual([entry["where"] for entry in self.review(claim)["contradictions"]],
+                             ["answer:leadership"], text)
+            with self.assertRaisesRegex(agent.AgentError, "contradicts the verified candidate fact"):
+                f.approve([claim])
+
+    def test_unknown_or_missing_scope_facts_do_not_hard_block_but_the_claim_needs_review(self):
+        unknown = {"value": "No verified information about direct reports", "evidence": "Synthetic verified fact"}
+        for scope, questions, state in ((unknown, SCOPE_QUESTIONS, "not_established"), (None, QUESTIONS, "absent")):
+            with self.subTest(state=state):
+                f = self.start(scope, manager=True)
+                draft = f.prepare(questions=questions)
+                review = self.review(draft)
+                self.assertEqual(review["verified_scope"]["state"], state)
+                self.assertEqual((review["contradictions"], f.blockers(draft)), ([], []))
+                flagged = next(entry for entry in review["items"]
+                               if entry["kind"] == "unverified_claim" and entry["where"] == "resume:csa.2")
+                self.assertIn("people_management", {claim["kind"] for claim in flagged["claims"]})
+                self.assertIn("not verified is not the same as none", flagged["basis"])
+                with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
+                    f.approve([draft], acknowledge=False)
+                self.assertEqual(f.approve([draft])[0]["state"], "approved")
+                # The same text is blocked once the user verifies an explicit "no direct reports".
+                agent.verify_candidate(f.db, {**FACTS, "management_scope": NO_REPORTS}, directory=f.directory,
+                                       review_attestation=ATTESTATION)
+                again = f.prepare(questions=SCOPE_QUESTIONS)
+                self.assertEqual([entry["where"] for entry in self.review(again)["contradictions"]], ["resume:csa.2"])
+
     def test_bulk_approval_is_all_or_nothing_and_each_draft_needs_its_own_acknowledgement(self):
         f = self.start()
         second_job = posting(2)
@@ -1568,13 +1629,34 @@ class ApplicationReviewClaimTests(unittest.TestCase):
                      "Spark; Databricks; Iceberg; dbt; Airflow", "Lead architecture workshops with customers."):
             self.assertEqual(application_review.claims(text), [], text)
 
-    def test_people_management_claims_are_strong_and_negation_is_respected(self):
-        self.assertEqual(self.kinds("I have no direct reports and never managed a team of 20 engineers."), [])
-        for text in ("Led a team of 20 engineers.", "Supporting a 20-engineer team", "Managed 20 engineers",
-                     "ENGINEERING MANAGER | ENTERPRISE STRATEGY", "Director of Engineering, 20-Person Team"):
-            self.assertIn("strong", {strength for strength, _ in self.kinds(text)}, text)
-        self.assertEqual({strength for strength, _ in self.kinds("No direct reports to date but managed a team of 20")},
-                         {"strong"})
+    def strong(self, text):
+        return [claim["text"].lower() for claim in application_review.claims(text) if claim["strength"] == "strong"]
+
+    def test_only_specific_people_management_claims_are_strong_and_negation_is_respected(self):
+        for text in ("I have no direct reports and never managed a team of 20 engineers.", "I have no direct reports.",
+                     "zero direct reports", "0 direct reports", "No direct reports to date.", "never managed a team",
+                     "My title was manager but I did not manage engineers.", "Reports directly to the CTO; a direct report of the VP"):
+            self.assertEqual(self.strong(text), [], text)
+        for text in ("Managed a team of 20 engineers.", "Managed 20 engineers", "Supervised a distributed team",
+                     "Had 5 direct reports", "Oversaw 12 direct reports", "20 direct reports"):
+            self.assertTrue(self.strong(text), text)
+        # Negation is local: an earlier "no direct reports" must not hide a later specific claim.
+        self.assertEqual(self.strong("No direct reports to date but managed a team of 20"), ["managed a team"])
+        self.assertEqual(self.strong("I have no direct reports on paper but managed 20 engineers."),
+                         ["managed 20 engineers"])
+        self.assertEqual(self.strong("Despite having no formal title I managed a team of 20 engineers"),
+                         ["managed a team"])
+
+    def test_titles_team_sizes_and_leadership_wording_are_review_only(self):
+        for text in ("ENGINEERING MANAGER | ENTERPRISE STRATEGY", "Director of Engineering, 20-Person Team",
+                     "Supporting a 20-engineer team", "Led a team of 20 engineers.",
+                     "Engineering manager leading a team of 20 engineers.", "SENIOR MANAGER, DATA PLATFORM",
+                     "As an individual contributor I supported a team of 20 engineers."):
+            found = application_review.claims(text)
+            self.assertTrue(found, text)
+            self.assertEqual({claim["strength"] for claim in found}, {"weak"}, text)
+        self.assertIn("title", {claim["kind"] for claim in application_review.claims("Director of Engineering")})
+        self.assertIn("team_size", {claim["kind"] for claim in application_review.claims("a 20-engineer team")})
 
     def test_weak_scope_and_credential_wording_is_review_only(self):
         self.assertEqual({strength for strength, _ in self.kinds("SENIOR MANAGER, DATA PLATFORM")}, {"weak"})
@@ -1593,11 +1675,30 @@ class ApplicationReviewClaimTests(unittest.TestCase):
 
     def test_verified_no_direct_reports_is_recognised_from_either_fact(self):
         for facts in ({"management_scope": {"value": "Senior Individual Contributor"}},
-                      {"direct_reports": {"value": "0"}}, {"direct_reports": {"value": "None"}}):
+                      {"management_scope": {"value": "senior individual contributor; no direct reports"}},
+                      {"management_scope": {"value": "zero direct reports (IC)"}},
+                      {"management_scope": {"value": "Individual contributor who supported a 20-engineer team"}},
+                      {"direct_reports": {"value": "0"}}, {"direct_reports": {"value": "None"}},
+                      {"direct_reports": {"value": "zero direct reports (IC)"}}):
             self.assertTrue(application_review.no_reports_basis(facts), facts)
-        for facts in ({}, {"management_scope": {"value": "engineering manager"}},
-                      {"direct_reports": {"value": "5"}}):
-            self.assertEqual(application_review.no_reports_basis(facts), "", facts)
+            self.assertEqual(application_review.scope_state(facts)[0], "explicit_none", facts)
+
+    def test_unknown_mixed_or_positive_scope_is_not_an_explicit_negative(self):
+        values = ("unknown - not verified", "not verified", "Unverified", "No verified information about direct reports",
+                  "None verified", "n/a", "to be confirmed", "individual contributor; previously managed 3 engineers",
+                  "no longer an individual contributor", "formerly an individual contributor", "engineering manager",
+                  "5", "no direct reports but managed a team of 20", "no direct reports (unverified)",
+                  "0 - not verified", "none (unknown)", "individual contributor, to be confirmed")
+        for field in ("management_scope", "direct_reports"):
+            for value in values:
+                facts = {field: {"value": value}}
+                self.assertEqual(application_review.no_reports_basis(facts), "", facts)
+                self.assertEqual(application_review.scope_state(facts), ("not_established", f"{field}: {value}"))
+        self.assertEqual(application_review.scope_state({}), ("absent", ""))
+        self.assertEqual(application_review.scope_state({"management_scope": {"value": ""}}), ("absent", ""))
+        # A later explicit negative still wins over an earlier unknown field.
+        both = {"management_scope": {"value": "unknown"}, "direct_reports": {"value": "0"}}
+        self.assertEqual(application_review.scope_state(both), ("explicit_none", "direct_reports: 0"))
 
 
 if __name__ == "__main__":

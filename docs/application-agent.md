@@ -10,7 +10,7 @@ fill, authenticate to or submit anything.
 | Capability | Status |
 |---|---|
 | Local verified-answer preparation, approvals, manual (user-verified) receipts | Available |
-| Résumé and answer review: the posting-derived headline, unverified claims and free-text answers are presented and must be acknowledged for the exact snapshot; a claim contradicting a verified no-direct-reports fact blocks approval | Available (keyword check only; it does not prove any statement true) |
+| Résumé and answer review: the posting-derived headline, unverified claims and free-text answers are presented and must be acknowledged for the exact snapshot; a specific people-management or direct-report claim contradicting an explicit verified no-direct-reports fact blocks approval (titles, team sizes and unknown/unverified scope are review-only) | Available (keyword check only; it does not prove any statement true) |
 | Assisted hand-off: the exact approved answers, exact résumé and the employer's own apply link, which **you** complete and submit | Available (nothing is transmitted by Northstar) |
 | Read-only Greenhouse application-question discovery for eligible saved postings | Available (synthetic fakes only in tests; never exercised against a real employer here) |
 | Live form filling on an employer site | **Unavailable** |
@@ -69,10 +69,19 @@ Copying is not the same as being consistent with your verified facts, and the he
 
 | Item | What it means | Effect |
 |---|---|---|
-| `contradiction` | A people-management claim (a team size such as "team of 20" or "20-engineer", "direct reports", "managed a team", an engineering-management title) in the headline, a résumé slot or a free-text answer while a verified `management_scope` ("no direct reports", "individual contributor", …) or `direct_reports` (0/none) fact says otherwise. Negated wording such as "I have no direct reports" is skipped. | **Blocks** approval, hand-off and dispatch. Acknowledging cannot clear it: correct the verified facts (the draft becomes stale) or the content, then prepare again. |
-| `headline` | The headline's job title comes from the employer's posting and differs from the master headline. | Shown (with the master headline); needs acknowledgement. |
-| `unverified_claim` | Changed résumé wording about leadership/scope or a credential that no verified fact mentions. | Shown; needs acknowledgement. |
+| `contradiction` | A **specific, non-negated** people-management claim in the headline, a résumé slot or a free-text answer: "had/with/managed 5 direct reports" or "20 direct reports", or a managerial verb plus a people object ("managed a team", "managed 20 engineers", "supervised staff"), **while a verified `management_scope` or `direct_reports` fact explicitly says there are none** ("no direct reports", "individual contributor", "non-managerial", count 0/none/zero). Negation is local to the three words before the claim, so "I have no direct reports but managed 20 engineers" is still blocked, while "I have no direct reports" and "never managed a team" are not claims. | **Blocks** approval, hand-off and dispatch. Acknowledging cannot clear it: correct the verified facts (the draft becomes stale) or the content, then prepare again. |
+| `headline` | The headline's job title comes from the employer's posting and differs from the master headline. | Shown (with the master headline); needs acknowledgement. A target title such as "Director of Engineering" is not evidence you ever had direct reports and is never a contradiction by itself. |
+| `unverified_claim` | Changed résumé wording that no verified fact mentions: a **title** (manager, director, VP), a **team size** ("a 20-engineer team", "team of 20", which an individual contributor can support), "led a team", a credential, or a specific management claim while the verified scope is unknown or absent. | Shown with a scope-aware explanation; needs acknowledgement. Review-only, never a proven contradiction. |
 | `user_attested_answer` | Every free-text answer not backed by a verified field, with matched claim keywords highlighted. | Shown; needs acknowledgement. Never rewritten or judged; it stays your own attestation. |
+
+What the verified facts establish about direct reports is reported as `review.verified_scope`
+`{state, basis}` (additive; `application_review.VERSION` is 2):
+
+| `state` | Meaning | Hard-block eligible |
+|---|---|---|
+| `explicit_none` | A verified explicit negative: `management_scope` says no direct reports / individual contributor / non-managerial / never managed, or `direct_reports` is 0, none, zero or no. | Yes, for a specific claim above |
+| `not_established` | A scope fact exists but is not an explicit negative: unknown, unverified, "no verified information about direct reports", "none verified", n/a, to be confirmed, mixed ("previously managed 3 engineers", "no longer an individual contributor") or a positive statement. **Not verified is not the same as none.** | No: the claim is presented for acknowledgement |
+| `absent` | No scope fact at all. | No: the claim is presented for acknowledgement |
 
 Approval needs `{id, digest, review}` whenever `review.requires_acknowledgement` is true, where
 `review` is the displayed `review.digest` for that same snapshot. A missing acknowledgement, a stale one
@@ -83,8 +92,14 @@ nothing to review (for instance a headline equal to the master's) keeps the bare
 This is a keyword check, not semantic verification, and the panel says so. It does not prove a statement
 true or false, does not read protected résumé text (name, employers, titles, dates, education, which the
 explicit master/template approval covers), recognises only the `management_scope` and `direct_reports`
-fact names, and does not detect contradictions with other verified facts. When your verified facts are
-silent on scope, a people-management claim is presented for acknowledgement instead of blocked.
+fact names, and does not detect contradictions with other verified facts. "Managed a team" can describe
+project coordination and a team size can describe collaboration, so the hard block is deliberately narrow
+(a specific claim against an explicit negative) and everything weaker, including a posting-derived title,
+a team size and "led a team", is only presented for acknowledgement. Wording the patterns do not recognise
+is neither blocked nor flagged. When your verified facts are silent, unknown or ambiguous on scope, a
+specific people-management claim is presented for acknowledgement instead of blocked. If a block is wrong
+(for example project management wording), correct the verified fact or reword the content; there is no
+override.
 
 ## Read-only Greenhouse question discovery
 
@@ -296,8 +311,9 @@ the snapshot includes job/profile binding, verified candidate/template versions,
 version/hash/audit, question inventory, exact answers and preparation mode. Queue responses
 include current `blockers` and `stale`, plus:
 
-* `review`: `{version, digest, items, contradictions, requires_acknowledgement, keyword_check_only, note}`
-  for the exact snapshot (see "Résumé and answer review"). Each item is `{id, kind, severity, where, label, text,
+* `review`: `{version, digest, items, contradictions, verified_scope, requires_acknowledgement, keyword_check_only, note}`
+  for the exact snapshot (see "Résumé and answer review"); `verified_scope` is `{state, basis}` with `state`
+  `explicit_none`, `not_established` or `absent`. Each item is `{id, kind, severity, where, label, text,
   basis, claims?, previous?, message?}`; `severity` is `contradiction` (listed first; blocks) or `review`.
   Send `review.digest` with the approval of that snapshot whenever `requires_acknowledgement` is true. It is derived from the
   snapshot, so it changes whenever the snapshot does; never cache it.

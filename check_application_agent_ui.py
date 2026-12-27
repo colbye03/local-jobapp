@@ -174,10 +174,14 @@ def contradiction_flow(browser, screenshot=None):
                                                        "attestation": ATTESTATION})
             card = page.locator("[data-agent-id]").first
             review = card.locator(".agent-review")
-            assert review.locator("li[data-review-kind=contradiction]").count() == 3
+            assert review.locator("li[data-review-kind=contradiction]").count() == 1
             listing = review.inner_text()
-            assert "Contradicts a verified fact" in listing and "team of 20 engineers" in listing, listing
-            assert "ENGINEERING MANAGER" in listing and "no direct reports" in listing
+            assert "Contradicts a verified fact" in listing and "Managed a team" in listing, listing
+            assert "no direct reports" in listing
+            # A posting-derived manager title and team-size wording are review items, not proven contradictions.
+            assert review.locator("li[data-review-kind=headline]").count() == 1
+            assert review.locator("li[data-review-kind=unverified_claim]").count() >= 2
+            assert "ENGINEERING MANAGER" in listing and "not proof of direct reports" in listing, listing
             assert "contradicts the verified candidate fact" in card.inner_text()
             acknowledge(card)
             card.get_by_role("button", name="Approve this snapshot", exact=True).click()
