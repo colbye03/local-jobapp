@@ -16,6 +16,7 @@ import application_agent as agent
 import application_agent_ui as ui
 import application_lifecycle as lifecycle
 import application_methods
+import application_review
 import applied_jobs
 import candidate_profile
 import dashboard_auth
@@ -71,6 +72,15 @@ def posting(number=1, **overrides):
             **overrides}
 
 
+def reviewed_selection(draft, acknowledge=True):
+    """An approval selection; it carries the review digest only when the snapshot has review items."""
+    chosen = {"id": draft["id"], "digest": draft["digest"]}
+    review = application_review.build(draft["snapshot"], draft["digest"])
+    if acknowledge and review["requires_acknowledgement"]:
+        chosen["review"] = review["digest"]
+    return chosen
+
+
 class Fixture:
     def __init__(self, **overrides):
         self.temp = tempfile.TemporaryDirectory()
@@ -103,8 +113,8 @@ class Fixture:
                              directory=self.directory, renderer=two_pages, track="architecture", method=method,
                              questions_attestation=ATTESTATION)
 
-    def approve(self, drafts, jobs=None):
-        return agent.approve(self.db, [{"id": draft["id"], "digest": draft["digest"]} for draft in drafts],
+    def approve(self, drafts, jobs=None, acknowledge=True):
+        return agent.approve(self.db, [reviewed_selection(draft, acknowledge) for draft in drafts],
                              jobs or {self.job["job_key"]: self.job}, self.profile, directory=self.directory)
 
     def fetch(self, fetcher=None, job=None):
@@ -356,8 +366,7 @@ class ApplicationAgentTests(unittest.TestCase):
         first, second_job = self.f.prepare(), posting(2)
         second = self.f.prepare(job=second_job)
         jobs = {self.f.job["job_key"]: self.f.job, second_job["job_key"]: second_job}
-        selections = [{"id": first["id"], "digest": first["digest"]},
-                      {"id": second["id"], "digest": "0" * 64}]
+        selections = [reviewed_selection(first), {**reviewed_selection(second), "digest": "0" * 64}]
         with self.assertRaisesRegex(agent.AgentError, "Stale"):
             agent.approve(self.f.db, selections, jobs, self.f.profile, directory=self.f.directory)
         self.assertEqual(agent.get_draft(self.f.db, first["id"])["state"], "review")
@@ -644,7 +653,7 @@ class ApplicationAgentRouteTests(unittest.TestCase):
                          "track": "architecture", "attestation": ATTESTATION})
             draft = body["drafts"][0]
             self.assertFalse(draft["blockers"], draft["blockers"])
-            body = post({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            body = post({"action": "approve", "selections": [reviewed_selection(draft)]})
             self.assertEqual(body["drafts"][0]["state"], "approved")
             self.assertEqual(client.post("/api/application-agent", {"action": "submit", "id": draft["id"],
                                                                     "digest": draft["digest"]})[0], 409)
@@ -1288,7 +1297,7 @@ class AssistedHandoffRouteTests(unittest.TestCase):
         body = self.act({"action": "prepare", "job_key": self.key, "questions": QUESTIONS,
                          "track": "architecture", "attestation": ATTESTATION})
         draft = body["drafts"][0]
-        body = self.act({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+        body = self.act({"action": "approve", "selections": [reviewed_selection(draft)]})
         return body["drafts"][0]
 
     def test_handoff_action_returns_the_packet_with_honest_provider_limits_and_records_no_submission(self):
@@ -1353,7 +1362,7 @@ class AssistedHandoffRouteTests(unittest.TestCase):
                                  "track": "architecture", "attestation": ATTESTATION})
             self.assertEqual(status, 200, body)
             draft = body["drafts"][0]
-            status, body = post({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            status, body = post({"action": "approve", "selections": [reviewed_selection(draft)]})
             self.assertEqual(status, 200, body)
             request = {"action": "handoff", "id": draft["id"], "digest": draft["digest"]}
             self.assertEqual(post(request, csrf=False)[0], 403)
@@ -1363,6 +1372,232 @@ class AssistedHandoffRouteTests(unittest.TestCase):
             self.assertEqual(post({**request, "digest": "0" * 64})[0], 409)
             self.assertIn('id="application-agent-methods"', client.page)
             self.assertIn("data-agent-action=\"handoff\"", client.page)
+
+
+MANAGER_POSTING = {
+    "title": "Engineering Manager",
+    "description": "Manage a team of engineers; people management; team leadership; coach and hire engineers; "
+                   "engineering manager.\nRemote in Texas.\nAnnual base salary: $190,000-$210,000 USD per year.\n"
+                   "Minimum Qualifications\nEnterprise data architecture, Azure governance and security.\n"}
+MANAGER_RESUME = {**ARCH, "summary": "Engineering manager leading a team of 20 engineers.",
+                  "csa": ["Managed a team of 20 engineers across three delivery pods.", ARCH["csa"][1], ARCH["csa"][2]]}
+NO_REPORTS = {"value": "senior individual contributor; no direct reports", "evidence": "Synthetic verified fact"}
+SCOPE_QUESTIONS = QUESTIONS + [{"id": "scope", "label": "Management scope", "field": "management_scope",
+                                "required": True}]
+LEADERSHIP = {"id": "leadership", "label": "Describe your leadership experience", "required": True}
+NOTES = {"id": "notes", "label": "Anything else", "required": False}
+
+
+class ResumeReviewGateTests(unittest.TestCase):
+    def start(self, scope=None, manager=False, **overrides):
+        fixture = Fixture(**(MANAGER_POSTING if manager else {}), **overrides)
+        self.addCleanup(fixture.temp.cleanup)
+        if manager:
+            build_docx(fixture.directory / "examples" / "resume-2.docx", **MANAGER_RESUME)
+        facts = {**FACTS, **({"management_scope": scope} if scope else {})}
+        agent.verify_candidate(fixture.db, facts, directory=fixture.directory, review_attestation=ATTESTATION)
+        agent.approve_template(fixture.db, "architecture", directory=fixture.directory,
+                               review_attestation=ATTESTATION)
+        return fixture
+
+    def review(self, draft):
+        return application_review.build(draft["snapshot"], draft["digest"])
+
+    def edit(self, fixture, draft, **answers):
+        return agent.edit(fixture.db, draft["id"], draft["digest"], {**draft["snapshot"]["answers"], **answers})
+
+    def approvals(self, fixture, draft_id):
+        return [event["body"] for event in agent.history(fixture.db, draft_id) if event["event"] == "user_approved"]
+
+    def test_resume_contradicting_a_verified_fact_blocks_approval_until_the_facts_are_corrected(self):
+        f = self.start(NO_REPORTS, manager=True)
+        draft = f.prepare(questions=SCOPE_QUESTIONS)
+        # The résumé text is verbatim from the user's own résumés, yet it contradicts the verified scope.
+        self.assertTrue({"resume:headline", "resume:summary", "resume:csa.2"}
+                        <= {entry["where"] for entry in self.review(draft)["contradictions"]})
+        self.assertTrue(any("contradicts the verified candidate fact" in item for item in f.blockers(draft)))
+        with self.assertRaisesRegex(agent.AgentError, "contradicts the verified candidate fact"):
+            f.approve([draft])
+        self.assertEqual(agent.get_draft(f.db, draft["id"])["state"], "review")
+        self.assertEqual(self.approvals(f, draft["id"]), [])
+        corrected = {"value": "engineering manager with 20 direct reports", "evidence": "Synthetic corrected fact"}
+        agent.verify_candidate(f.db, {**FACTS, "management_scope": corrected}, directory=f.directory,
+                               review_attestation=ATTESTATION)
+        self.assertIn("Candidate/template verification changed; prepare again.", f.blockers(draft))
+        fresh = f.prepare(questions=SCOPE_QUESTIONS)
+        review = self.review(fresh)
+        self.assertEqual(review["contradictions"], [])
+        self.assertTrue(any(entry["kind"] == "unverified_claim" and entry["where"] == "resume:summary"
+                            for entry in review["items"]))
+        with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
+            f.approve([fresh], acknowledge=False)
+        self.assertEqual(f.approve([fresh])[0]["state"], "approved")
+
+    def test_posting_headline_needs_an_acknowledgement_bound_to_the_exact_snapshot(self):
+        f = self.start()
+        draft = f.prepare(questions=QUESTIONS + [NOTES])
+        review = self.review(draft)
+        headline = [entry for entry in review["items"] if entry["kind"] == "headline"]
+        self.assertEqual(len(headline), 1)
+        self.assertTrue(headline[0]["text"].startswith("PRINCIPAL DATA ARCHITECT"))
+        self.assertTrue(review["requires_acknowledgement"])
+        jobs = {f.job["job_key"]: f.job}
+        with self.assertRaisesRegex(agent.AgentError, "Acknowledge the résumé headline"):
+            f.approve([draft], acknowledge=False)
+        with self.assertRaisesRegex(agent.AgentError, "Stale review acknowledgement"):
+            agent.approve(f.db, [{**reviewed_selection(draft), "review": "0" * 64}], jobs, f.profile,
+                          directory=f.directory)
+        earlier = reviewed_selection(draft)
+        edited = self.edit(f, draft, notes=explicit("Synthetic reviewed note."))
+        self.assertNotEqual(self.review(edited)["digest"], earlier["review"])
+        with self.assertRaisesRegex(agent.AgentError, "Stale approval"):
+            agent.approve(f.db, [earlier], jobs, f.profile, directory=f.directory)
+        with self.assertRaisesRegex(agent.AgentError, "Stale review acknowledgement"):
+            agent.approve(f.db, [{"id": edited["id"], "digest": edited["digest"], "review": earlier["review"]}],
+                          jobs, f.profile, directory=f.directory)
+        self.assertEqual(f.approve([edited])[0]["state"], "approved")
+        recorded = self.approvals(f, edited["id"])[0]["review"]
+        self.assertEqual((recorded["digest"], recorded["acknowledged"]), (self.review(edited)["digest"], True))
+        self.assertEqual({entry["kind"] for entry in recorded["items"]}, {"headline", "user_attested_answer"})
+
+    def test_unverified_free_text_is_presented_but_stays_the_users_own_attestation(self):
+        f = self.start()
+        statement = ("I led and supported a 20-engineer team and improved pipeline reliability with Azure "
+                     "certification readiness.")
+        draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
+        edited = self.edit(f, draft, leadership=explicit(statement))
+        review = self.review(edited)
+        entry = next(item for item in review["items"] if item["where"] == "answer:leadership")
+        self.assertEqual((entry["kind"], entry["text"]), ("user_attested_answer", statement))
+        self.assertTrue({"20-engineer", "certification"} <= {claim["text"].lower() for claim in entry["claims"]})
+        self.assertEqual(review["contradictions"], [])
+        self.assertFalse({"answer:name", "answer:email"} & {item["where"] for item in review["items"]})
+        self.assertEqual(f.blockers(edited), [])
+        with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
+            f.approve([edited], acknowledge=False)
+        approved = f.approve([edited])[0]
+        packet = agent.handoff(f.db, approved["id"], approved["digest"], f.job, f.profile, directory=f.directory)
+        self.assertEqual({field["id"]: field["value"] for field in packet["fields"]}["leadership"], statement)
+
+    def test_free_text_contradicting_a_verified_fact_blocks_but_negated_wording_does_not(self):
+        f = self.start(NO_REPORTS)
+        draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
+        self.assertEqual(self.review(draft)["contradictions"], [])
+        claim = self.edit(f, draft, leadership=explicit("I managed a team of 20 engineers."))
+        self.assertTrue(any("contradicts" in item for item in f.blockers(claim)))
+        with self.assertRaisesRegex(agent.AgentError, "contradicts the verified candidate fact"):
+            f.approve([claim])
+        honest = self.edit(f, claim, leadership=explicit(
+            "I have no direct reports; I mentor engineers and lead design reviews."))
+        self.assertEqual(f.blockers(honest), [])
+        self.assertEqual(f.approve([honest])[0]["state"], "approved")
+
+    def test_bulk_approval_is_all_or_nothing_and_each_draft_needs_its_own_acknowledgement(self):
+        f = self.start()
+        second_job = posting(2)
+        first, second = f.prepare(), f.prepare(job=second_job)
+        jobs = {f.job["job_key"]: f.job, second_job["job_key"]: second_job}
+        both = [reviewed_selection(first), reviewed_selection(second)]
+        for selections, message in (([both[0], reviewed_selection(second, acknowledge=False)], "Acknowledge"),
+                                    ([both[0], {**both[1], "review": both[0]["review"]}], "Stale review")):
+            with self.assertRaisesRegex(agent.AgentError, message):
+                agent.approve(f.db, selections, jobs, f.profile, directory=f.directory)
+            self.assertEqual([agent.get_draft(f.db, item["id"])["state"] for item in (first, second)],
+                             ["review", "review"])
+            self.assertEqual(self.approvals(f, first["id"]), [])
+        self.assertEqual([item["state"] for item in agent.approve(f.db, both, jobs, f.profile, directory=f.directory)],
+                         ["approved", "approved"])
+        self.assertEqual(self.approvals(f, first["id"])[0]["review"]["digest"], self.review(first)["digest"])
+        self.assertNotEqual(self.review(first)["digest"], self.review(second)["digest"])
+
+    def test_a_snapshot_with_nothing_to_review_keeps_the_bare_selection(self):
+        f = self.start(title="Data Architect")
+        draft = f.prepare()
+        review = self.review(draft)
+        self.assertEqual((review["items"], review["requires_acknowledgement"]), ([], False))
+        approved = agent.approve(f.db, [{"id": draft["id"], "digest": draft["digest"]}],
+                                 {f.job["job_key"]: f.job}, f.profile, directory=f.directory)
+        self.assertEqual(approved[0]["state"], "approved")
+        self.assertEqual(self.approvals(f, draft["id"])[0]["review"]["acknowledged"], False)
+
+
+class ResumeReviewRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(**GREENHOUSE_JOB)
+        self.addCleanup(self.f.temp.cleanup)
+        renderer = patch.object(resume_engine, "default_renderer", side_effect=two_pages)
+        renderer.start()
+        self.addCleanup(renderer.stop)
+        self.f.verify()
+        self.key = self.f.job["job_key"]
+
+    def act(self, data):
+        return ui.action(data, self.f.latest, self.f.db, directory=self.f.directory,
+                         profile_path=self.f.profile_path)
+
+    def test_payload_exposes_the_review_and_the_approve_route_enforces_the_acknowledgement(self):
+        self.act({"action": "verify_posting", "job_key": self.key, "available": True, "not_applied": True,
+                  "evidence": ATTESTATION})
+        body = self.act({"action": "prepare", "job_key": self.key, "questions": QUESTIONS,
+                         "track": "architecture", "attestation": ATTESTATION})
+        draft = body["drafts"][0]
+        self.assertEqual(draft["review"], application_review.build(draft["snapshot"], draft["digest"]))
+        self.assertTrue(draft["review"]["requires_acknowledgement"])
+        factual = body["capabilities"]["factual_review"]
+        self.assertEqual((factual["acknowledgement_required"], factual["contradiction_blocks_approval"],
+                          factual["semantic_verification"]), (True, True, False))
+        bare = {"id": draft["id"], "digest": draft["digest"]}
+        with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
+            self.act({"action": "approve", "selections": [bare]})
+        with self.assertRaisesRegex(agent.AgentError, "Each approval needs"):
+            self.act({"action": "approve", "selections": [{**bare, "review": draft["review"]["digest"],
+                                                              "force": True}]})
+        self.assertEqual(self.act({"action": "approve", "selections": [{**bare, "review": draft["review"]["digest"]}]}
+                                  )["drafts"][0]["state"], "approved")
+        script = ui.SCRIPT
+        for hook in ("agent-review-ack", "approvalSelection", "reviewHtml"):
+            self.assertIn(hook, script)
+
+
+class ApplicationReviewClaimTests(unittest.TestCase):
+    def kinds(self, text):
+        return [(claim["strength"], claim["text"].lower()) for claim in application_review.claims(text)]
+
+    def test_ordinary_verified_resume_wording_makes_no_claim(self):
+        for text in (*ARCH["csa"], *ARCH["prior"], *ARCH["ace"], ARCH["summary"], ARCH["headline"],
+                     "Spark; Databricks; Iceberg; dbt; Airflow", "Lead architecture workshops with customers."):
+            self.assertEqual(application_review.claims(text), [], text)
+
+    def test_people_management_claims_are_strong_and_negation_is_respected(self):
+        self.assertEqual(self.kinds("I have no direct reports and never managed a team of 20 engineers."), [])
+        for text in ("Led a team of 20 engineers.", "Supporting a 20-engineer team", "Managed 20 engineers",
+                     "ENGINEERING MANAGER | ENTERPRISE STRATEGY", "Director of Engineering, 20-Person Team"):
+            self.assertIn("strong", {strength for strength, _ in self.kinds(text)}, text)
+        self.assertEqual({strength for strength, _ in self.kinds("No direct reports to date but managed a team of 20")},
+                         {"strong"})
+
+    def test_weak_scope_and_credential_wording_is_review_only(self):
+        self.assertEqual({strength for strength, _ in self.kinds("SENIOR MANAGER, DATA PLATFORM")}, {"weak"})
+        self.assertEqual(self.kinds("Azure and Python certification readiness"), [("weak", "certification")])
+        self.assertIn(("weak", "dp-203"), self.kinds("Holds DP-203"))
+
+    def test_review_digest_is_bound_to_the_draft_digest_and_the_items(self):
+        snapshot = {"candidate": {"facts": {}}, "questions": [{"id": "q", "label": "Q", "required": False}],
+                    "answers": {"q": {"value": "Synthetic.", "evidence": "e", "reviewed": True}},
+                    "resume": {"audit": {"slots": []}}}
+        first = application_review.build(snapshot, "a" * 64)
+        self.assertEqual(first, application_review.build(copy.deepcopy(snapshot), "a" * 64))
+        self.assertNotEqual(first["digest"], application_review.build(snapshot, "b" * 64)["digest"])
+        snapshot["answers"]["q"]["value"] = "Synthetic changed."
+        self.assertNotEqual(first["digest"], application_review.build(snapshot, "a" * 64)["digest"])
+
+    def test_verified_no_direct_reports_is_recognised_from_either_fact(self):
+        for facts in ({"management_scope": {"value": "Senior Individual Contributor"}},
+                      {"direct_reports": {"value": "0"}}, {"direct_reports": {"value": "None"}}):
+            self.assertTrue(application_review.no_reports_basis(facts), facts)
+        for facts in ({}, {"management_scope": {"value": "engineering manager"}},
+                      {"direct_reports": {"value": "5"}}):
+            self.assertEqual(application_review.no_reports_basis(facts), "", facts)
 
 
 if __name__ == "__main__":

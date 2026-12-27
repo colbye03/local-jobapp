@@ -10,6 +10,7 @@ fill, authenticate to or submit anything.
 | Capability | Status |
 |---|---|
 | Local verified-answer preparation, approvals, manual (user-verified) receipts | Available |
+| Résumé and answer review: the posting-derived headline, unverified claims and free-text answers are presented and must be acknowledged for the exact snapshot; a claim contradicting a verified no-direct-reports fact blocks approval | Available (keyword check only; it does not prove any statement true) |
 | Assisted hand-off: the exact approved answers, exact résumé and the employer's own apply link, which **you** complete and submit | Available (nothing is transmitted by Northstar) |
 | Read-only Greenhouse application-question discovery for eligible saved postings | Available (synthetic fakes only in tests; never exercised against a real employer here) |
 | Live form filling on an employer site | **Unavailable** |
@@ -51,12 +52,39 @@ fill, authenticate to or submit anything.
    and answers. Edit answers with factual evidence and explicit review. To revise the résumé,
    edit/import the master, verify its source evidence, approve the new bytes and prepare again.
    Changing a generated file does not change the stored snapshot and invalidates submission
-   eligibility. Individual and bulk approvals identify the exact reviewed digest.
+   eligibility. Individual and bulk approvals identify the exact reviewed digest and, when the snapshot has
+   review items, the digest of the résumé and answer review you acknowledged (next section).
 
 Bulk approval is atomic: one stale or blocked selection rejects the entire batch. Approving
 an application never submits it or marks it Applied. Relevant candidate, template, profile,
 job, answer or résumé changes prevent use of old approvals. Editing an answer creates a
 new immutable revision and returns the draft to review.
+
+## Résumé and answer review
+
+The résumé engine copies text only from your own supplied résumés, so it cannot write new claims.
+Copying is not the same as being consistent with your verified facts, and the headline takes its
+*title* from the posting. `application_review.py` therefore derives a review from the exact snapshot
+(so any edit changes its digest) covering the headline, the tailorable résumé slots and your answers:
+
+| Item | What it means | Effect |
+|---|---|---|
+| `contradiction` | A people-management claim (a team size such as "team of 20" or "20-engineer", "direct reports", "managed a team", an engineering-management title) in the headline, a résumé slot or a free-text answer while a verified `management_scope` ("no direct reports", "individual contributor", …) or `direct_reports` (0/none) fact says otherwise. Negated wording such as "I have no direct reports" is skipped. | **Blocks** approval, hand-off and dispatch. Acknowledging cannot clear it: correct the verified facts (the draft becomes stale) or the content, then prepare again. |
+| `headline` | The headline's job title comes from the employer's posting and differs from the master headline. | Shown (with the master headline); needs acknowledgement. |
+| `unverified_claim` | Changed résumé wording about leadership/scope or a credential that no verified fact mentions. | Shown; needs acknowledgement. |
+| `user_attested_answer` | Every free-text answer not backed by a verified field, with matched claim keywords highlighted. | Shown; needs acknowledgement. Never rewritten or judged; it stays your own attestation. |
+
+Approval needs `{id, digest, review}` whenever `review.requires_acknowledgement` is true, where
+`review` is the displayed `review.digest` for that same snapshot. A missing acknowledgement, a stale one
+(for example from before an edit) or an unknown key rejects the whole batch. The `user_approved` audit
+entry records `review: {version, digest, acknowledged, items: [{id, kind, where}]}`. A snapshot with
+nothing to review (for instance a headline equal to the master's) keeps the bare `{id, digest}` form.
+
+This is a keyword check, not semantic verification, and the panel says so. It does not prove a statement
+true or false, does not read protected résumé text (name, employers, titles, dates, education, which the
+explicit master/template approval covers), recognises only the `management_scope` and `direct_reports`
+fact names, and does not detect contradictions with other verified facts. When your verified facts are
+silent on scope, a people-management claim is presented for acknowledgement instead of blocked.
 
 ## Read-only Greenhouse question discovery
 
@@ -246,7 +274,8 @@ authenticated HTML, candidate facts, answers, approvals or résumé artifacts of
   "capabilities": {"preparation": true, "manual_confirmation": true, "assisted_handoff": true,
                    "handoff": "…", "methods": {"greenhouse": {"label": "Greenhouse", "submission": {"available": false, "status": "employer_credential_required"}, "requires": "…", "documentation": "…", "question_discovery": "read_only"}},
                    "question_discovery": {"greenhouse": {"mode": "read_only", "sends_candidate_data": false}},
-                   "real_submission": false, "live_form_completion": false, "authorized_transports": [], "autonomous_submission": false},
+                   "real_submission": false, "live_form_completion": false, "authorized_transports": [], "autonomous_submission": false,
+                   "factual_review": {"acknowledgement_required": true, "contradiction_blocks_approval": true, "semantic_verification": false, "scope": "…"}},
   "drafts": [],
   "candidate_verified": false,
   "approved_tracks": [],
@@ -266,6 +295,12 @@ Each draft has `id`, `job_key`, `identity`, `revision`, `state`, `digest` and `s
 the snapshot includes job/profile binding, verified candidate/template versions, résumé
 version/hash/audit, question inventory, exact answers and preparation mode. Queue responses
 include current `blockers` and `stale`, plus:
+
+* `review`: `{version, digest, items, contradictions, requires_acknowledgement, keyword_check_only, note}`
+  for the exact snapshot (see "Résumé and answer review"). Each item is `{id, kind, severity, where, label, text,
+  basis, claims?, previous?, message?}`; `severity` is `contradiction` (listed first; blocks) or `review`.
+  Send `review.digest` with the approval of that snapshot whenever `requires_acknowledgement` is true. It is derived from the
+  snapshot, so it changes whenever the snapshot does; never cache it.
 
 * `attempt`: `null`, or `{id, revision, digest, method, state, created_at, receipt}` for the recorded
   receipt/dispatch (`receipt` holds the confirmation id, evidence, confirmation method and operating mode).
@@ -292,7 +327,7 @@ processing advances Applied. A hand-off never changes the state.
 | `prepare` | `job_key`, `attestation` and either `questions` (manual inventory) or `source_id` + `source_digest` (reviewed fetched set), optional `track`; supplying both is rejected |
 | `refresh_questions` | `id`, `digest`, `source_id`, `source_digest`, `attestation`: adopt the newest reviewed set as a new revision |
 | `edit` | `id`, `digest`, `answers`: `{question_id: {value, evidence, reviewed}}` or, for optional questions and alternative-group members, `{declined: true, evidence, reviewed}`; complete edited answer map. A multi-select `value` is a list of distinct options |
-| `approve` | `selections`: 1–100 `{id, digest}` items, atomic |
+| `approve` | `selections`: 1–100 `{id, digest}` items, atomic; each also needs `review` (the draft's `review.digest`) when `review.requires_acknowledgement` is true |
 | `handoff` | `id`, `digest`: prepare the assisted hand-off packet for an approved snapshot (active/current result required; no URL or other field is accepted) |
 | `confirm_manual` | `id`, `digest`, `confirmation`: `{confirmation_id, evidence, submitted_digest, reviewed: true}`; `digest` is the current snapshot or an earlier approved revision that was handed off |
 | `configure` | `mode` and/or complete `policy`; requesting autonomous mode is locked |
@@ -346,6 +381,9 @@ python check_application_agent_ui.py
 ```
 
 It exercises default assisted mode, candidate/template review, preparation, legal-question pause,
+the résumé and answer review (the headline and free-text answers shown, an acknowledgement an edit
+clears, and a résumé contradicting a verified no-direct-reports fact blocking individual and bulk
+approval even when acknowledged),
 answer editing, bulk approval, the assisted hand-off packet (employer link opening in a new tab with
 `noopener noreferrer`, exact résumé download, copy-only answers, honest provider limits, touch-sized buttons and no
 horizontal overflow at 390px) and a synthetic manual receipt that closes the packet, then emergency stop, then a separate

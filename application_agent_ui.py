@@ -12,6 +12,7 @@ from pathlib import Path
 
 import application_agent as agent
 import application_methods
+import application_review
 import candidate_profile
 import greenhouse_questions
 import job_fit
@@ -37,6 +38,10 @@ STYLE = """
 #application-agent .agent-packet li{margin:10px 0}
 #application-agent .agent-packet textarea{display:block;width:100%;margin:6px 0}
 #application-agent .agent-packet .button{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center;margin:4px 6px 4px 0}
+#application-agent .agent-review{margin:12px 0}
+#application-agent .agent-review li{margin:8px 0;overflow-wrap:anywhere}
+#application-agent .agent-review label{display:flex;gap:10px;align-items:flex-start;min-height:44px;padding:8px 0}
+#application-agent .agent-review label input{width:auto;flex:none;margin:2px 0 0}
 """
 ACTION_FIELDS = {
     "configure": {"mode", "policy"}, "emergency_stop": {"enabled"},
@@ -56,6 +61,10 @@ CAPABILITIES = {
         "scope": "Eligible saved Greenhouse postings only; documented anonymous question schema read."}},
     "methods": application_methods.matrix(),
     "authorized_transports": [], "real_submission": False, "live_form_completion": False,
+    "factual_review": {"acknowledgement_required": True, "contradiction_blocks_approval": True,
+                       "semantic_verification": False,
+                       "scope": "Keyword review of the headline, tailored résumé slots and free-text answers "
+                                "against verified facts; it never proves a statement is true."},
     "form_completion": "Local verified-answer preparation only; no live employer form filling.",
     "autonomous_submission": False,
     "limitation": "No real employer submission integration is installed. Greenhouse, Lever, Ashby and "
@@ -111,6 +120,8 @@ def current_job(db, job, profile, directory):
 def payload(db=None, *, latest=None, directory=None, profile_path=None, result_report=None, confirmed_keys=()):
     directory = Path(directory or resume_engine.RESUME_DIRECTORY)
     drafts = agent.queue(db)
+    for draft in drafts:
+        draft["review"] = application_review.build(draft["snapshot"], draft["digest"])
     report_available = True
     if drafts and latest:
         try:
@@ -430,6 +441,24 @@ if (agentRoot) {
     try { await navigator.clipboard.writeText(source.value); agentMessage.textContent = 'Answer copied. Paste it into the employer form yourself.'; }
     catch (error) { source.focus(); source.select(); agentMessage.textContent = 'Press Ctrl+C (or long-press) to copy the selected answer.'; }
   }
+  function reviewHtml(draft) {
+    const review = draft.review || {items: []};
+    if (!review.items.length) return '';
+    const labels = {headline: 'Headline title taken from the posting', unverified_claim: 'Claim no verified fact mentions',
+      user_attested_answer: 'Your free-text answer (not verified)', contradiction: 'Contradicts a verified fact'};
+    const list = review.items.map(entry => '<li data-review-kind="' + agentEscape(entry.kind) + '"><strong>' +
+      agentEscape(labels[entry.kind] || entry.kind) + '</strong> - ' + agentEscape(entry.label) + ': <q>' + agentEscape(entry.text) + '</q>' +
+      (entry.previous ? ' <span class="muted">(master headline: ' + agentEscape(entry.previous) + ')</span>' : '') +
+      ((entry.claims || []).length ? ' <em>Matched: ' + entry.claims.map(claim => agentEscape(claim.text)).join('; ') + '</em>' : '') +
+      '<br><span class="muted">' + agentEscape(entry.message || entry.basis) + '</span></li>').join('');
+    return '<section class="agent-review" aria-label="Résumé and answer review"><h4>Review before approval</h4><p class="muted">' +
+      agentEscape(review.note) + '</p><ul>' + list + '</ul><label><input type="checkbox" class="agent-review-ack"> ' +
+      'I reviewed every item above for this exact snapshot and attest that my own statements are true</label></section>';
+  }
+  function approvalSelection(draft) {
+    const review = draft.review || {};
+    return review.requires_acknowledgement ? {id:draft.id, digest:draft.digest, review:review.digest} : {id:draft.id, digest:draft.digest};
+  }
   function renderAgent() {
     renderSources();
     document.getElementById('application-agent-methods').innerHTML = methodsHtml();
@@ -462,6 +491,7 @@ if (agentRoot) {
         <p class="muted">To intentionally leave an optional question blank, answer it with {"declined":true,"evidence":"...","reviewed":true}. Required questions cannot be declined.</p>
         <label>Answers (JSON with value, evidence, reviewed) <textarea class="agent-answers" rows="8" spellcheck="false">${agentEscape(JSON.stringify(s.answers,null,2))}</textarea></label>
         <button type="button" class="button" data-agent-action="edit"${disabled}>Save edits (invalidates approval)</button>
+        ${reviewHtml(draft)}
         <label><input type="checkbox" class="agent-reviewed"> I reviewed this exact résumé, all answers and sensitive/legal questions</label>
         <label><input type="checkbox" class="agent-select"${disabled}> Include in bulk approval</label>
         <button type="button" class="button" data-agent-action="approve"${disabled}>Approve this snapshot</button>
@@ -483,7 +513,7 @@ if (agentRoot) {
       const name = button.dataset.agentAction;
       if (name === 'approve') {
         requireReviewed(card, draft);
-        await agentRequest({action:'approve', selections:[{id:draft.id,digest:draft.digest}]});
+        await agentRequest({action:'approve', selections:[approvalSelection(draft)]});
       } else if (name === 'edit') {
         await agentRequest({action:'edit', id:draft.id, digest:draft.digest, answers:JSON.parse(card.querySelector('.agent-answers').value)});
       } else if (name === 'refresh_questions') {
@@ -505,6 +535,9 @@ if (agentRoot) {
   }
   function requireReviewed(card, draft) {
     if (!card.querySelector('.agent-reviewed').checked) throw new Error('Review the exact résumé and answers before approval.');
+    if (draft.review && draft.review.requires_acknowledgement && !card.querySelector('.agent-review-ack').checked) {
+      throw new Error('Review and acknowledge the headline, flagged claims and free-text answers before approval.');
+    }
     if (JSON.stringify(JSON.parse(card.querySelector('.agent-answers').value)) !== JSON.stringify(draft.snapshot.answers)) {
       throw new Error('Save answer edits before approving; unsaved changes are not approved.');
     }
@@ -521,7 +554,7 @@ if (agentRoot) {
       const card = input.closest('[data-agent-id]');
       const draft = agentState.drafts.find(item=>item.id===card.dataset.agentId);
       requireReviewed(card,draft);
-      return {id:draft.id,digest:draft.digest};
+      return approvalSelection(draft);
     });
     if (!selections.length) throw new Error('Select reviewed snapshots first.');
     await agentRequest({action:'approve',selections});

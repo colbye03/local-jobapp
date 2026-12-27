@@ -11,9 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import greenhouse_questions
-from test_application_agent import (ATTESTATION, FACTS, GREENHOUSE_JOB, QUESTIONS, Fixture, complete_answers,
-                                    fixture_dashboard)
+from test_application_agent import (ATTESTATION, FACTS, GREENHOUSE_JOB, MANAGER_POSTING, MANAGER_RESUME, NO_REPORTS,
+                                    QUESTIONS, SCOPE_QUESTIONS, Fixture, complete_answers, fixture_dashboard)
 from test_greenhouse_questions import FakeFetcher, text_field
+from test_resume_engine import build_docx
 
 UPDATED = "() => document.getElementById('application-agent-message').textContent.startsWith('Local queue updated')"
 FIRST_STATE = "document.querySelector('[data-agent-id] > p').textContent"
@@ -66,9 +67,9 @@ def wait_message(page, text):
                            + json.dumps(text) + ")")
 
 
-def verify_basics(page, root, fixture):
+def verify_basics(page, root, fixture, facts=FACTS):
     root.get_by_text("Verified candidate information", exact=True).click()
-    submit(page, "application-agent-candidate", {"facts": json.dumps(FACTS), "attestation": ATTESTATION})
+    submit(page, "application-agent-candidate", {"facts": json.dumps(facts), "attestation": ATTESTATION})
     root.get_by_text("Approve an authoritative master/template", exact=True).click()
     submit(page, "application-agent-template", {"attestation": ATTESTATION})
     root.get_by_text("Verify a saved posting", exact=True).click()
@@ -79,6 +80,12 @@ def verify_basics(page, root, fixture):
     form.locator('[name="not_applied"]').check()
     form.locator("button[type=submit]").click()
     page.wait_for_function(UPDATED)
+
+
+def acknowledge(card):
+    card.locator(".agent-reviewed").check()
+    if card.locator(".agent-review-ack").count():
+        card.locator(".agent-review-ack").check()
 
 
 def manual_flow(browser, screenshot=None):
@@ -93,7 +100,13 @@ def manual_flow(browser, screenshot=None):
                                                        "questions": json.dumps(questions), "attestation": ATTESTATION})
             card = page.locator("[data-agent-id]").first
             assert card.locator("h3").inner_text() == "Principal Data Architect - Example"
+            review = card.locator(".agent-review")
+            assert review.locator("li[data-review-kind=headline]").count() == 1
+            assert "PRINCIPAL DATA ARCHITECT" in review.inner_text() and "not a verified" in review.inner_text()
             card.locator(".agent-reviewed").check()
+            card.get_by_role("button", name="Approve this snapshot", exact=True).click()
+            wait_message(page, "acknowledge")
+            card.locator(".agent-review-ack").check()
             card.get_by_role("button", name="Approve this snapshot", exact=True).click()
             wait_message(page, "question")
             answers = json.loads(card.locator(".agent-answers").input_value())
@@ -101,7 +114,9 @@ def manual_flow(browser, screenshot=None):
             card.locator(".agent-answers").fill(json.dumps(answers))
             card.get_by_role("button", name="Save edits (invalidates approval)", exact=True).click()
             wait_state(page, "revision 2")
-            card.locator(".agent-reviewed").check()
+            assert card.locator(".agent-review li[data-review-kind=user_attested_answer]").count() == 1
+            assert not card.locator(".agent-review-ack").is_checked(), "an edit must clear the acknowledgement"
+            acknowledge(card)
             card.locator(".agent-select").check()
             page.locator("#application-agent").get_by_role("button", name="Approve selected exact snapshots",
                                                            exact=True).click()
@@ -126,6 +141,7 @@ def manual_flow(browser, screenshot=None):
             page.set_viewport_size({"width": 390, "height": 900})
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
             assert card.locator(".agent-copy").first.bounding_box()["height"] >= 40
+            assert card.locator(".agent-review label").bounding_box()["height"] >= 40
             if screenshot:
                 card.screenshot(path=str(screenshot.with_name(screenshot.stem + "-handoff-phone.png")))
             page.set_viewport_size({"width": 1280, "height": 900})
@@ -139,6 +155,45 @@ def manual_flow(browser, screenshot=None):
             assert "Recorded confirmed (manual)" in card.inner_text()
             root.get_by_role("button", name="Emergency stop", exact=True).click()
             page.wait_for_function("() => document.getElementById('application-agent-stop').disabled")
+            assert not errors, errors
+            context.close()
+    finally:
+        fixture.temp.cleanup()
+
+
+def contradiction_flow(browser, screenshot=None):
+    fixture = Fixture(**MANAGER_POSTING)
+    build_docx(fixture.directory / "examples" / "resume-2.docx", **MANAGER_RESUME)
+    try:
+        with fixture_dashboard(fixture) as (client, port, _):
+            context, page, root, errors = open_panel(browser, client, port)
+            verify_basics(page, root, fixture, {**FACTS, "management_scope": NO_REPORTS})
+            root.get_by_text("Prepare a saved posting from a manual question inventory", exact=True).click()
+            submit(page, "application-agent-prepare", {"job_key": fixture.job["job_key"],
+                                                       "questions": json.dumps(SCOPE_QUESTIONS),
+                                                       "attestation": ATTESTATION})
+            card = page.locator("[data-agent-id]").first
+            review = card.locator(".agent-review")
+            assert review.locator("li[data-review-kind=contradiction]").count() == 3
+            listing = review.inner_text()
+            assert "Contradicts a verified fact" in listing and "team of 20 engineers" in listing, listing
+            assert "ENGINEERING MANAGER" in listing and "no direct reports" in listing
+            assert "contradicts the verified candidate fact" in card.inner_text()
+            acknowledge(card)
+            card.get_by_role("button", name="Approve this snapshot", exact=True).click()
+            wait_message(page, "contradicts")
+            state = card.locator("> p").first.inner_text()
+            assert "review" in state and "approved" not in state, state
+            card.locator(".agent-select").check()
+            page.locator("#application-agent").get_by_role("button", name="Approve selected exact snapshots",
+                                                           exact=True).click()
+            wait_message(page, "contradicts")
+            assert "approved" not in card.locator("> p").first.inner_text()
+            page.set_viewport_size({"width": 390, "height": 900})
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            assert card.locator(".agent-review label").bounding_box()["height"] >= 40
+            if screenshot:
+                review.screenshot(path=str(screenshot.with_name(screenshot.stem + "-review-contradiction-phone.png")))
             assert not errors, errors
             context.close()
     finally:
@@ -202,14 +257,14 @@ def greenhouse_flow(browser, screenshot):
             card_text = card.inner_text()
             assert "Questions read from Greenhouse" in card_text and "Unresolved question: First Name" in card_text
             assert "Explicit review needed for sensitive question: Latitude" in card_text
-            card.locator(".agent-reviewed").check()
+            acknowledge(card)
             card.get_by_role("button", name="Approve this snapshot", exact=True).click()
             wait_message(page, "question")
             draft = client.get("/api/application-agent")[1]["drafts"][0]
             card.locator(".agent-answers").fill(json.dumps(complete_answers(draft)))
             card.get_by_role("button", name="Save edits (invalidates approval)", exact=True).click()
             wait_state(page, "revision 2")
-            card.locator(".agent-reviewed").check()
+            acknowledge(card)
             card.locator(".agent-select").check()
             root.get_by_role("button", name="Approve selected exact snapshots", exact=True).click()
             wait_state(page, "approved")
@@ -266,12 +321,16 @@ def main():
         browser = launch(playwright)
         try:
             manual_flow(browser, args.screenshot)
+            contradiction_flow(browser, args.screenshot)
             greenhouse_flow(browser, args.screenshot)
         finally:
             browser.close()
     print("Synthetic headless UI: default assisted, verification, factual preparation, legal pause, answer editing, "
           "bulk approval, assisted hand-off packet (employer link, exact résumé, copy-only answers, honest method "
           "limits, 390px layout), manual receipt and emergency stop passed.")
+    print("Résumé/answer review gate: posting headline and free-text answers presented with an acknowledgement that "
+          "an edit clears; a résumé contradicting a verified no-direct-reports fact blocks individual and bulk "
+          "approval even when acknowledged; 390px layout passed.")
     print("Greenhouse read-only question discovery (synthetic fake source): fetch, per-question review, unsupported/"
           "sensitive/hidden/consent pauses, prepare-from-reviewed-set, approval, schema-change invalidation, "
           "attested refresh to a new revision and 390px layout passed.")

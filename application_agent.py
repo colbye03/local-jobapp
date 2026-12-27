@@ -7,6 +7,8 @@ The supported route is an assisted hand-off: an approved exact snapshot is relea
 packet to complete on the employer's own page, and only a recorded, reviewed receipt advances Applied.
 The only network read is ``greenhouse_questions``' documented anonymous question-schema GET for a
 known eligible saved posting; fetched schemas are stored as immutable evidence and bound to approvals.
+Approval also needs the user's acknowledgement of the exact ``application_review`` (posting-derived headline,
+résumé claims no verified fact mentions, free-text answers); a claim contradicting a verified fact blocks it.
 """
 
 from contextlib import contextmanager
@@ -27,6 +29,7 @@ import logging
 
 import application_lifecycle as lifecycle
 import application_methods
+import application_review
 import applied_jobs
 import candidate_profile
 import greenhouse_questions
@@ -887,6 +890,7 @@ def draft_blockers(connection, draft, job, profile, directory):
     except (AgentError, OSError) as exc:
         blockers.append(str(exc))
     blockers.extend(question_blockers(snapshot))
+    blockers.extend(application_review.blockers(application_review.build(snapshot, draft["digest"])))
     blockers.extend(source_blockers(connection, draft, job))
     blockers.extend(duplicate_blockers(connection, draft["identity"], draft["job_key"]))
     return blockers
@@ -894,14 +898,15 @@ def draft_blockers(connection, draft, job, profile, directory):
 
 @audited_operation
 def approve(db, selections, jobs, profile, *, directory=None):
-    """Bulk approval is all-or-nothing, each item identifies the reviewed exact digest."""
+    """Bulk approval is all-or-nothing. Each item names its reviewed draft digest and, whenever the exact snapshot
+    has review items, the digest of the application review the user acknowledged for that same snapshot."""
     directory = Path(directory or resume_engine.RESUME_DIRECTORY)
     if not isinstance(selections, list) or not 1 <= len(selections) <= 100:
         raise AgentError("Select 1 to 100 reviewed applications.")
     with session(db) as connection, transaction(connection):
-        drafts, seen = [], set()
+        drafts, seen, reviews = [], set(), {}
         for selection in selections:
-            if not isinstance(selection, dict) or set(selection) != {"id", "digest"}:
+            if not isinstance(selection, dict) or not {"id", "digest"} <= set(selection) <= {"id", "digest", "review"}:
                 raise AgentError("Each approval needs its reviewed draft ID and digest.")
             draft = get_draft(connection, selection["id"])
             if draft["id"] in seen:
@@ -915,12 +920,24 @@ def approve(db, selections, jobs, profile, *, directory=None):
             blockers = draft_blockers(connection, draft, job, profile, directory)
             if blockers:
                 raise AgentError(" ".join(blockers))
+            review = reviews[draft["id"]] = application_review.build(draft["snapshot"], draft["digest"])
+            if "review" in selection and selection["review"] != review["digest"]:
+                raise AgentError("Stale review acknowledgement: the résumé and answer review changed.")
+            if review["requires_acknowledgement"] and selection.get("review") != review["digest"]:
+                raise AgentError("Acknowledge the résumé headline, flagged claims and free-text answers for this "
+                                 "exact snapshot before approving it.")
+            reviews[draft["id"]] = (review, selection.get("review") == review["digest"])
             drafts.append(draft)
         for draft in drafts:
+            review, acknowledged = reviews[draft["id"]]
             connection.execute("INSERT INTO application_agent_approvals(draft_id,revision,digest,created_at) "
                                "VALUES(?,?,?,?)", (draft["id"], draft["revision"], draft["digest"], northstar_db.now()))
             connection.execute("UPDATE application_agent_drafts SET state='approved' WHERE id=?", (draft["id"],))
-            audit(connection, "user_approved", {"revision": draft["revision"], "digest": draft["digest"]}, draft["id"])
+            audit(connection, "user_approved", {
+                "revision": draft["revision"], "digest": draft["digest"],
+                "review": {"version": review["version"], "digest": review["digest"], "acknowledged": acknowledged,
+                           "items": [{"id": entry["id"], "kind": entry["kind"], "where": entry["where"]}
+                                     for entry in review["items"]]}}, draft["id"])
         return [get_draft(connection, draft["id"]) for draft in drafts]
 
 
