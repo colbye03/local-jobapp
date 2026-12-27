@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.2"
+ENGINE_VERSION = "fit-1.3"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -557,18 +557,28 @@ def extract_lines(description):
         if heading:
             section = heading
             continue
-        if section == "ignore" or _BOILERPLATE.search(line) or _PAY_LINE.search(line):
+        if (section == "ignore" or _BOILERPLATE.search(line) or _PAY_LINE.search(line)
+                or job_validation.QUALIFICATION_BOILERPLATE.search(line)):
             continue
         for piece in re.split(r"(?<=[.;!?])\s+(?=[A-Z])", line) if len(line) > 300 else [line]:
             piece = piece.strip()
-            kind = section
-            if section in {"required", "preferred"}:
-                kind = ("required" if job_validation.qualification_is_required(piece, section == "required")
-                        else "preferred")
-            if len(piece) >= 20 and piece not in seen and counts[kind] < LINE_CAPS[kind]:
-                seen.add(piece)
-                counts[kind] += 1
-                lines.append({"text": piece, "kind": kind})
+            split = re.match(r"^(.{12,}?)(?:,\s*(?=(?:(?:and|or)\s+)?(?:ideally|preferably)\b)|;\s*)(.{12,})$", piece, re.I)
+            parts = [piece]
+            tail = re.split(r"(?<=[.!?])\s+(?=[A-Z])", split.group(2)) if split else []
+            if (section == "required" and split
+                    and job_validation.qualification_is_required(split.group(1), True)
+                    and job_validation.OPTIONAL_QUALIFICATION.search(tail[0])
+                    and not job_validation.qualification_is_required(tail[0])):
+                parts = [split.group(1).strip(), *[part.strip() for part in tail]]
+            for part in parts:
+                kind = section
+                if section in {"required", "preferred"}:
+                    kind = ("required" if job_validation.qualification_is_required(part, section == "required")
+                            else "preferred")
+                if len(part) >= (12 if len(parts) > 1 else 20) and part not in seen and counts[kind] < LINE_CAPS[kind]:
+                    seen.add(part)
+                    counts[kind] += 1
+                    lines.append({"text": part, "kind": kind})
     return lines
 
 

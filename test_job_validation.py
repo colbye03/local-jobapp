@@ -670,6 +670,73 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(first[:-2], second[:-2])
         self.assertLess(first, second)
 
+    def test_explicit_qualification_headings_keep_mixed_requirements(self):
+        examples = (
+            ("Who You Are:\n7+ years in technical customer-facing roles.\nBenefits\nStock program.",
+             "7+ years", "Stock program"),
+            ("Skills We\u2019re Looking For\n5+ years in analytics, ideally in SaaS.\nAdvanced SQL experience.\n"
+             "Bonus Skills\nPython experience.",
+             "5+ years", "Python experience"),
+            ("What You Need\n4+ years in technical consulting, ideally in fintech.\n"
+             "3+ years of hands-on NetSuite experience.\nBenefits\nPaid vacation.",
+             "4+ years", "Paid vacation"),
+        )
+        for description, required, optional in examples:
+            with self.subTest(description=description):
+                result = job_validation.qualification_check(employer_job(description=description))
+                self.assertTrue(any(required in item for item in result["required"]))
+                self.assertFalse(any(optional in item for item in result["required"]))
+
+    def test_inclusivity_paragraph_does_not_become_a_qualification_or_end_the_section(self):
+        body = ("Qualifications\nExample values diverse experiences from all kinds of industries, "
+                "and we encourage everyone who meets the required qualifications to apply.\n"
+                "Required\n5+ years of cloud architecture experience.\n"
+                "Example values people from all walks of life. We understand not everyone will meet "
+                "all the above qualifications on day one.\nBenefits\nStock program.")
+        result = job_validation.qualification_check(employer_job(description=body))
+        self.assertEqual(result["required"], ["5+ years of cloud architecture experience."])
+
+    def test_remote_location_structured_as_state_country_remote_is_verified(self):
+        result = job_validation.location_check(
+            employer_job(location="Illinois, USA, Remote; Texas, USA, Remote", description=""))
+        self.assertEqual((result["status"], result["arrangement"]), ("verified", "remote"))
+
+    def test_explicit_countrywide_remote_hiring_requires_us_location_and_no_conflict(self):
+        countrywide = ("This role will be remote and eligible to be hired country wide. "
+                       "Hiring for this role is not restricted to the locations listed above.")
+        result = job_validation.location_check(employer_job(location="Remote - US", description=countrywide))
+        self.assertEqual((result["status"], result["arrangement"]), ("verified", "remote"))
+        conflict = job_validation.location_check(
+            employer_job(location="Remote - US", description=countrywide + " Not available in Texas."))
+        self.assertEqual(conflict["eligibility"], "conflicting_evidence")
+        for location, description in (("Remote - US", ""), ("Remote - Canada", countrywide)):
+            self.assertNotEqual(job_validation.location_check(
+                employer_job(location=location, description=description))["status"], "verified")
+
+    def test_explicit_foreign_only_remote_role_is_not_treated_as_texas_eligible(self):
+        result = job_validation.location_check(
+            employer_job(location="PHL - Remote",
+                         description="This is a full-time remote position based in the Philippines."))
+        self.assertEqual(result["status"], "excluded")
+        ambiguous = job_validation.location_check(
+            employer_job(location="Remote",
+                         description="This is a full-time remote position based in the Philippines or Texas."))
+        self.assertNotEqual(ambiguous["status"], "excluded")
+        conflicting = job_validation.location_check(
+            employer_job(location="Texas, USA, Remote",
+                         description="This is a full-time remote position based in the Philippines."))
+        self.assertEqual(conflicting["eligibility"], "conflicting_evidence")
+
+    def test_in_person_travel_percent_and_stock_program_are_captured(self):
+        for percent, flagged in ((25, False), (40, True)):
+            with self.subTest(percent=percent):
+                job = employer_job(description=f"This role requires {percent}% in-person travel.\n"
+                                               "This role is eligible for the company's stock program.")
+                result = job_validation.screen(job)
+                self.assertIn(f"{percent}%", result["requirements"]["travel"])
+                self.assertEqual(result["requirements"]["travel_flag"], flagged)
+                self.assertIn("Equity", result["pay"]["other_components"])
+
     def test_priority_ranks_texas_remote_and_dfw_hybrid_ahead_of_other_locations_and_higher_pay_ahead(self):
         def priority_of(**changes):
             job = employer_job(**changes)

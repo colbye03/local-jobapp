@@ -110,18 +110,19 @@ OTHER_PAY_SCOPE = re.compile(
 )
 REQUIRED_HEADING = re.compile(
     r"^(?:(?:basic|minimum|required)\s+(?:qualifications|requirements)(?: and experience)?|"
-    r"qualifications|requirements|what (?:you(?:'|’)ll need(?: to be successful)?|you bring|"
+    r"qualifications|requirements|who you are|skills we(?:'|’)re looking for|"
+    r"what (?:you(?:'|’)ll need(?: to be successful)?|you need|you bring|"
     r"we look for|we(?:'|’)re looking for|makes you a great fit)|"
     r"on day one we will expect you to have)\s*:?\s*$", re.I,
 )
 SOFT_QUALIFICATION_HEADING = re.compile(
-    r"^(?:you might be a good fit if you|as an ideal candidate, you will have|"
+    r"^(?:you might be a good fit if you|as an ideal candidate, you will have|some of the things we look for|"
     r"this might be for you if you have some of the following)\s*:?\s*$", re.I,
 )
 PREFERRED_QUALIFICATION_HEADING = re.compile(
     r"^(?:preferred(?: qualifications| requirements| skills| experience|$)|"
     r"desired|desirable|nice to have|you may also have|"
-    r"bonus points)\b", re.I,
+    r"bonus (?:points|skills))\b", re.I,
 )
 NEXT_HEADING = re.compile(
     PREFERRED_QUALIFICATION_HEADING.pattern + r"|^(?:about (?:us|the|our)|"
@@ -135,10 +136,12 @@ OPTIONAL_QUALIFICATION = re.compile(
 )
 MANDATORY_QUALIFICATION = re.compile(r"\b(?:required|mandatory|must|minimum)\b", re.I)
 NEGATED_QUALIFICATION = re.compile(r"\bnot\s+(?:strictly\s+)?(?:required|mandatory)\b", re.I)
+QUALIFICATION_BOILERPLATE = re.compile(
+    r"\bvalues (?:diverse experiences|people from all walks of life)\b", re.I)
 TRAVEL_PERCENTAGE = r"\d{1,3}(?:\.\d+)?(?:\s*%?\s*(?:[-–—]|to)\s*\d{1,3}(?:\.\d+)?)?\s*%"
 TRAVEL = re.compile(
     rf"\b(?:travel(?:\s+(?:is|required|of|approximately))*\s*:?\s+(?:up to\s+)?{TRAVEL_PERCENTAGE}|"
-    rf"(?:up to\s+)?{TRAVEL_PERCENTAGE}\s+(?:of (?:your |the )?time\s+)?travel)(?!\w)|"
+    rf"(?:up to\s+)?{TRAVEL_PERCENTAGE}\s+(?:of (?:your |the )?time\s+)?(?:in[- ]person\s+)?travel)(?!\w)|"
     r"\b(?:no travel (?:is )?required|no travel)\b", re.I,
 )
 OTHER_CHECKS = {
@@ -200,7 +203,8 @@ def _remote_for_state(text, state):
     return re.search(
         rf"\b(?:remote(?:ly)?(?:\s+(?:work|workplace))?\s*[-:,(/ ]+\s*"
         rf"(?:(?:in|from|within)\s+)?{state_pattern}|"
-        rf"{state_pattern}[\s,(:/-]+(?:fully\s+)?remote)\b", str(text or ""), re.I)
+        rf"{state_pattern}(?:\s*,\s*(?:USA|US|United States))?[\s,(:/-]+(?:fully\s+)?remote)\b",
+        str(text or ""), re.I)
 
 
 def _state_restrictions(text):
@@ -261,11 +265,20 @@ def location_check(job, profile=None):
         location_remote = None
     remote = location_remote or description_remote
     nationwide = NATIONWIDE_REMOTE.search(description)
+    if not nationwide and re.search(r"(?i:\bUnited States\b)|\bU\.?S\.?A?\b", location):
+        nationwide = re.search(
+            r"\bthis (?:role|position) (?:will be|is) remote and eligible to be hired country[\s-]*wide\b",
+            description, re.I)
     limitation = next((match for match in REMOTE_LIMIT.finditer(description)
-                       if not re.match(rf"\s+{_state_pattern(home_state)}\b",
-                                       description[match.end():], re.I)), None)
+                       if not re.search(r"\bnot\s+$", description[:match.start()], re.I)
+                       and not re.match(rf"\s+{_state_pattern(home_state)}\b",
+                                        description[match.end():], re.I)), None)
     no_remote = re.search(r"\b(?:no remote (?:work|option|arrangement)|not (?:a |eligible for )?remote)\b",
                           description, re.I)
+    foreign_only = re.search(
+        r"\b(?:this (?:is|role is)|the role is)\s+(?:a\s+)?(?:full[- ]time\s+)?"
+        r"remote (?:role|position|job)\s+based in\s+(?:the\s+)?Philippines(?=\s*[.;\n]|\s*$)",
+        description, re.I)
     workplace = str(job.get("workplace_type", "")).lower()
     metro_cities = _metro_cities(profile, home_state)
     location_parts = re.split(r";|\n", location)
@@ -278,7 +291,7 @@ def location_check(job, profile=None):
     remote_claim = remote or nationwide or job.get("plain_us_remote") or workplace == "remote"
     region_conflict = ({"evidence": f"{home_state} is explicitly remote, but structured locations also list other states."}
                        if remote and job.get("remote_region_conflict") and not allowed_home else None)
-    conflicting_evidence = explicit_exclusion or restricted_out or region_conflict or \
+    conflicting_evidence = explicit_exclusion or restricted_out or region_conflict or foreign_only or \
         (no_remote if remote_claim else None)
     if conflicting_evidence:
         evidence = conflicting_evidence.group() if hasattr(conflicting_evidence, "group") \
@@ -477,7 +490,7 @@ def base_pay_check(job, location, profile=None):
                      r"\b(?:eligible for|eligibility for)\s+(?:an?\s+)?bonus(?:es)?\b|"
                      r"\b(?:salary|base pay|compensation)\b[^\n.]{0,80}?\bbonus(?:es)?\b"
                      r"(?!\s*(?::|points?\b))",
-            "Equity": r"\b(?:restricted stock units|RSUs?|stock (?:options|awards|grants)|"
+            "Equity": r"\b(?:restricted stock units|RSUs?|stock (?:options|awards|grants|programs?)|"
                       r"ESOPs?|employee stock ownership(?: plans?)?)\b|"
                       r"(?<!internal )(?<!pay )(?<!salary )\bequity\b"
                       r"(?!\s+(?:in\s+(?:the\s+)?workplace|and\s+inclusion))",
@@ -500,7 +513,7 @@ def qualification_heading_kind(line):
 def qualification_is_required(line, default_required=False):
     """Keep independent mandatory clauses; a soft section alone never makes an item required."""
     mandatory = MANDATORY_QUALIFICATION.search(NEGATED_QUALIFICATION.sub("", line))
-    clauses = re.split(r";|,\s*(?=(?:ideally|preferably|preferred|bonus|nice to have)\b)|"
+    clauses = re.split(r";|,\s*(?=(?:(?:and|or)\s+)?(?:ideally|preferably|preferred|bonus|nice to have)\b)|"
                        r"(?<=[.!?])\s+", line, flags=re.I)
     return bool(mandatory or default_required and any(
         len(clause.strip()) >= 12 and not OPTIONAL_QUALIFICATION.search(clause) for clause in clauses))
@@ -521,6 +534,8 @@ def qualification_check(job):
             continue
         if NEXT_HEADING.search(line):
             break
+        if QUALIFICATION_BOILERPLATE.search(line):
+            continue
         if len(line) >= 12 and qualification_is_required(line, default_required):
             requirements.append(line[:400])
     travel = list(TRAVEL.finditer(description))

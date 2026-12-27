@@ -164,6 +164,46 @@ class CorpusTests(unittest.TestCase):
 
 
 class QualificationAlignmentTests(unittest.TestCase):
+    def test_preferred_trailing_clause_is_not_a_required_technical_gap(self):
+        body = ("What You Need\n"
+                "Experience with SQL, ideally with Apache Airflow.\n"
+                "Benefits\n" + BAND)
+        lines = job_fit.extract_lines(body)
+        self.assertIn({"text": "Experience with SQL", "kind": "required"}, lines)
+        self.assertIn({"text": "ideally with Apache Airflow.", "kind": "preferred"}, lines)
+        required = [line["text"] for line in lines if line["kind"] == "required"]
+        self.assertTrue(all("Airflow" not in text for text in required))
+        technical = evaluate(make_job(description=body))["categories"]["technical"]
+        self.assertFalse(any(gap["text"].startswith("Requirement not matched") and
+                             "Airflow" in gap.get("excerpt", "") for gap in technical["gaps"]))
+        still_required = "Experience with SQL, ideally with Apache Airflow, but Python is required."
+        self.assertEqual(job_fit.extract_lines("What You Need\n" + still_required),
+                         [{"text": still_required, "kind": "required"}])
+        body = "What You Need\nExpert coding in Python and SQL, and ideally Apache Airflow."
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Expert coding in Python and SQL", "kind": "required"},
+            {"text": "and ideally Apache Airflow.", "kind": "preferred"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         ["Expert coding in Python and SQL, and ideally Apache Airflow."])
+        body = ("What You Need\nExpert coding in Python and SQL, and ideally Apache Airflow. "
+                "You will complete a live assessment.")
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Expert coding in Python and SQL", "kind": "required"},
+            {"text": "and ideally Apache Airflow.", "kind": "preferred"},
+            {"text": "You will complete a live assessment.", "kind": "required"},
+        ])
+        technical = evaluate(make_job(description=body))["categories"]["technical"]
+        self.assertFalse(any(gap["text"].startswith("Requirement not matched") and
+                             "Airflow" in gap.get("excerpt", "") for gap in technical["gaps"]))
+        body = ("What You Need\nExpert coding in Python and SQL, and ideally Apache Airflow. "
+                "You must complete a live assessment.")
+        self.assertEqual(job_fit.extract_lines(body)[-1],
+                         {"text": "You must complete a live assessment.", "kind": "required"})
+        still_required = "Experience with SQL, and ideally Airflow, but Python is required."
+        self.assertEqual(job_fit.extract_lines("What You Need\n" + still_required),
+                         [{"text": still_required, "kind": "required"}])
+
     def test_optional_source_items_are_preferred_and_not_required_technical_gaps(self):
         for source, text in (
             ("Lever: egen", "Experience with Classic Machine Learning (neural nets, training, tuning) "
@@ -202,7 +242,15 @@ class QualificationAlignmentTests(unittest.TestCase):
             ("Bonus: background in browser security.", "preferred"),
         ]
         body = "Required Qualifications\n" + "\n".join(text for text, _ in items)
-        self.assertEqual(job_fit.extract_lines(body), [{"text": text, "kind": kind} for text, kind in items])
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Python is required", "kind": "required"},
+            {"text": "Java is preferred but not required.", "kind": "preferred"},
+            {"text": "Professional fluency in English is mandatory", "kind": "required"},
+            {"text": "Arabic is a bonus.", "kind": "preferred"},
+            {"text": "5+ years of technical pre-sales experience", "kind": "required"},
+            {"text": "ideally with Open Source technologies.", "kind": "preferred"},
+            *[{"text": text, "kind": kind} for text, kind in items[3:]],
+        ])
         self.assertEqual(job_validation.qualification_check({"description": body})["required"],
                          [text for text, kind in items if kind == "required"])
 
@@ -218,13 +266,19 @@ class QualificationAlignmentTests(unittest.TestCase):
         ]
         for heading in ("As an ideal candidate, you will have:",
                         "YOU MIGHT BE A GOOD FIT IF YOU",
-                        "This might be for you if you have some of the following:"):
+                        "This might be for you if you have some of the following:",
+                        "Some of the things we look for"):
             with self.subTest(heading=heading):
                 body = heading + "\n" + "\n".join(text for text, _ in items)
                 self.assertEqual(job_fit.extract_lines(body),
                                  [{"text": text, "kind": kind} for text, kind in items])
                 self.assertEqual(job_validation.qualification_check({"description": body})["required"],
                                  [text for text, kind in items if kind == "required"])
+        optional = "Experience supporting an infrastructure partner is a plus for the role."
+        body = "Some of the things we look for\n" + optional + "\nMust have: Professional fluency in English"
+        self.assertIn({"text": optional, "kind": "preferred"}, job_fit.extract_lines(body))
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         ["Must have: Professional fluency in English"])
         body = "Required Qualifications\n" + mixed + "\nYou may also have:\nA MongoDB Certification"
         self.assertEqual(job_fit.extract_lines(body), [
             {"text": mixed, "kind": "required"}, {"text": "A MongoDB Certification", "kind": "preferred"},
