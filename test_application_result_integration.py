@@ -8,7 +8,8 @@ import application_agent_ui as ui
 import application_lifecycle as lifecycle
 import job_results
 import resume_engine
-from test_application_agent import ATTESTATION, GREENHOUSE_JOB, QUESTIONS, Fixture, complete_answers, fixture_dashboard
+from test_application_agent import (ATTESTATION, GREENHOUSE_JOB, QUESTIONS, Fixture, complete_answers, fixture_dashboard,
+                                    reviewed_selection)
 from test_greenhouse_questions import FakeFetcher
 
 
@@ -38,14 +39,14 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
         draft = self.prepare()
         job_results.manage({"action": "dismiss", "keys": [self.key], "reason": "Synthetic review"}, self.f.db)
         with self.assertRaisesRegex(agent.AgentError, "inactive"):
-            self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         with self.assertRaisesRegex(agent.AgentError, "active"):
             self.prepare()
         job_results.manage({"action": "restore", "keys": [self.key]}, self.f.db)
         with self.assertRaises(agent.AgentError):
-            self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         restored = self.prepare()
-        self.action({"action": "approve", "selections": [{"id": restored["id"], "digest": restored["digest"]}]})
+        self.action({"action": "approve", "selections": [reviewed_selection(restored)]})
         job_results.manage({"action": "clear", "keys": [self.key], "confirmed": True}, self.f.db)
         self.assertEqual(job_results.result_report(self.f.report, self.f.db)["jobs"][0]["result_visibility"], "cleared")
         with self.assertRaisesRegex(agent.AgentError, "active"):
@@ -53,7 +54,7 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
 
     def test_real_cleared_missing_result_preserves_historical_manual_receipt_and_audit(self):
         draft = self.prepare()
-        self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+        self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         job_results.manage({"action": "clear", "keys": [self.key], "confirmed": True}, self.f.db)
         report = {**self.f.report, "jobs": []}
         self.f.latest.write_text(json.dumps(report), encoding="utf-8")
@@ -80,12 +81,12 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
             self.assertEqual(draft["snapshot"]["job"]["result_key"], self.key)
             job_results.manage({"action": "archive", "keys": [self.key]}, self.f.db)
             status, state = client.post("/api/application-agent", {"action": "approve",
-                "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+                "selections": [reviewed_selection(draft)]})
             self.assertEqual(status, 409, state)
 
     def test_real_rediscovery_source_alias_invalidates_approval_and_preserves_applied_identity(self):
         draft = self.prepare()
-        self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+        self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         changed = copy.deepcopy(self.f.job)
         changed.update(job_key="changed-source-key", url="https://rediscovered.example.test/role/1?utm_source=new",
                        source="Rediscovered authorized ATS")
@@ -94,7 +95,7 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
         view = job_results.result_report(self.f.report, self.f.db)
         self.assertEqual(view["jobs"][0]["result_key"], self.key)
         with self.assertRaises(agent.AgentError):
-            self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         state = self.action({"action": "confirm_manual", "id": draft["id"], "digest": draft["digest"],
                              "confirmation": {"reviewed": True, "submitted_digest": draft["digest"],
                                               "confirmation_id": "SYNTHETIC-ORIGINAL-RECEIPT", "evidence": ATTESTATION}})
@@ -120,7 +121,7 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
         self.f.latest.write_text(json.dumps(self.f.report), encoding="utf-8")
         key = job_results.result_report(self.f.report, self.f.db)["jobs"][0]["result_key"]
         draft = self.prepare()
-        self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+        self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         changed = copy.deepcopy(self.f.job)
         changed.update(url="https://job-boards.greenhouse.io/example/jobs/123?utm_source=rediscovery",
                        job_key="rediscovered-ats")
@@ -128,7 +129,7 @@ class ApplicationResultIntegrationTests(unittest.TestCase):
         self.f.latest.write_text(json.dumps(self.f.report), encoding="utf-8")
         self.assertEqual(job_results.result_report(self.f.report, self.f.db)["jobs"][0]["result_key"], key)
         with self.assertRaises(agent.AgentError):
-            self.action({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            self.action({"action": "approve", "selections": [reviewed_selection(draft)]})
         self.action({"action": "confirm_manual", "id": draft["id"], "digest": draft["digest"],
                      "confirmation": {"reviewed": True, "submitted_digest": draft["digest"],
                                       "confirmation_id": "SYNTHETIC-ATS-RECEIPT", "evidence": ATTESTATION}})
@@ -184,7 +185,7 @@ class QuestionSourceResultIntegrationTests(unittest.TestCase):
         draft = self.action({"action": "prepare", "job_key": self.key_name, "source_id": source["id"],
                              "source_digest": source["schema_digest"], "attestation": ATTESTATION})["drafts"][0]
         edited = agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
-        self.action({"action": "approve", "selections": [{"id": edited["id"], "digest": edited["digest"]}]})
+        self.action({"action": "approve", "selections": [reviewed_selection(edited)]})
         changed = copy.deepcopy(self.f.job)
         changed.update(job_key="rediscovered-greenhouse-key",
                        url="https://job-boards.greenhouse.io/exampleco/jobs/4012345?gh_src=tracking")
@@ -192,7 +193,7 @@ class QuestionSourceResultIntegrationTests(unittest.TestCase):
         self.f.latest.write_text(json.dumps(self.f.report), encoding="utf-8")
         self.assertEqual(job_results.result_report(self.f.report, self.f.db)["jobs"][0]["result_key"], self.key)
         with self.assertRaises(agent.AgentError):
-            self.action({"action": "approve", "selections": [{"id": edited["id"], "digest": edited["digest"]}]})
+            self.action({"action": "approve", "selections": [reviewed_selection(edited)]})
         self.action({"action": "confirm_manual", "id": edited["id"], "digest": edited["digest"],
                      "confirmation": {"reviewed": True, "submitted_digest": edited["digest"],
                                       "confirmation_id": "SYNTHETIC-GREENHOUSE-RECEIPT", "evidence": ATTESTATION}})
