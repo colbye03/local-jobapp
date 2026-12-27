@@ -70,6 +70,31 @@ def codes(items):
 
 
 class SemanticTests(unittest.TestCase):
+    def test_generic_orchestration_is_not_an_airflow_product_alias(self):
+        for text in ("Experience with agentic workflow orchestration.",
+                     "Built workflow orchestration for a synthetic customer.",
+                     "Designed orchestration for deployment automation."):
+            with self.subTest(text=text):
+                self.assertNotIn("airflow", job_fit.skills_of(text))
+        for text in ("Built Apache Airflow workflows.", "Operated Airflow orchestration."):
+            with self.subTest(text=text):
+                self.assertIn("airflow", job_fit.skills_of(text))
+
+    def test_generic_workflow_evidence_does_not_verify_an_explicit_airflow_requirement(self):
+        job = make_job(description="About the role\nWe help synthetic customers automate reliable deployments "
+                                   "and maintain documented workflows for their services. Our delivery teams "
+                                   "work with customers to review deployment plans and operational readiness.\nRequirements:\n"
+                                   "Experience with Apache Airflow.\nCompensation\n" + BAND)
+        generic = [{"text": "Built orchestration for deployment automation.",
+                    "source": "fictional-workflows.docx", "kind": "resume"}]
+        actual = [{"text": "Built Apache Airflow workflows for deployment automation.",
+                   "source": "fictional-workflows.docx", "kind": "resume"}]
+        generic_result = job_fit.evaluate(job, None, generic)["categories"]["technical"]
+        actual_result = job_fit.evaluate(job, None, actual)["categories"]["technical"]
+        self.assertFalse(any(entry["text"].startswith("airflow:") for entry in generic_result["verified"]))
+        self.assertTrue(any(entry["text"].startswith("airflow:") for entry in actual_result["verified"]))
+        self.assertGreater(actual_result["score"], generic_result["score"])
+
     def test_ontology_aliases_relations_and_case_rules(self):
         self.assertEqual(job_fit.canonical("ADF"), "azure data factory")
         self.assertIn("azure data factory", job_fit.skills_of("Built ADF pipelines"))

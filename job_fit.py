@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.3"
+ENGINE_VERSION = "fit-1.4"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -63,7 +63,7 @@ data warehouse: data warehousing, edw, enterprise data warehouse ~ sql, data mod
 azure data factory: ADF, data factory ~ etl, data pipeline, azure
 aws glue: glue ~ etl, aws
 dbt: data build tool ~ sql, data modeling, etl
-airflow: apache airflow, workflow orchestration, orchestration ~ data pipeline
+airflow: apache airflow ~ data pipeline
 kafka: apache kafka ~ streaming
 event hubs: azure event hubs ~ streaming
 kinesis: amazon kinesis, kinesis data streams ~ streaming
