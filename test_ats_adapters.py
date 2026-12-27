@@ -275,17 +275,34 @@ class LeverTests(unittest.TestCase):
 
 
 class AshbyTests(unittest.TestCase):
-    def test_listed_postings_with_published_base_salary(self):
+    def test_salary_summary_with_variable_split_is_not_invented_base_pay(self):
+        salary = {**SALARY, "compensationTiers": [
+            {"title": "Nationwide", "additionalInformation": "75/25 split",
+             "components": [{"compensationType": "Salary", "minValue": 200000, "maxValue": 240000,
+                             "currencyCode": "USD", "interval": "1 YEAR"}]}]}
+        adapter, clock = build("ashby", Net([]))
+        job = adapter.normalize(ashby_job(1, compensation=salary), context(Net([]), clock))
+        self.assertNotEqual(job.get("structured_pay", {}).get("basis"), "base")
+        self.assertNotIn("base salary range", job["description"].casefold())
+        self.assertEqual(job_validation.base_pay_check(job, {})["status"], "unverified")
+
+    def test_listed_postings_preserve_salary_without_inventing_base(self):
         net = Net([("ashbyhq", {"jobs": [ashby_job(1, compensation=SALARY), ashby_job(2, isListed=False)]})])
         adapter, clock = build("ashby", net)
         jobs, coverage, _ = run(adapter, net, clock)
         self.assertEqual((len(jobs), coverage["status"]), (1, "searched"))
         job = jobs[0]
-        self.assertEqual(job["structured_pay"], {"min": 200000, "max": 240000, "currency": "USD", "interval": "year",
-                                                 "basis": "base"})
+        self.assertEqual(job["structured_pay"], {"min": 200000, "max": 240000, "currency": "USD", "interval": "year"})
         self.assertEqual((job["workplace"], job["location"]), ("remote", "Remote - United States; Dallas, TX"))
-        self.assertEqual(job_validation.base_pay_check(job, {})["status"], "meets")
+        self.assertEqual(job_validation.base_pay_check(job, {})["status"], "unverified")
         self.assertIn("includeCompensation=true", net.urls()[0])
+
+    def test_explicit_annual_base_in_description_remains_verified(self):
+        adapter, clock = build("ashby", Net([]))
+        job = adapter.normalize(ashby_job(1, compensation=SALARY,
+                                           descriptionPlain="Annual base salary: $200,000 - $240,000 USD."),
+                                context(Net([]), clock))
+        self.assertEqual(job_validation.base_pay_check(job, {})["status"], "meets")
 
     def test_identity_must_match_the_board(self):
         row = ashby_job(1)

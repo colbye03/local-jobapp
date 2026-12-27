@@ -204,10 +204,11 @@ class AshbyBoardAdapter(AtsAdapter):
         for component in compensation.get("summaryComponents") or []:
             if isinstance(component, dict) and str(component.get("compensationType")).lower() == "salary":
                 structured, _ = pay_range(component.get("minValue"), component.get("maxValue"),
-                                          component.get("currencyCode"), component.get("interval"), basis="base")
+                                          component.get("currencyCode"), component.get("interval"))
                 if structured:
                     per = f" per {structured['interval']}" if structured["interval"] else ""
-                    line = (f"Employer-published base salary range: ${structured['min']:,} - ${structured['max']:,} "
+                    line = (f"Employer-published salary range (verify what it covers): "
+                            f"${structured['min']:,} - ${structured['max']:,} "
                             f"{structured['currency']}{per}").strip()
                     break
         if summary:
