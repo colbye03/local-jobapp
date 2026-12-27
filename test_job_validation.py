@@ -611,6 +611,25 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(latest.read_bytes(), original)
             self.assertFalse(reviews.exists())
 
+    def test_later_review_preserves_existing_application_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database, reviews = root / "latest.json", root / "history.sqlite3", root / "reviews.json"
+            report = job_product.prepare_report([employer_job()], {}, {}, {}, "start", "end", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            key = report["jobs"][0]["job_key"]
+            history = [{"action": "applied"}] + [{"action": "clear_flag"} for _ in range(25)]
+            reviews.write_text(json.dumps({key: {"application": "user_not_applied", "history": history}}),
+                               encoding="utf-8")
+            read_json = job_recheck.applied_jobs.read_json
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_recheck.applied_jobs, "read_json",
+                              side_effect=lambda path, default: read_json(path, default) if path == reviews
+                              else default):
+                result = job_recheck.update_job(key, "clear_flag", "", latest, database, root / "lock", reviews)
+            self.assertEqual(result["application"], "confirmed")
+            self.assertEqual(json.loads(reviews.read_text(encoding="utf-8"))[key]["history"][:-1], history)
+
     def test_priority_uses_the_employer_name_as_a_stable_tiebreaker(self):
         def priority_of(company):
             job = employer_job(company=company)

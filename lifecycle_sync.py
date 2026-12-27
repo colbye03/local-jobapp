@@ -129,6 +129,16 @@ def applied_keys(database):
         path.stat()
     except FileNotFoundError:
         return set()
+    states = sorted(lifecycle.APPLIED_STATES)
+    placeholders = ",".join("?" for _ in states)
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        has_events = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_events'").fetchone()
+        if not has_events:
+            migrated = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE component=?", (lifecycle.COMPONENT,)).fetchone()
+            if not migrated:
+                return set()
+            raise sqlite3.DatabaseError("Lifecycle migration exists but lifecycle events are missing.")
         return {row[0] for row in connection.execute(
-            "SELECT DISTINCT job_key FROM lifecycle_events WHERE to_status = 'Applied'")}
+            f"SELECT DISTINCT job_key FROM lifecycle_events WHERE to_status IN ({placeholders})", states)}

@@ -331,6 +331,14 @@ def score_fit(job, context):
     job["fit"], job["recommendation"] = fit, fit["recommendation"]
 
 
+def ledger_with_lifecycle(ledger, database):
+    """Include lifecycle positives in this screening snapshot without rewriting either store."""
+    keys = lifecycle_sync.applied_keys(lifecycle_sync.database_path(database))
+    missing = keys - applied_jobs.recorded_keys(ledger)
+    return {**ledger, "confirmed": [*ledger.get("confirmed", []),
+                                     *({"job_key": key} for key in sorted(missing))]}
+
+
 def apply_screening(job, candidate_data, ledger, review, checked_at, context=None):
     context = context or fit_context()
     application = job_search_agent.application_status(
@@ -566,7 +574,7 @@ def rescreen_saved(latest=LATEST, database=DATABASE, lock=LOCK):
         with latest.open(encoding="utf-8") as stream:
             report = json.load(stream)
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
-        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        ledger = ledger_with_lifecycle(applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
         reviews = applied_jobs.read_json(REVIEWS, {})
         checked_at = now()
         context = fit_context()
@@ -637,7 +645,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             key=lambda item: applied_jobs.job_key(item["url"]) or item["url"])
         jobs = jobs + carried
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
-        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        ledger = ledger_with_lifecycle(applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
         alert_data = applied_jobs.read_json(job_alerts.STORE, {"messages": {}})
         cycle_data = applied_jobs.read_json(ROOT / "cycle-status.json", {"stages": []})
         reviews = applied_jobs.read_json(REVIEWS, {})

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import candidate_profile
+import application_lifecycle
 import discovery_metrics
 import job_alerts
 import job_fit
@@ -288,6 +289,37 @@ class FitIntegrationTests(unittest.TestCase):
                 result = self.report([self.posting(1)], ledger=ledger, reviews={key: review})["jobs"][0]
                 self.assertEqual(result["application_status"], "confirmed")
                 self.assertEqual((result["disposition"], result["recommendation"]), ("SKIP", "ALREADY APPLIED"))
+
+    def test_saved_rescreen_uses_lifecycle_application_events_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database = root / "latest.json", root / "history.sqlite3"
+            lifecycle_db = root / "northstar.sqlite3"
+            posting = self.posting(1)
+            key = "greenhouse:databricks:1"
+            report = self.report([posting], reviews={key: {"application": "user_not_applied"}})
+            self.assertEqual(report["jobs"][0]["recommendation"], "APPLY")
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            application_lifecycle.track_job(lifecycle_db, {**posting, "job_key": key})
+            application_lifecycle.set_status(lifecycle_db, key, "Rejected", actor="user",
+                                             source="dashboard", reason="Explicit confirmation", force=True)
+            context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product, "fit_context", return_value=context), \
+                 patch.object(job_product.applied_jobs, "read_json",
+                              side_effect=[{"candidates": []}, {"confirmed": []},
+                                           {key: {"application": "user_not_applied"}}]):
+                result = job_product.rescreen_saved(latest, database, root / "lock")
+            self.assertEqual((result["jobs"][0]["application_status"], result["jobs"][0]["recommendation"]),
+                             ("confirmed", "ALREADY APPLIED"))
+            original = latest.read_bytes()
+            lifecycle_db.write_bytes(b"not a sqlite database")
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.applied_jobs, "read_json",
+                              side_effect=[{"candidates": []}, {"confirmed": []}, {}]):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    job_product.rescreen_saved(latest, database, root / "lock")
+            self.assertEqual(latest.read_bytes(), original)
 
     def test_missing_corpus_degrades_to_needs_verification_without_crashing(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(job_product, "ROOT", Path(directory)):
