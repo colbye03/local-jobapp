@@ -163,6 +163,29 @@ def candidate_keys(data):
     }
 
 
+def merge_candidate(previous, current):
+    fields = ("from", "subject", "snippet")
+    current_evidence = {field: current.get(field, "") for field in fields}
+    old_evidence = {field: previous.get(field, "") for field in fields}
+    history = []
+    for evidence in [*previous.get("prior_match_evidence", []), old_evidence]:
+        if any(evidence.values()) and evidence != current_evidence and evidence not in history:
+            history.append(evidence)
+    result = {**current, "job_keys": sorted(set(previous.get("job_keys", [])) | set(current.get("job_keys", []))),
+              "incomplete_body": bool(previous.get("incomplete_body") or current.get("incomplete_body"))}
+    if history:
+        result["prior_match_evidence"] = history
+    return result
+
+
+def merge_candidates(previous, current):
+    merged = {item["message_id"]: item for item in previous}
+    for item in current:
+        message_id = item["message_id"]
+        merged[message_id] = merge_candidate(merged[message_id], item) if message_id in merged else item
+    return list(merged.values())
+
+
 def recorded_keys(data):
     return {entry["job_key"] for entry in data.get("confirmed", [])}
 
@@ -185,10 +208,13 @@ def possible_match(item, job):
         return True
     title = normalized(job["title"])
     company = normalized(job["company"])
-    evidence = " " + normalized(" ".join(item.get(field, "") for field in ("from", "subject", "snippet"))) + " "
     if len(title.split()) < 2 or len(company.replace(" ", "")) < 4:
         return False
-    return f" {title} " in evidence and f" {company} " in evidence
+    for version in [item, *item.get("prior_match_evidence", [])]:
+        evidence = " " + normalized(" ".join(version.get(field, "") for field in ("from", "subject", "snippet"))) + " "
+        if f" {title} " in evidence and f" {company} " in evidence:
+            return True
+    return False
 
 
 def confirm(message_id, job, candidates, ledger):
@@ -241,6 +267,12 @@ def main():
                 service = build("gmail", "v1", credentials=gmail_reader.credentials_for_scan(),
                                 cache_discovery=False)
                 data = collect_candidates(service, index, COLLECT_CHECKPOINT, request_delay=0.25)
+                previous = read_json(CANDIDATES, {"candidates": []})
+                data["candidates"] = merge_candidates(previous.get("candidates", []), data["candidates"])
+                data["messages_with_skipped_parts"] = sum(
+                    bool(item.get("incomplete_body")) for item in data["candidates"])
+                if "recent_scan" in previous:
+                    data["recent_scan"] = previous["recent_scan"]
                 gmail_reader.write_private_json(CANDIDATES, data)
                 if COLLECT_CHECKPOINT.exists():
                     COLLECT_CHECKPOINT.unlink()
