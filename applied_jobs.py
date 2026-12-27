@@ -167,6 +167,14 @@ def recorded_keys(data):
     return {entry["job_key"] for entry in data.get("confirmed", [])}
 
 
+def review_confirms_application(review):
+    return isinstance(review, dict) and (
+        review.get("application") == "confirmed"
+        or any(isinstance(entry, dict) and entry.get("action") == "applied"
+               for entry in review.get("history", []))
+    )
+
+
 def normalized(text):
     return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
 

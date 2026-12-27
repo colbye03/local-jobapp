@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ import job_product
 import job_recheck
 import job_validation
 import candidate_profile
+import application_lifecycle
 
 
 def employer_job(**changes):
@@ -555,6 +557,59 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(corrections[key]["note"], "Recruiter says onsite.")
             self.assertEqual(job_product.prepare_report([job], {}, {}, {}, "start", "end", set(),
                                                         reviews=corrections)["counts"]["skip_confirmed_application"], 1)
+
+    def test_not_applied_review_rejects_confirmed_history_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database, reviews = root / "latest.json", root / "history.sqlite3", root / "reviews.json"
+            job = employer_job()
+            report = job_product.prepare_report([job], {}, {}, {}, "start", "end", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            key = report["jobs"][0]["job_key"]
+            original = latest.read_bytes()
+            for ledger, existing_reviews in (
+                ({"confirmed": [{"job_key": key}]}, {}),
+                ({"confirmed": []}, {key: {"application": "confirmed", "history": []}}),
+                ({"confirmed": []}, {key: {"application": "user_not_applied",
+                                           "history": [{"action": "applied"}]}}),
+            ):
+                with self.subTest(ledger=ledger, existing_reviews=existing_reviews), \
+                     patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                     patch.object(job_recheck.applied_jobs, "read_json",
+                                  side_effect=lambda path, default: existing_reviews if path == reviews
+                                  else ledger if path == job_recheck.applied_jobs.LEDGER else default):
+                    with self.assertRaisesRegex(ValueError, "confirmed"):
+                        job_recheck.update_job(key, "not_applied", "", latest, database, root / "lock", reviews)
+                    self.assertEqual(latest.read_bytes(), original)
+                    self.assertFalse(reviews.exists())
+
+            lifecycle_db = root / "northstar.sqlite3"
+            application_lifecycle.track_job(lifecycle_db, {**job, "job_key": key})
+            application_lifecycle.set_status(lifecycle_db, key, "Applied", actor="user",
+                                             source="dashboard", reason="Explicit confirmation", force=True)
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_recheck.applied_jobs, "read_json", return_value={"confirmed": []}):
+                with self.assertRaisesRegex(ValueError, "confirmed"):
+                    job_recheck.update_job(key, "not_applied", "", latest, database, root / "lock", reviews)
+            self.assertEqual(latest.read_bytes(), original)
+            self.assertFalse(reviews.exists())
+            self.assertFalse(application_lifecycle.can_apply(lifecycle_db, key)[0])
+
+    def test_not_applied_review_fails_closed_when_lifecycle_database_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database, reviews = root / "latest.json", root / "history.sqlite3", root / "reviews.json"
+            report = job_product.prepare_report([employer_job()], {}, {}, {}, "start", "end", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            original = latest.read_bytes()
+            (root / "northstar.sqlite3").write_bytes(b"not a sqlite database")
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_recheck.applied_jobs, "read_json", return_value={"confirmed": []}):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    job_recheck.update_job(report["jobs"][0]["job_key"], "not_applied", "",
+                                           latest, database, root / "lock", reviews)
+            self.assertEqual(latest.read_bytes(), original)
+            self.assertFalse(reviews.exists())
 
     def test_priority_uses_the_employer_name_as_a_stable_tiebreaker(self):
         def priority_of(company):

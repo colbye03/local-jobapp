@@ -834,7 +834,7 @@ def confirmed_application_keys():
     ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
     reviews = applied_jobs.read_json(job_product.REVIEWS, {})
     return applied_jobs.recorded_keys(ledger) | {
-        key for key, review in reviews.items() if isinstance(review, dict) and review.get("application") == "confirmed"}
+        key for key, review in reviews.items() if applied_jobs.review_confirms_application(review)}
 
 
 def saved_job(latest, key):

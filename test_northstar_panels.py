@@ -182,12 +182,15 @@ class LifecycleSyncTests(unittest.TestCase):
 
     def test_confirmed_applications_import_as_applied_and_are_never_advanced_or_re_applied(self):
         ledger = {"confirmed": [{"job_key": "greenhouse:acme:1", "title": "Role", "company": "Acme"}]}
-        reviews = {"greenhouse:acme:2": {"application": "confirmed"}, "greenhouse:acme:3": {"application": "user_not_applied"}}
-        report = {"jobs": [sample_job(n, fit={"total": 90, "recommendation": "APPLY"}) for n in (1, 2, 3)]}
+        reviews = {"greenhouse:acme:2": {"application": "confirmed"},
+                   "greenhouse:acme:3": {"application": "user_not_applied"},
+                   "greenhouse:acme:4": {"application": "user_not_applied", "history": [{"action": "applied"}]}}
+        report = {"jobs": [sample_job(n, fit={"total": 90, "recommendation": "APPLY"}) for n in (1, 2, 3, 4)]}
         result = lifecycle_sync.sync_report(report, ledger, reviews, db=self.db)
-        self.assertEqual(result["imported"], 2)
-        self.assertEqual([self.status(f"greenhouse:acme:{n}") for n in (1, 2, 3)], ["Applied", "Applied", "Shortlisted"])
-        for key in ("greenhouse:acme:1", "greenhouse:acme:2"):
+        self.assertEqual(result["imported"], 3)
+        self.assertEqual([self.status(f"greenhouse:acme:{n}") for n in (1, 2, 3, 4)],
+                         ["Applied", "Applied", "Shortlisted", "Applied"])
+        for key in ("greenhouse:acme:1", "greenhouse:acme:2", "greenhouse:acme:4"):
             self.assertFalse(lifecycle.can_apply(self.db, key)[0])
             with self.assertRaises(lifecycle.TransitionNotAllowed):
                 lifecycle_sync.record_applied(key, reason="again", db=self.db)

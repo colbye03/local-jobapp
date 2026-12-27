@@ -277,6 +277,18 @@ class FitIntegrationTests(unittest.TestCase):
         self.assertEqual((applied["disposition"], applied["recommendation"]), ("SKIP", "ALREADY APPLIED"))
         self.assertEqual(report["counts"]["fit"]["already_applied"], 1)
 
+    def test_negative_review_cannot_override_confirmed_application_evidence(self):
+        key = "greenhouse:databricks:1"
+        for ledger, review in (
+            ({"confirmed": [{"job_key": key}]}, {"application": "user_not_applied"}),
+            ({"confirmed": []}, {"application": "user_not_applied",
+                                  "history": [{"action": "applied", "at": "2026-01-01"}]}),
+        ):
+            with self.subTest(ledger=ledger, review=review):
+                result = self.report([self.posting(1)], ledger=ledger, reviews={key: review})["jobs"][0]
+                self.assertEqual(result["application_status"], "confirmed")
+                self.assertEqual((result["disposition"], result["recommendation"]), ("SKIP", "ALREADY APPLIED"))
+
     def test_missing_corpus_degrades_to_needs_verification_without_crashing(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(job_product, "ROOT", Path(directory)):
             report = job_product.prepare_report(

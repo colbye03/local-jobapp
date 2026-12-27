@@ -337,7 +337,9 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
         job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
         ledger.get("role_evidence", []),
     )
-    if review.get("application") in {"confirmed", "user_not_applied"}:
+    if applied_jobs.review_confirms_application(review):
+        application = "confirmed"
+    elif application != "confirmed" and review.get("application") == "user_not_applied":
         application = review["application"]
     job["application_status"] = application
     job["validation"] = job_validation.screen(job, review, context[0])
