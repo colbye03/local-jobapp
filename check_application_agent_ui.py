@@ -149,7 +149,7 @@ def manual_flow(browser, screenshot=None):
                 card.screenshot(path=str(screenshot.with_name(screenshot.stem + "-handoff-desktop.png")))
             page.set_viewport_size({"width": 390, "height": 900})
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-            assert card.locator(".agent-copy").first.bounding_box()["height"] >= 40
+            assert card.locator(".agent-copy").first.bounding_box()["height"] >= 44
             assert card.locator(".agent-review label").bounding_box()["height"] >= 40
             if screenshot:
                 card.screenshot(path=str(screenshot.with_name(screenshot.stem + "-handoff-phone.png")))
@@ -321,7 +321,7 @@ def greenhouse_flow(browser, screenshot):
             assert shown["digest"] == approved["digest"] and shown["state"] == "approved"
             page.set_viewport_size({"width": 390, "height": 900})
             assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
-            assert field.get_by_role("button", name="Copy selected option", exact=True).first.bounding_box()["height"] >= 40
+            assert field.get_by_role("button", name="Copy selected option", exact=True).first.bounding_box()["height"] >= 44
             page.set_viewport_size({"width": 1280, "height": 900})
             # The employer changes its questions: the approved draft is flagged and needs a reviewed new revision.
             fetcher.response["questions"].append(text_field("Security clearance level", "question_200"))
