@@ -815,7 +815,8 @@ def import_resume_docx(slot, data, replace=False):
     fd, temporary = tempfile.mkstemp(prefix=".resume-import-", dir=RESUME_DIRECTORY)
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            # Python before 3.13 on Windows has no os.fchmod and cannot chmod a descriptor; the path is this private temporary file.
+            os.chmod(stream.fileno() if os.chmod in os.supports_fd else temporary, 0o600)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())

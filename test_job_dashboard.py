@@ -152,6 +152,28 @@ class DashboardTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "approved resume source slots"):
                     job_dashboard.import_resume_docx("../outside", data)
 
+    def test_resume_import_does_not_require_os_fchmod(self):
+        # os.fchmod does not exist on Windows before Python 3.13; the import must still validate, write privately and clean up.
+        saved = vars(os).pop("fchmod", None)
+        if saved is not None:
+            self.addCleanup(setattr, os, "fchmod", saved)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(job_dashboard, "RESUME_DIRECTORY", Path(directory) / "resumes"):
+            folder = Path(directory) / "resumes"
+            data = self.valid_docx()
+            name = job_dashboard.import_resume_docx("architecture", data)
+            self.assertEqual((folder / name).read_bytes(), data)
+            if os.name != "nt":
+                self.assertEqual((folder / name).stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                job_dashboard.import_resume_docx("architecture", data)
+            changed = self.valid_docx()
+            job_dashboard.import_resume_docx("architecture", changed, replace=True)
+            self.assertEqual((folder / name).read_bytes(), changed)
+            with self.assertRaisesRegex(ValueError, "macro"):
+                job_dashboard.import_resume_docx("solutions", self.valid_docx(["word/vbaProject.bin"]))
+            self.assertEqual([item.name for item in folder.iterdir()], [name])
+
     def test_resume_studio_status_generation_routes_and_downloads(self):
         posting = job()
         report = job_product.prepare_report([posting], {"test": {"status": "searched"}},
