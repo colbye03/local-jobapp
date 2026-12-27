@@ -59,7 +59,7 @@ real tailnet, and later versions may behave differently, so re-verify at setup t
 | No public exposure | The dashboard listener is loopback-only. Serve adds a tailnet-only HTTPS endpoint on 443. Funnel is never used and must be verified off. |
 | HTTPS | Certificate issued for the machine's `*.ts.net` name by Tailscale; `Strict-Transport-Security` is sent only on private-host responses; the session cookie is `Secure`. |
 | Authentication | Unchanged: a one-use link valid for 3 minutes is exchanged for a 30-day `HttpOnly; Secure; SameSite=Strict` cookie. **Tailscale identity headers never create a session.** |
-| Host / Origin / CSRF | A private request is accepted only under a `*.ts.net` host that **you configured**, and only if the proxy context is consistent (HTTPS, matching `X-Forwarded-Host`, a single tailnet source address, no unexpected proxy headers). A *loopback* request that carries any forwarding header is rejected, so a local process cannot impersonate the proxy. The expected `Origin` is derived from the accepted Host, never from a header. CSRF tokens and the existing session checks are unchanged. |
+| Host / Origin / CSRF | A private request is accepted only under a `*.ts.net` host that **you configured**, and only if the proxy context is consistent (HTTPS, matching `X-Forwarded-Host`, a single tailnet source address, no unexpected proxy headers). A *loopback* request that carries any forwarding header is rejected, so a local process cannot impersonate the proxy. The expected `Origin` is derived from the accepted Host, never from a header. CSRF tokens and the existing session checks are unchanged. A rejected request (401, 403, 413, 415) is answered even while the client is still sending its body: the server drains it briefly (at most 3 seconds and 10 MiB) before closing, so the phone shows "Session ended" instead of a network error. |
 | Optional account allowlist | `tailscale_users` limits access to named Tailscale logins, in addition to the application sign-in. |
 | Résumé downloads and private career data | Same authenticated, `Cache-Control: no-store` routes as on desktop. The service worker never handles them. |
 | Data on the phone | The service worker keeps an **exact allowlist of public assets** (icons, mark, offline page) and nothing else. It never stores pages, API responses, chat, approvals or downloads. No IndexedDB and no offline copy of your jobs. `localStorage` holds only the theme choice. Signing out clears the cookie. When the result-management change is present, it keeps one opaque, short-lived undo token in `sessionStorage` for the current tab (no job data); the phone layout adds nothing of its own to storage. |
@@ -291,6 +291,7 @@ Use **Chrome**.
 
 ```sh
 python -m unittest test_private_access test_pwa test_mobile_ui          # policy, service worker, structure
+python -m unittest test_dashboard_rejections                            # rejected POSTs reach the client
 python -m unittest test_mobile_browser                                  # real browser; skips without Playwright
 python -m unittest test_mobile_integration                              # result controls and Application review; skips if those modules are absent
 python check_northstar_mobile.py out/                                   # screenshots of every view at every size

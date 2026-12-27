@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -67,6 +68,8 @@ WATCHLIST = ROOT / "watchlist.json"
 MAX_RESUME_UPLOAD = 10 * 1024 * 1024
 MAX_PROFILE_POST = 64 * 1024
 MAX_LIFECYCLE_POST = 8 * 1024
+LINGER_SECONDS = 3.0
+LINGER_BYTES = MAX_RESUME_UPLOAD + 64 * 1024
 USER_DETAIL_FIELDS = ("notes", "recruiter_name", "recruiter_email", "recruiter_notes", "outcome")
 LOCAL_ZONE = ZoneInfo("America/Chicago")
 EMAIL_REVIEW_SECONDS = 600
@@ -1016,6 +1019,38 @@ def handler_for(sessions, latest=job_product.LATEST, access=None):
 
         def log_message(self, format, *args):
             pass
+
+        def finish(self):
+            super().finish()
+            self.linger()
+
+        def linger(self):
+            """Let a client that is still sending a rejected request body finish before the socket closes.
+
+            Rejections (401, 403, 413, 415, bad Host) are sent before the body is read. Closing with unread
+            input makes the operating system reset the connection, and a reset can discard the response the
+            client has not read yet, so the caller saw a network error (WinError 10053 on Windows) instead of
+            the rejection. Bounded by LINGER_SECONDS and LINGER_BYTES.
+            """
+            headers = getattr(self, "headers", None)
+            if headers is None or (headers.get("Content-Length", "0").strip() in ("", "0")
+                                   and not headers.get("Transfer-Encoding")):
+                return
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + LINGER_SECONDS
+                remaining = LINGER_BYTES
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.connection.settimeout(left)
+                    chunk = self.connection.recv(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
 
         def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce="",
                     cache="no-store"):
