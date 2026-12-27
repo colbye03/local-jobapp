@@ -15,6 +15,7 @@ from unittest.mock import patch
 import application_agent as agent
 import application_agent_ui as ui
 import application_lifecycle as lifecycle
+import application_methods
 import applied_jobs
 import candidate_profile
 import dashboard_auth
@@ -686,6 +687,24 @@ class ApplicationAgentRouteTests(unittest.TestCase):
         self.assertNotIn("application_posting", current)
         self.assertTrue(agent.eligibility(current, self.f.profile))
 
+    def test_matched_application_evidence_cannot_be_lifted_by_the_per_posting_attestation(self):
+        self.f.verify()
+        job = copy.deepcopy(self.f.job)
+        job["application_status"] = "possible"
+        with self.assertRaisesRegex(agent.AgentError, "Matching application"):
+            ui.verify_posting(self.f.db, job, {"available": True, "not_applied": True, "evidence": ATTESTATION})
+        earlier = {"job_digest": agent.digest(agent.job_binding(job)), "available": True, "not_applied": True,
+                   "checked_at": northstar_db.now(), "evidence": ATTESTATION}
+        with agent.session(self.f.db) as connection, agent.transaction(connection):
+            agent.add_evidence(connection, "posting:" + job["job_key"], earlier)
+        current = ui.current_job(self.f.db, job, self.f.profile, self.f.directory)
+        self.assertEqual(current["application_status"], "possible")
+        self.assertTrue(any("history" in item for item in agent.eligibility(current, self.f.profile)))
+        unknown = {**job, "application_status": "unknown"}
+        ui.verify_posting(self.f.db, unknown, {"available": True, "not_applied": True, "evidence": ATTESTATION})
+        self.assertEqual(ui.current_job(self.f.db, unknown, self.f.profile, self.f.directory)["application_status"],
+                         "user_not_applied")
+
     def test_inactive_result_projection_is_not_a_prep_or_approval_bypass(self):
         self.f.verify()
         def result_report(report, db, confirmed_keys=()):
@@ -1064,6 +1083,286 @@ class GreenhouseRouteTests(unittest.TestCase):
                 self.assertEqual(status, 409)
                 self.assertIn("http_error", body["error"])
             self.assertIn('id="application-agent-fetch"', client.page)
+
+
+class ApplicationMethodTests(unittest.TestCase):
+    def test_provider_is_derived_only_from_the_saved_record(self):
+        cases = [({"url": "https://boards.greenhouse.io/acme/jobs/123"}, "greenhouse"),
+                 ({"url": "https://job-boards.greenhouse.io/acme/jobs/123"}, "greenhouse"),
+                 ({"url": "https://careers.acme.example/open?gh_jid=77", "source": "Greenhouse: acme"}, "greenhouse"),
+                 ({"url": "https://careers.acme.example/open?gh_jid=77"}, "employer_site"),
+                 ({"url": "https://jobs.lever.co/acme/0f1e2d3c"}, "lever"),
+                 ({"url": "https://jobs.ashbyhq.com/acme/0f1e2d3c-1234-4abc-8def-0123456789ab"}, "ashby"),
+                 ({"url": "https://jobs.smartrecruiters.com/Acme/743999"}, "smartrecruiters"),
+                 ({"url": "https://smartrecruiters.com.evil.example/x"}, "employer_site"),
+                 ({"url": "https://acme.myworkdayjobs.com/en-US/careers/job/X_R1"}, "employer_site"),
+                 ({}, "employer_site"), (None, "employer_site")]
+        for job, expected in cases:
+            with self.subTest(job=job):
+                self.assertEqual(application_methods.provider(job), expected)
+
+    def test_apply_link_accepts_only_plain_public_https_employer_urls(self):
+        good = "https://careers.acme.example/jobs/1?utm_source=x"
+        self.assertEqual(application_methods.apply_link({"url": good}), good)
+        for bad in ("http://careers.acme.example/jobs/1", "https://user:pw@careers.acme.example/jobs/1",
+                    "https://careers.acme.example:8443/jobs/1", "https://localhost/jobs/1",
+                    "https://127.0.0.1/jobs/1", "https://[::1]/jobs/1", "https://intranet/jobs/1",
+                    "https://printer.local/x", "https://careers.acme.example/jobs/1 evil", "javascript:alert(1)",
+                    "https://careers.acme.example/" + "a" * 2100, "", None, 5):
+            with self.subTest(url=bad):
+                self.assertEqual(application_methods.apply_link({"url": bad}), "")
+
+    def test_no_provider_reports_available_submission_and_capabilities_agree(self):
+        matrix = application_methods.matrix()
+        self.assertEqual({name: info["submission"] for name, info in matrix.items()},
+                         {name: {"available": False, "status": status} for name, status in (
+                             ("greenhouse", "employer_credential_required"), ("lever", "employer_credential_required"),
+                             ("ashby", "employer_credential_required"),
+                             ("smartrecruiters", "employer_credential_required"),
+                             ("employer_site", "no_authorized_method"))})
+        described = application_methods.describe({"url": "https://boards.greenhouse.io/acme/jobs/123"})
+        self.assertEqual((described["question_discovery"], described["submission"]["available"],
+                          described["assisted_handoff"]["available"]), ("read_only", False, True))
+        self.assertEqual(described["submission"]["documentation"], "https://docs.greenhouse.io/job-board.html")
+        self.assertFalse(application_methods.describe({"url": "http://x.example/1"})["assisted_handoff"]["available"])
+        self.assertEqual(ui.CAPABILITIES["methods"], matrix)
+        self.assertTrue(ui.CAPABILITIES["assisted_handoff"])
+        self.assertEqual((ui.CAPABILITIES["authorized_transports"], ui.CAPABILITIES["real_submission"],
+                          ui.CAPABILITIES["live_form_completion"], ui.CAPABILITIES["autonomous_submission"]),
+                         ([], False, False, False))
+
+
+NOTE_QUESTIONS = QUESTIONS + [{"id": "note", "label": "Additional note", "required": False}]
+
+
+class AssistedHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.addCleanup(self.f.temp.cleanup)
+        self.f.verify()
+
+    def approved(self, questions=None):
+        draft = self.f.prepare(questions=questions)
+        self.f.approve([draft])
+        return agent.get_draft(self.f.db, draft["id"])
+
+    def handoff(self, draft, job=None):
+        return agent.handoff(self.f.db, draft["id"], draft["digest"], job or self.f.job, self.f.profile,
+                             directory=self.f.directory)
+
+    def events(self, name):
+        return [event for event in agent.history(self.f.db) if event["event"] == name]
+
+    def view(self, draft_id, allowed=True):
+        with agent.session(self.f.db) as connection:
+            return agent.handoff_view(connection, agent.get_draft(connection, draft_id), packet_allowed=allowed)
+
+    def receipt(self, digest, identifier="SYNTHETIC-RECEIPT"):
+        return {"reviewed": True, "submitted_digest": digest, "confirmation_id": identifier, "evidence": ATTESTATION}
+
+    def test_handoff_needs_the_exact_approval_and_every_current_gate(self):
+        draft = self.f.prepare()
+        with self.assertRaisesRegex(agent.AgentError, "approval"):
+            self.handoff(draft)
+        self.f.approve([draft])
+        draft = agent.get_draft(self.f.db, draft["id"])
+        with self.assertRaisesRegex(agent.AgentError, "Stale"):
+            agent.handoff(self.f.db, draft["id"], "0" * 64, self.f.job, self.f.profile, directory=self.f.directory)
+        closed = copy.deepcopy(self.f.job)
+        closed["application_posting"]["available"] = False
+        with self.assertRaises(agent.AgentError):
+            self.handoff(draft, closed)
+        agent.configure(self.f.db, emergency_stop=True)
+        with self.assertRaisesRegex(agent.AgentError, "Emergency stop"):
+            self.handoff(draft)
+        self.assertEqual(self.events("handoff_prepared"), [])
+        self.assertEqual(len(self.events("handoff_paused")), 4)
+
+    def test_packet_is_the_exact_reviewed_snapshot_and_nothing_is_sent_or_reserved(self):
+        draft = self.approved()
+        packet = self.handoff(draft)
+        self.assertEqual((packet["digest"], packet["revision"]), (draft["digest"], 1))
+        self.assertEqual(packet["apply_url"], self.f.job["url"])
+        self.assertEqual(packet["resume"]["sha256"], draft["snapshot"]["resume"]["sha256"])
+        self.assertEqual({item["id"]: item["value"] for item in packet["fields"]},
+                         {"name": "Pat Example", "email": "pat@example.test"})
+        self.assertEqual((packet["method"]["submission"]["available"], packet["method"]["submission"]["status"],
+                          packet["method"]["assisted_handoff"]["available"]),
+                         (False, "no_authorized_method", True))
+        event = self.events("handoff_prepared")[0]["body"]
+        self.assertEqual((event["digest"], event["packet_digest"]), (draft["digest"], agent.digest(packet)))
+        self.assertEqual(agent.handoff_packet(agent.get_draft(self.f.db, draft["id"]), packet["method"]), packet)
+        self.assertEqual(agent.get_draft(self.f.db, draft["id"])["state"], "approved")
+        with agent.session(self.f.db) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM application_agent_attempts").fetchone()[0], 0)
+        self.assertNotEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
+        self.assertNotIn("dispatch_reserved", [event["event"] for event in agent.history(self.f.db)])
+
+    def test_packet_is_visible_only_for_the_current_approved_snapshot_while_gates_are_clear(self):
+        draft = self.approved()
+        before = self.view(draft["id"])
+        self.assertEqual((before["packet"], before["current"]), (None, False))
+        self.handoff(draft)
+        shown, hidden = self.view(draft["id"]), self.view(draft["id"], allowed=False)
+        self.assertEqual(shown["packet"]["digest"], draft["digest"])
+        self.assertEqual((hidden["packet"], hidden["current"]), (None, True))
+        self.assertEqual([item["digest"] for item in shown["awaiting_receipt"]], [draft["digest"]])
+
+    def test_edit_after_handoff_invalidates_it_and_the_handed_off_revision_still_reconciles(self):
+        first = self.approved(NOTE_QUESTIONS)
+        self.handoff(first)
+        edited = agent.edit(self.f.db, first["id"], first["digest"],
+                            {**first["snapshot"]["answers"], "note": explicit("Factual note")})
+        self.assertEqual((edited["revision"], edited["state"]), (2, "review"))
+        with self.assertRaisesRegex(agent.AgentError, "approval"):
+            self.handoff(edited)
+        view = self.view(first["id"])
+        self.assertIsNone(view["packet"])
+        self.assertIn("earlier revision (1)", " ".join(view["warnings"]))
+        self.assertEqual([item["revision"] for item in view["awaiting_receipt"]], [1])
+        with self.assertRaisesRegex(agent.AgentError, "Stale"):
+            agent.confirm_manual(self.f.db, first["id"], "0" * 64, self.receipt("0" * 64))
+        with self.assertRaisesRegex(agent.AgentError, "not approved"):
+            agent.confirm_manual(self.f.db, first["id"], edited["digest"], self.receipt(edited["digest"]))
+        result = agent.confirm_manual(self.f.db, first["id"], first["digest"], self.receipt(first["digest"]))
+        self.assertEqual((result["state"], result["submitted_digest"]), ("confirmed", first["digest"]))
+        with agent.session(self.f.db) as connection:
+            attempt = agent.attempt_summary(connection, agent.get_draft(connection, first["id"]))
+        self.assertEqual((attempt["revision"], attempt["digest"], attempt["state"]), (1, first["digest"], "confirmed"))
+        self.assertEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
+        with self.assertRaisesRegex(agent.AgentError, "already"):
+            self.f.approve([edited])
+        self.assertEqual([item["revision"] for item in agent.queue(self.f.db)], [2])
+
+    def test_an_earlier_revision_that_was_never_handed_off_cannot_be_recorded(self):
+        first = self.approved(NOTE_QUESTIONS)
+        agent.edit(self.f.db, first["id"], first["digest"],
+                   {**first["snapshot"]["answers"], "note": explicit("Factual note")})
+        with self.assertRaisesRegex(agent.AgentError, "Stale"):
+            agent.confirm_manual(self.f.db, first["id"], first["digest"], self.receipt(first["digest"]))
+        self.assertNotEqual(lifecycle.get_application(self.f.db, self.f.job["job_key"])["status"], "Applied")
+
+    def test_a_second_prepared_application_warns_about_the_outstanding_handoff_and_closes_after_a_receipt(self):
+        first = self.approved()
+        self.handoff(first)
+        second = self.approved()
+        self.handoff(second)
+        view = self.view(second["id"])
+        self.assertEqual(len(view["warnings"]), 1)
+        self.assertIn("Another prepared application", view["warnings"][0])
+        self.assertEqual(self.events("handoff_prepared")[-1]["body"]["prior_without_receipt"][0]["draft_id"],
+                         first["id"])
+        agent.confirm_manual(self.f.db, first["id"], first["digest"], self.receipt(first["digest"]))
+        with self.assertRaisesRegex(agent.AgentError, "already|dispatch"):
+            self.handoff(second)
+        closed = self.view(second["id"])
+        self.assertEqual((closed["awaiting_receipt"], closed["warnings"], closed["packet"]), ([], [], None))
+
+    def test_handoff_history_is_append_only(self):
+        draft = self.approved()
+        self.handoff(draft)
+        with agent.session(self.f.db) as connection:
+            for statement in ("UPDATE application_agent_audit SET body='{}' WHERE event='handoff_prepared'",
+                              "DELETE FROM application_agent_audit WHERE event='handoff_prepared'"):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    connection.execute(statement)
+
+
+class AssistedHandoffRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(**GREENHOUSE_JOB)
+        self.addCleanup(self.f.temp.cleanup)
+        renderer = patch.object(resume_engine, "default_renderer", side_effect=two_pages)
+        renderer.start()
+        self.addCleanup(renderer.stop)
+        self.f.verify()
+        self.key = self.f.job["job_key"]
+
+    def act(self, data, **kwargs):
+        return ui.action(data, self.f.latest, self.f.db, directory=self.f.directory,
+                         profile_path=self.f.profile_path, **kwargs)
+
+    def approved(self):
+        self.act({"action": "verify_posting", "job_key": self.key, "available": True, "not_applied": True,
+                  "evidence": ATTESTATION})
+        body = self.act({"action": "prepare", "job_key": self.key, "questions": QUESTIONS,
+                         "track": "architecture", "attestation": ATTESTATION})
+        draft = body["drafts"][0]
+        body = self.act({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+        return body["drafts"][0]
+
+    def test_handoff_action_returns_the_packet_with_honest_provider_limits_and_records_no_submission(self):
+        draft = self.approved()
+        self.assertIsNone(draft["attempt"])
+        self.assertEqual((draft["handoff"]["packet"], draft["handoff"]["current"]), (None, False))
+        for extra in ({"url": "https://evil.example.test/"}, {"apply_url": "https://evil.example.test/"}):
+            with self.assertRaisesRegex(agent.AgentError, "Unsupported application action or fields"):
+                self.act({"action": "handoff", "id": draft["id"], "digest": draft["digest"], **extra})
+        body = self.act({"action": "handoff", "id": draft["id"], "digest": draft["digest"]})
+        shown = body["drafts"][0]
+        packet = shown["handoff"]["packet"]
+        self.assertEqual((packet["apply_url"], packet["method"]["provider"]),
+                         (self.f.job["url"], "greenhouse"))
+        self.assertEqual((packet["method"]["submission"]["available"], packet["method"]["submission"]["status"]),
+                         (False, "employer_credential_required"))
+        self.assertEqual(packet["method"]["question_discovery"], "read_only")
+        self.assertEqual((shown["state"], shown["attempt"]), ("approved", None))
+        self.assertFalse(body["capabilities"]["real_submission"])
+        self.assertNotEqual(lifecycle.get_application(self.f.db, self.key)["status"], "Applied")
+
+    def test_inactive_confirmed_or_stopped_state_blocks_or_hides_the_handoff(self):
+        draft = self.approved()
+        def inactive(report, db, confirmed_keys=()):
+            result = copy.deepcopy(report)
+            result["jobs"][0]["result_visibility"] = "dismissed"
+            return result
+        request = {"action": "handoff", "id": draft["id"], "digest": draft["digest"]}
+        with self.assertRaisesRegex(agent.AgentError, "active"):
+            self.act(request, result_report=inactive)
+        with self.assertRaisesRegex(agent.AgentError, "confirmed in the application ledger"):
+            self.act(request, confirmed_keys={self.key})
+        self.act(request)
+        self.assertIsNotNone(self.act({"action": "emergency_stop", "enabled": False})["drafts"][0]["handoff"]["packet"])
+        stopped = self.act({"action": "emergency_stop", "enabled": True})["drafts"][0]["handoff"]
+        self.assertEqual((stopped["packet"], stopped["current"]), (None, True))
+        with self.assertRaisesRegex(agent.AgentError, "Emergency stop"):
+            self.act(request)
+
+    def test_recorded_receipt_closes_the_handoff_and_exposes_the_exact_confirmed_snapshot(self):
+        draft = self.approved()
+        self.act({"action": "handoff", "id": draft["id"], "digest": draft["digest"]})
+        body = self.act({"action": "confirm_manual", "id": draft["id"], "digest": draft["digest"],
+                         "confirmation": {"reviewed": True, "submitted_digest": draft["digest"],
+                                          "confirmation_id": "SYNTHETIC-ROUTE", "evidence": ATTESTATION}})
+        shown = body["drafts"][0]
+        self.assertEqual((shown["state"], shown["attempt"]["state"], shown["attempt"]["digest"],
+                          shown["attempt"]["receipt"]["confirmation_id"], shown["attempt"]["method"]),
+                         ("confirmed", "confirmed", draft["digest"], "SYNTHETIC-ROUTE", "manual"))
+        self.assertEqual((shown["handoff"]["packet"], shown["handoff"]["awaiting_receipt"]), (None, []))
+
+    def test_http_handoff_requires_csrf_and_the_panel_exposes_the_contract(self):
+        with fixture_dashboard(self.f) as (client, _, _):
+            def post(data, **kwargs):
+                return client.post("/api/application-agent", data, **kwargs)
+            for data in ({"action": "verify_candidate", "facts": FACTS, "attestation": ATTESTATION},
+                         {"action": "approve_template", "track": "architecture", "attestation": ATTESTATION},
+                         {"action": "verify_posting", "job_key": self.key, "available": True, "not_applied": True,
+                          "evidence": ATTESTATION}):
+                self.assertEqual(post(data)[0], 200)
+            status, body = post({"action": "prepare", "job_key": self.key, "questions": QUESTIONS,
+                                 "track": "architecture", "attestation": ATTESTATION})
+            self.assertEqual(status, 200, body)
+            draft = body["drafts"][0]
+            status, body = post({"action": "approve", "selections": [{"id": draft["id"], "digest": draft["digest"]}]})
+            self.assertEqual(status, 200, body)
+            request = {"action": "handoff", "id": draft["id"], "digest": draft["digest"]}
+            self.assertEqual(post(request, csrf=False)[0], 403)
+            status, body = post(request)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["drafts"][0]["handoff"]["packet"]["digest"], draft["digest"])
+            self.assertEqual(post({**request, "digest": "0" * 64})[0], 409)
+            self.assertIn('id="application-agent-methods"', client.page)
+            self.assertIn("data-agent-action=\"handoff\"", client.page)
 
 
 if __name__ == "__main__":

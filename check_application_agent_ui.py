@@ -81,7 +81,7 @@ def verify_basics(page, root, fixture):
     page.wait_for_function(UPDATED)
 
 
-def manual_flow(browser):
+def manual_flow(browser, screenshot=None):
     fixture = Fixture()
     try:
         with fixture_dashboard(fixture) as (client, port, _):
@@ -106,12 +106,37 @@ def manual_flow(browser):
             page.locator("#application-agent").get_by_role("button", name="Approve selected exact snapshots",
                                                            exact=True).click()
             wait_state(page, "approved")
+            root.get_by_text("Submission methods and access requirements", exact=True).click()
+            methods = page.locator("#application-agent-methods").inner_text()
+            assert "Greenhouse" in methods and "submission unavailable" in methods and "credential" in methods, methods
+            card.get_by_text("Assisted hand-off (you submit on the employer site)", exact=True).click()
+            assert card.locator(".agent-packet").count() == 0
+            card.get_by_role("button", name="Prepare assisted hand-off", exact=True).click()
+            card.locator(".agent-packet").wait_for(state="visible")
+            link = card.locator(".agent-packet a", has_text="application page")
+            assert link.get_attribute("href") == fixture.job["url"] and link.get_attribute("target") == "_blank"
+            assert {"noopener", "noreferrer"} <= set(link.get_attribute("rel").split())
+            assert card.locator(".agent-packet a", has_text="exact résumé").get_attribute("href").startswith(
+                "/application-agent-resume?id=")
+            assert "Northstar cannot submit" in card.locator(".agent-packet").inner_text()
+            assert card.locator(".agent-copy").count() == 3 and card.locator(".agent-copy-source").first.input_value()
+            assert not card.locator(".agent-copy-source").first.is_editable()
+            if screenshot:
+                card.screenshot(path=str(screenshot.with_name(screenshot.stem + "-handoff-desktop.png")))
+            page.set_viewport_size({"width": 390, "height": 900})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+            assert card.locator(".agent-copy").first.bounding_box()["height"] >= 40
+            if screenshot:
+                card.screenshot(path=str(screenshot.with_name(screenshot.stem + "-handoff-phone.png")))
+            page.set_viewport_size({"width": 1280, "height": 900})
             card.get_by_text("Record actual manual submission confirmation", exact=True).click()
             card.locator(".agent-confirmation-id").fill("SYNTHETIC-UI-RECEIPT")
             card.locator(".agent-confirmation-evidence").fill(ATTESTATION)
             card.locator(".agent-confirmation-reviewed").check()
             card.get_by_role("button", name="Record verified manual confirmation", exact=True).click()
             wait_state(page, "confirmed")
+            assert card.locator(".agent-packet").count() == 0
+            assert "Recorded confirmed (manual)" in card.inner_text()
             root.get_by_role("button", name="Emergency stop", exact=True).click()
             page.wait_for_function("() => document.getElementById('application-agent-stop').disabled")
             assert not errors, errors
@@ -240,12 +265,13 @@ def main():
     with sync_playwright() as playwright:
         browser = launch(playwright)
         try:
-            manual_flow(browser)
+            manual_flow(browser, args.screenshot)
             greenhouse_flow(browser, args.screenshot)
         finally:
             browser.close()
     print("Synthetic headless UI: default assisted, verification, factual preparation, legal pause, answer editing, "
-          "bulk approval, manual receipt and emergency stop passed.")
+          "bulk approval, assisted hand-off packet (employer link, exact résumé, copy-only answers, honest method "
+          "limits, 390px layout), manual receipt and emergency stop passed.")
     print("Greenhouse read-only question discovery (synthetic fake source): fetch, per-question review, unsupported/"
           "sensitive/hidden/consent pauses, prepare-from-reviewed-set, approval, schema-change invalidation, "
           "attested refresh to a new revision and 390px layout passed.")

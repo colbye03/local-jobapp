@@ -3,6 +3,8 @@
 No submission transport is installed. Employer adapters must be authorized, implement
 fresh preflight and independent receipt verification, and be injected by trusted code.
 User-entered URLs and model output can never install a transport or enable autonomy.
+The supported route is an assisted hand-off: an approved exact snapshot is released to the user as a
+packet to complete on the employer's own page, and only a recorded, reviewed receipt advances Applied.
 The only network read is ``greenhouse_questions``' documented anonymous question-schema GET for a
 known eligible saved posting; fetched schemas are stored as immutable evidence and bound to approvals.
 """
@@ -24,6 +26,7 @@ from functools import wraps
 import logging
 
 import application_lifecycle as lifecycle
+import application_methods
 import applied_jobs
 import candidate_profile
 import greenhouse_questions
@@ -112,7 +115,8 @@ def audited_operation(function):
         try:
             return function(db, *args, **kwargs)
         except AgentError as exc:
-            draft_id = args[0] if function.__name__ in ("edit", "dispatch", "refresh_questions") and args else None
+            draft_id = args[0] if function.__name__ in (
+                "edit", "dispatch", "refresh_questions", "handoff") and args else None
             if not isinstance(draft_id, str):
                 draft_id = None
             try:
@@ -1021,18 +1025,156 @@ def finish_attempt(connection, draft, attempt_id, receipt, method, mode):
     return {"attempt_id": attempt_id, **body}
 
 
+HANDOFF_INSTRUCTIONS = (
+    "Northstar does not fill or submit the employer form. Open the employer's own application page yourself.",
+    "Upload the exact résumé download shown here (compare its SHA-256) and no other file.",
+    "Enter each reviewed answer exactly. Leave declined and optional blank questions blank, or pick the "
+    "employer's own decline option only if you reviewed it.",
+    "Complete CAPTCHA, sign-in, attestations and consent yourself. If the employer form asks anything not listed "
+    "here, or any value would differ, stop and do not submit; refresh the questions and edit this draft instead.",
+    "Keep the employer's confirmation. Northstar marks the job Applied only after you record that confirmation "
+    "for this exact snapshot.",
+)
+
+
+def handoff_packet(draft, method):
+    """Deterministic projection of one approved immutable snapshot for the user to complete the employer form."""
+    snapshot = draft["snapshot"]
+    fields = []
+    for question in snapshot["questions"]:
+        answer = snapshot["answers"].get(question["id"])
+        if answer and answer.get("declined"):
+            status = "declined"
+        elif answer:
+            status = "answer"
+        elif question.get("satisfied_by") == "resume_artifact":
+            status = "resume_file"
+        elif question.get("any_of"):
+            status = "alternative"
+        else:
+            status = "blank"
+        fields.append({"id": question["id"], "label": question["label"], "required": question["required"],
+                       "kind": question["kind"], "options": question["options"],
+                       "hidden": bool(question.get("hidden")), "unsupported": question.get("unsupported", ""),
+                       "status": status,
+                       "value": answer.get("value") if answer and not answer.get("declined") else None})
+    resume = snapshot["resume"]
+    job = snapshot["job"]
+    return {"draft_id": draft["id"], "revision": draft["revision"], "digest": draft["digest"],
+            "employer": job.get("company", ""), "title": job.get("title", ""),
+            "method": method, "apply_url": method["apply_url"],
+            "resume": {"version": resume["version"], "track": resume["track"], "sha256": resume["sha256"]},
+            "fields": fields, "instructions": list(HANDOFF_INSTRUCTIONS)}
+
+
+def handoff_events(connection, draft_id):
+    rows = connection.execute(
+        "SELECT id,body,recorded_at FROM application_agent_audit WHERE draft_id=? AND event='handoff_prepared' "
+        "ORDER BY id DESC LIMIT 200", (draft_id,)).fetchall()
+    return [{"audit_id": row["id"], "recorded_at": row["recorded_at"], **json.loads(row["body"])} for row in rows]
+
+
+def outstanding_handoffs(connection, identity_digest):
+    """Distinct hand-offs for one requisition. With no recorded receipt the user may already have submitted them."""
+    rows = connection.execute(
+        "SELECT a.draft_id,a.body,a.recorded_at FROM application_agent_audit a "
+        "JOIN application_agent_drafts d ON d.id=a.draft_id WHERE a.event='handoff_prepared' AND d.identity=? "
+        "ORDER BY a.id DESC LIMIT 500", (identity_digest,)).fetchall()
+    found, seen = [], set()
+    for row in rows:
+        body = json.loads(row["body"])
+        if (row["draft_id"], body["digest"]) not in seen:
+            seen.add((row["draft_id"], body["digest"]))
+            found.append({"draft_id": row["draft_id"], "revision": body["revision"], "digest": body["digest"],
+                          "recorded_at": row["recorded_at"]})
+    return found
+
+
+def attempt_summary(connection, draft):
+    row = connection.execute(
+        "SELECT id,revision,digest,method,state,receipt,created_at FROM application_agent_attempts WHERE identity=?",
+        (draft["identity"],)).fetchone()
+    return {**{key: row[key] for key in ("id", "revision", "digest", "method", "state", "created_at")},
+            "receipt": json.loads(row["receipt"])} if row else None
+
+
+def handoff_view(connection, draft, *, packet_allowed):
+    """Hand-off state for one draft; the packet is shown only while every current safety gate is clear."""
+    outstanding = [] if attempt_summary(connection, draft) else outstanding_handoffs(connection, draft["identity"])
+    own = [item for item in outstanding if item["draft_id"] == draft["id"]]
+    warnings = [
+        ("Another prepared application for this requisition" if item["draft_id"] != draft["id"]
+         else f"An earlier revision ({item['revision']}) of this application")
+        + f" was handed off at {item['recorded_at']} and has no recorded employer receipt. If you already "
+          "submitted it, record that receipt instead of applying again."
+        for item in outstanding if (item["draft_id"], item["digest"]) != (draft["id"], draft["digest"])]
+    view = {"awaiting_receipt": own, "warnings": warnings, "packet": None,
+            "current": any(item["digest"] == draft["digest"] for item in own)}
+    if packet_allowed and view["current"] and draft["state"] == "approved":
+        method = application_methods.describe(draft["snapshot"]["job"])
+        if method["assisted_handoff"]["available"]:
+            view["packet"] = handoff_packet(draft, method)
+    return view
+
+
+@audited_operation
+def handoff(db, draft_id, expected_digest, job, profile, *, directory=None):
+    """Release the approved exact snapshot to the user for completion on the employer's own page.
+
+    Nothing is transmitted and nothing is reserved: the user submits, and only a recorded employer
+    confirmation can mark the job Applied. Every current safety gate is revalidated first.
+    """
+    directory = Path(directory or resume_engine.RESUME_DIRECTORY)
+    with session(db) as connection, transaction(connection):
+        if settings(connection)["emergency_stop"]:
+            raise AgentError("Emergency stop is active; no application hand-off may be prepared.")
+        draft = get_draft(connection, draft_id)
+        if draft["digest"] != expected_digest:
+            raise AgentError("Stale approval: the reviewed snapshot changed.")
+        approved = connection.execute(
+            "SELECT 1 FROM application_agent_approvals WHERE draft_id=? AND revision=? AND digest=?",
+            (draft_id, draft["revision"], expected_digest)).fetchone()
+        if not approved or draft["state"] != "approved":
+            raise AgentError("User approval of this exact snapshot is required before hand-off.")
+        method = application_methods.describe(draft["snapshot"]["job"])
+        blockers = draft_blockers(connection, draft, job, profile, directory)
+        if not method["assisted_handoff"]["available"]:
+            blockers.append(method["assisted_handoff"]["reason"])
+        if blockers:
+            raise AgentError(" ".join(blockers))
+        packet = handoff_packet(draft, method)
+        prior = [item for item in outstanding_handoffs(connection, draft["identity"])
+                 if (item["draft_id"], item["digest"]) != (draft_id, expected_digest)]
+        audit(connection, "handoff_prepared", {
+            "revision": draft["revision"], "digest": expected_digest, "packet_digest": digest(packet),
+            "provider": method["provider"], "apply_url": method["apply_url"],
+            "prior_without_receipt": prior}, draft_id)
+        return packet
+
+
+def reconcile_target(connection, draft_id, expected_digest):
+    """The latest snapshot, or an earlier approved revision that was handed off, so a later edit never hides a receipt."""
+    draft = get_draft(connection, draft_id)
+    if draft["digest"] == expected_digest:
+        return draft, False
+    row = connection.execute("SELECT revision,body FROM application_agent_versions WHERE draft_id=? AND digest=?",
+                             (draft_id, expected_digest)).fetchone()
+    if not row or not any(item["digest"] == expected_digest for item in handoff_events(connection, draft_id)):
+        raise AgentError("Stale snapshot: record the exact application that was actually submitted.")
+    return {**draft, "revision": row["revision"], "digest": expected_digest, "snapshot": json.loads(row["body"])}, True
+
+
 @audited_operation
 def confirm_manual(db, draft_id, expected_digest, confirmation):
     """Record/reconcile a historical user-verified receipt; never dispatch anything.
 
     Closed, cleared or missing discovery results do not erase an actual employer
-    receipt. Only the previously approved exact snapshot can be confirmed.
+    receipt. Only a previously approved exact snapshot can be confirmed: the current one, or an
+    earlier revision that was explicitly handed off to the user.
     """
     receipt = manual_receipt(confirmation, expected_digest)
     with session(db) as connection, transaction(connection):
-        draft = get_draft(connection, draft_id)
-        if draft["digest"] != expected_digest:
-            raise AgentError("Stale snapshot: record the exact application that was actually submitted.")
+        draft, earlier = reconcile_target(connection, draft_id, expected_digest)
         snapshot = draft["snapshot"]
         approval = connection.execute(
             "SELECT 1 FROM application_agent_approvals WHERE draft_id=? AND revision=? AND digest=?",
@@ -1050,7 +1192,7 @@ def confirm_manual(db, draft_id, expected_digest, confirmation):
                 raise AgentError("A known rejection conflicts with this receipt; resolve the conflicting history first.")
             attempt_id = existing["id"]
         else:
-            if draft["state"] != "approved":
+            if draft["state"] != "approved" and not earlier:
                 raise AgentError("A current approved snapshot is required for manual receipt recording.")
             if not lifecycle.can_apply(connection, draft["job_key"])[0] \
                     or confirmed_alias(connection, draft["identity"], draft["job_key"]):

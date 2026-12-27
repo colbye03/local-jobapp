@@ -1,8 +1,9 @@
 """Application-agent HTTP contract and progressively enhanced, local review panel.
 
 All job and file paths come from trusted server state, never the request. The only network read is the
-documented read-only Greenhouse question schema for a known saved posting (see ``greenhouse_questions``);
-no submission adapter is installed.
+documented read-only Greenhouse question schema for a known saved posting (see ``greenhouse_questions``).
+No submission adapter is installed: the supported route is an assisted hand-off the user completes on the
+employer's own page (see ``application_methods``).
 """
 
 import copy
@@ -10,6 +11,7 @@ import json
 from pathlib import Path
 
 import application_agent as agent
+import application_methods
 import candidate_profile
 import greenhouse_questions
 import job_fit
@@ -29,29 +31,38 @@ STYLE = """
 #application-agent .agent-source-evidence dl{margin:0;display:grid;gap:2px 0}
 #application-agent .agent-source-evidence dt{font-weight:600;margin-top:10px}
 #application-agent .agent-source-evidence dd{margin:0;overflow-wrap:anywhere}
+#application-agent .agent-handoff{margin:12px 0}
+#application-agent .agent-handoff>summary{padding:12px 0;cursor:pointer}
+#application-agent .agent-packet ul{padding-left:18px}
+#application-agent .agent-packet li{margin:10px 0}
+#application-agent .agent-packet textarea{display:block;width:100%;margin:6px 0}
+#application-agent .agent-packet .button{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center;margin:4px 6px 4px 0}
 """
 ACTION_FIELDS = {
     "configure": {"mode", "policy"}, "emergency_stop": {"enabled"},
     "verify_candidate": {"facts", "attestation"}, "approve_template": {"track", "attestation"},
     "verify_posting": {"job_key", "available", "not_applied", "evidence"},
-    "fetch_questions": {"job_key"},
+    "fetch_questions": {"job_key"}, "handoff": {"id", "digest"},
     "prepare": {"job_key", "questions", "track", "attestation", "source_id", "source_digest"},
     "refresh_questions": {"id", "digest", "source_id", "source_digest", "attestation"},
     "edit": {"id", "digest", "answers"}, "approve": {"selections"},
     "confirm_manual": {"id", "digest", "confirmation"}, "submit": {"id", "digest"},
 }
 CAPABILITIES = {
-    "preparation": True, "manual_confirmation": True,
+    "preparation": True, "manual_confirmation": True, "assisted_handoff": True,
+    "handoff": application_methods.HANDOFF,
     "question_discovery": {"greenhouse": {
         "mode": "read_only", "sends_candidate_data": False, "documentation": greenhouse_questions.DOCUMENTATION,
         "scope": "Eligible saved Greenhouse postings only; documented anonymous question schema read."}},
+    "methods": application_methods.matrix(),
     "authorized_transports": [], "real_submission": False, "live_form_completion": False,
     "form_completion": "Local verified-answer preparation only; no live employer form filling.",
     "autonomous_submission": False,
-    "limitation": "No real employer submission integration is installed. Greenhouse question discovery is "
-                  "read-only; submitting a Greenhouse application needs an employer-issued API key that Northstar "
-                  "does not hold. Use manual preparation. "
-                  "CAPTCHA, sign-in and restricted methods must be completed by the user on the employer site.",
+    "limitation": "No real employer submission integration is installed. Greenhouse, Lever, Ashby and "
+                  "SmartRecruiters document application-submission APIs only for credentials the employer "
+                  "(or SmartRecruiters) issues, which Northstar does not hold; Greenhouse question discovery is "
+                  "read-only. Use the assisted hand-off: Northstar prepares the reviewed answers and exact résumé, "
+                  "and you complete CAPTCHA, sign-in, restricted forms and the final submission on the employer site.",
 }
 
 
@@ -70,6 +81,9 @@ def verify_posting(db, job, data):
     if job.get("application_status") == "confirmed" or duplicates:
         raise agent.AgentError("The posting already has a confirmed or uncertain application. "
                                + " ".join(duplicates))
+    if job.get("application_status") == "possible":
+        raise agent.AgentError("Matching application email or role evidence exists for this posting, so it cannot "
+                               "be marked not applied here. Resolve that evidence in the application history first.")
     body = {"job_digest": agent.digest(agent.job_binding(job)), "available": data["available"],
             "not_applied": True, "checked_at": northstar_db.now(),
             "evidence": agent.text(data.get("evidence"), "Employer posting verification evidence")}
@@ -83,7 +97,9 @@ def current_job(db, job, profile, directory):
         posting = agent.evidence(connection, "posting:" + job["job_key"])
     if posting and posting["job_digest"] == agent.digest(agent.job_binding(job)):
         result["application_posting"] = {key: posting[key] for key in ("available", "checked_at", "evidence")}
-        if result.get("application_status") != "confirmed":
+        # Only an unknown history may be lifted by the user's explicit attestation. Confirmed applications and
+        # possible matches (application email/role evidence) stay as the saved-report screening found them.
+        if result.get("application_status") in (None, "", "unknown"):
             result["application_status"] = "user_not_applied"
     # Preserve the repository's active screening policy, including Phase 2 refinements.
     result["validation"] = job_validation.screen(result, result.get("user_review"))
@@ -115,6 +131,11 @@ def payload(db=None, *, latest=None, directory=None, profile_path=None, result_r
         candidate = agent.evidence(connection, "candidate")
         templates = {track: agent.evidence(connection, "template:" + track) for track in resume_engine.TRACKS}
         sources = agent.latest_sources(connection)
+        stopped = agent.settings(connection)["emergency_stop"]
+        for draft in drafts:
+            draft["attempt"] = agent.attempt_summary(connection, draft)
+            draft["handoff"] = agent.handoff_view(connection, draft, packet_allowed=(
+                "blockers" in draft and not draft["blockers"] and not stopped))
     newest = {source["job_key"]: source for source in sources}
     for draft in drafts:
         used, latest = draft["snapshot"].get("questions_source"), newest.get(draft["job_key"])
@@ -155,7 +176,7 @@ def action(data, latest, db=None, *, directory=None, profile_path=None, confirme
         agent.edit(db, data.get("id"), data.get("digest"), data.get("answers"))
     elif name == "confirm_manual":
         agent.confirm_manual(db, data.get("id"), data.get("digest"), data.get("confirmation"))
-    elif name in ("verify_posting", "fetch_questions", "prepare", "refresh_questions", "approve", "submit"):
+    elif name in ("verify_posting", "fetch_questions", "prepare", "refresh_questions", "approve", "submit", "handoff"):
         jobs = saved_jobs(latest, db, result_report, confirmed_keys)
         profile = candidate_profile.load(profile_path)
         if name == "approve":
@@ -172,13 +193,13 @@ def action(data, latest, db=None, *, directory=None, profile_path=None, confirme
             agent.approve(db, data.get("selections"), current, profile, directory=directory)
         else:
             key = data.get("job_key")
-            if name in ("submit", "refresh_questions"):
+            if name in ("submit", "refresh_questions", "handoff"):
                 key = agent.get_draft(db, data.get("id"))["job_key"]
             if key not in jobs:
                 raise agent.AgentError("Select a posting from the current saved report.")
             if key in set(confirmed_keys):
                 raise agent.AgentError("This requisition is confirmed in the application ledger.")
-            if name in ("prepare", "submit", "fetch_questions", "refresh_questions") and (
+            if name in ("prepare", "submit", "handoff", "fetch_questions", "refresh_questions") and (
                     jobs[key].get("result_visibility", "active") != "active"
                     or jobs[key].get("result_in_latest", True) is not True):
                 raise agent.AgentError("Prepare/dispatch only active results from the current report; restore first.")
@@ -198,6 +219,8 @@ def action(data, latest, db=None, *, directory=None, profile_path=None, confirme
                 elif name == "refresh_questions":
                     agent.refresh_questions(db, data.get("id"), data.get("digest"), reference, job,
                                             data.get("attestation"))
+                elif name == "handoff":
+                    agent.handoff(db, data.get("id"), data.get("digest"), job, profile, directory=directory)
                 else:
                     agent.dispatch(db, data.get("id"), data.get("digest"), job, profile, directory=directory,
                                    transport=None)
@@ -213,8 +236,9 @@ def section():
 <h2>Application preparation &amp; approval</h2>
 <div class="notice"><strong>Assisted by default. No automatic applications.</strong>
 Only reviewed factual information and explicitly approved master/template bytes may be used.
-Derived masters are not approved. Real submission integrations are unavailable.
-Complete CAPTCHA, sign-in and restricted forms yourself on the employer site.</div>
+Derived masters are not approved. Real submission integrations are unavailable: after you approve a snapshot,
+prepare an assisted hand-off and complete CAPTCHA, sign-in and the final submission yourself on the employer site.</div>
+<details><summary>Submission methods and access requirements</summary><div id="application-agent-methods"></div></details>
 <p id="application-agent-message" role="status" aria-live="polite">Load the application queue to review local drafts.</p>
 <div class="actions">
 <button class="button" id="application-agent-refresh" type="button">Load queue</button>
@@ -353,8 +377,62 @@ if (agentRoot) {
         attestation:card.querySelector('.agent-source-attestation').value});
     })));
   }
+  function methodsHtml() {
+    const methods = agentState.capabilities.methods || {};
+    const needs = {employer_credential_required: 'needs a credential the employer issues, which Northstar does not hold',
+                   no_authorized_method: 'no authorized method is implemented'};
+    return '<p>' + agentEscape(agentState.capabilities.handoff) + '</p><ul>' + Object.values(methods).map(method =>
+      '<li><strong>' + agentEscape(method.label) + '</strong> - submission unavailable (' +
+      agentEscape(needs[method.submission.status] || method.submission.status) + '). ' + agentEscape(method.requires) +
+      (/^https:\/\//.test(method.documentation) ? ' <a href="' + agentEscape(method.documentation) + '" target="_blank" rel="noopener noreferrer">Documentation</a>' : '') +
+      '</li>').join('') + '</ul>';
+  }
+  function packetHtml(draft, packet) {
+    const link = /^https:\/\//.test(packet.apply_url) ? packet.apply_url : '';
+    const download = '/application-agent-resume?id=' + encodeURIComponent(draft.id) + '&revision=' + draft.revision;
+    const status = {answer:'Reviewed answer', declined:'Declined (reviewed) - leave blank',
+      resume_file:'Satisfied by the reviewed résumé file', alternative:'Alternative - not needed', blank:'Optional - leave blank'};
+    const fields = packet.fields.map(field => {
+      const value = Array.isArray(field.value) ? field.value.join('; ') : (field.value ?? '');
+      return '<li><strong>' + agentEscape(field.label) + '</strong> (' + (field.required ? 'required' : 'optional') +
+        (field.kind !== 'ordinary' ? ', ' + agentEscape(field.kind) : '') + (field.hidden ? ', hidden field' : '') + ') - ' +
+        agentEscape(status[field.status] || field.status) +
+        (field.status === 'answer' ? '<textarea class="agent-copy-source" readonly rows="2" aria-label="Answer for ' + agentEscape(field.label) + '">' + agentEscape(value) + '</textarea><button type="button" class="button agent-copy">Copy answer</button>' : '') + '</li>';
+    }).join('');
+    return '<div class="agent-packet"><p>' + (link ? '<a class="button" href="' + agentEscape(link) + '" target="_blank" rel="noopener noreferrer">Open ' + agentEscape(packet.employer) + ' application page</a> ' : '<strong>No verified employer link.</strong> ') +
+      '<a class="button" href="' + agentEscape(download) + '" target="_blank" rel="noopener">Download the exact résumé</a></p>' +
+      '<p class="muted">Northstar cannot submit to ' + agentEscape(packet.method.label) + ': ' + agentEscape(packet.method.submission.requires) + '</p>' +
+      '<ol>' + packet.instructions.map(item => '<li>' + agentEscape(item) + '</li>').join('') + '</ol>' +
+      '<p>Résumé v' + agentEscape(packet.resume.version) + ' - SHA-256 <code>' + agentEscape(packet.resume.sha256) + '</code></p>' +
+      '<ul>' + fields + '</ul></div>';
+  }
+  function handoffHtml(draft) {
+    const hand = draft.handoff || {warnings: [], packet: null, awaiting_receipt: [], current: false};
+    const warnings = hand.warnings.map(item => '<div class="notice"><p>' + agentEscape(item) + '</p></div>').join('');
+    const prepare = draft.state === 'approved' ? '<button type="button" class="button" data-agent-action="handoff">' +
+      (hand.current ? 'Refresh assisted hand-off' : 'Prepare assisted hand-off') + '</button>' : '';
+    const hidden = hand.current && !hand.packet ? '<p class="muted">A hand-off was prepared for this snapshot, but the packet is hidden while a safety gate is not clear or the emergency stop is on.</p>' : '';
+    const waiting = hand.awaiting_receipt.length ? '<p>Awaiting your recorded employer confirmation: ' +
+      hand.awaiting_receipt.map(item => 'revision ' + agentEscape(item.revision) + ' (handed off ' + agentEscape(agentTime(item.recorded_at)) + ')').join('; ') + '.</p>' : '';
+    return '<details class="agent-handoff"' + (hand.packet ? ' open' : '') + '><summary>Assisted hand-off (you submit on the employer site)</summary>' +
+      warnings + waiting + prepare + hidden + (hand.packet ? packetHtml(draft, hand.packet) : '') + '</details>';
+  }
+  function earlierTargets(draft) {
+    const earlier = ((draft.handoff || {}).awaiting_receipt || []).filter(item => item.digest !== draft.digest);
+    if (!earlier.length) return '';
+    return '<label>Which hand-off did you submit? <select class="agent-confirm-target"><option value="' + agentEscape(draft.digest) +
+      '">Current revision ' + agentEscape(draft.revision) + '</option>' + earlier.map(item => '<option value="' + agentEscape(item.digest) +
+      '">Earlier revision ' + agentEscape(item.revision) + ' (handed off ' + agentEscape(agentTime(item.recorded_at)) + ')</option>').join('') +
+      '</select></label>';
+  }
+  async function copyAnswer(button) {
+    const source = button.parentElement.querySelector('.agent-copy-source');
+    try { await navigator.clipboard.writeText(source.value); agentMessage.textContent = 'Answer copied. Paste it into the employer form yourself.'; }
+    catch (error) { source.focus(); source.select(); agentMessage.textContent = 'Press Ctrl+C (or long-press) to copy the selected answer.'; }
+  }
   function renderAgent() {
     renderSources();
+    document.getElementById('application-agent-methods').innerHTML = methodsHtml();
     document.getElementById('application-agent-mode').value = agentState.settings.mode;
     document.getElementById('application-agent-rules').elements.policy.value = JSON.stringify(agentState.settings.policy,null,2);
     document.getElementById('application-agent-stop').disabled = agentState.settings.emergency_stop;
@@ -373,6 +451,7 @@ if (agentRoot) {
         <p>Résumé v${s.resume.version} - SHA-256 <code>${agentEscape(s.resume.sha256)}</code>
         <a href="${download}" target="_blank" rel="noopener">Review Word résumé</a>
         <a href="${comparison}" target="_blank" rel="noopener">Compare with master</a></p>
+        ${draft.attempt ? `<p>Recorded ${agentEscape(draft.attempt.state)} (${agentEscape(draft.attempt.method)}) for revision ${agentEscape(draft.attempt.revision)} - snapshot <code>${agentEscape(draft.attempt.digest)}</code>${draft.attempt.receipt.confirmation_id ? ' - employer confirmation ' + agentEscape(draft.attempt.receipt.confirmation_id) : ''}</p>` : ''}
         ${s.questions_source ? `<p>Questions read from Greenhouse ${agentEscape(s.questions_source.fetched_at)} - schema digest <code>${agentEscape(s.questions_source.schema_digest)}</code></p>` : ''}
         ${draft.source_update ? `<div class="notice"><p>The employer's question set changed after this draft was reviewed. Review the newer set under "Fetch official application questions", then adopt it as a new revision. This invalidates any approval.</p>
           <label>Review attestation <textarea class="agent-refresh-attestation" rows="2"></textarea></label>
@@ -386,9 +465,11 @@ if (agentRoot) {
         <label><input type="checkbox" class="agent-reviewed"> I reviewed this exact résumé, all answers and sensitive/legal questions</label>
         <label><input type="checkbox" class="agent-select"${disabled}> Include in bulk approval</label>
         <button type="button" class="button" data-agent-action="approve"${disabled}>Approve this snapshot</button>
+        ${handoffHtml(draft)}
         <details><summary>Record actual manual submission confirmation</summary>
         <p>Only after submitting this exact résumé and answer snapshot yourself on the employer site.
         If the submitted content differs, do not confirm this snapshot.</p>
+        ${earlierTargets(draft)}
         <label>Employer confirmation ID <input class="agent-confirmation-id"></label>
         <label>Employer receipt evidence <textarea class="agent-confirmation-evidence" rows="2"></textarea></label>
         <label><input type="checkbox" class="agent-confirmation-reviewed"> I verified the employer confirmation and exact submitted snapshot</label>
@@ -408,13 +489,19 @@ if (agentRoot) {
       } else if (name === 'refresh_questions') {
         await agentRequest({action:'refresh_questions', id:draft.id, digest:draft.digest, source_id:draft.source_update.id,
           source_digest:draft.source_update.digest, attestation:card.querySelector('.agent-refresh-attestation').value});
+      } else if (name === 'handoff') {
+        await agentRequest({action:'handoff', id:draft.id, digest:draft.digest});
       } else {
         if (!card.querySelector('.agent-confirmation-reviewed').checked) throw new Error('Review the employer receipt and exact submitted snapshot first.');
-        await agentRequest({action:'confirm_manual', id:draft.id, digest:draft.digest,
+        const target = card.querySelector('.agent-confirm-target');
+        const submitted = target ? target.value : draft.digest;
+        await agentRequest({action:'confirm_manual', id:draft.id, digest:submitted,
           confirmation:{confirmation_id:card.querySelector('.agent-confirmation-id').value,
-            evidence:card.querySelector('.agent-confirmation-evidence').value, submitted_digest:draft.digest, reviewed:true}});
+            evidence:card.querySelector('.agent-confirmation-evidence').value, submitted_digest:submitted, reviewed:true}});
       }
     })));
+    document.getElementById('application-agent-queue').querySelectorAll('.agent-copy').forEach(button =>
+      button.addEventListener('click', () => copyAnswer(button)));
   }
   function requireReviewed(card, draft) {
     if (!card.querySelector('.agent-reviewed').checked) throw new Error('Review the exact résumé and answers before approval.');
