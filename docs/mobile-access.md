@@ -85,7 +85,7 @@ desktop layout unchanged. Tablets in portrait use the phone layout.
 | Chat with Northstar | **Chat** (composer stays above the tab bar) |
 | Scheduled searches and source health | **Schedule & agents** and **Source health** under **More** |
 | Dismiss, archive, restore, clear results | Provided by the result-management change; the phone layout reuses its controls and its confirmation and undo (see *Managing results on the phone* below) |
-| Review and approve application drafts | Provided by the application-review change (**Application review** under **More**). The phone never submits an application: approval is not "Applied", and real submission stays disabled until that feature enables it |
+| Review and approve application drafts | Provided by the application-review change (**Application review** under **More**). The phone never submits an application: approval is not "Applied", and real submission stays disabled until that feature enables it. Approval needs the on-screen *Review before approval* list (résumé headline, unverified claims and free-text answers) to be acknowledged for that exact snapshot; the phone neither pre-ticks nor synthesises that acknowledgement, and a flagged contradiction cannot be acknowledged away. The review, answers, hand-off packets and approvals are sensitive responses and are never cached by the app or its service worker |
 
 If the two features in the last rows are not merged into your installation, those controls simply do not appear; the
 mobile layout detects them rather than depending on them.
