@@ -37,6 +37,7 @@ import dashboard_auth
 import discovery_metrics
 import feedback_loop
 import gmail_reader
+import history_review
 import job_product
 import job_results
 import job_recheck
@@ -475,7 +476,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">{pwa.VIEWPORT}
 <meta name="color-scheme" content="dark light">{pwa.HEAD_TAGS}<title>Northstar — Search desk</title>
-<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}{application_agent_ui.STYLE}{mobile_ui.STYLE}</style></head><body><div class="shell">
+<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}{application_agent_ui.STYLE}{history_review.STYLE}{mobile_ui.STYLE}</style></head><body><div class="shell">
 <aside class="sidebar" aria-label="Northstar workspace">
 <a class="brand" href="#jobs"><span class="brand-mark" aria-hidden="true"></span><span class="brand-text">Northstar<small>Career workspace</small></span></a>
 <nav class="nav" aria-label="Workspace">
@@ -539,6 +540,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <p class="muted">Visibility only: no historical records are deleted. Clear Results hides the visible active results; restore them from Cleared results. Evidence totals describe the latest search, before visibility filters. Reasons do not change scoring policy.</p>
 <p><span id="result-action-status" role="status"></span> <button type="button" class="button" id="undo-results" hidden>Undo last action</button></p></div>
 <p id="job-filter-result" role="status"></p>
+{history_review.section(latest_jobs, safe_url, local_time(report["completed_at"]))}
 <details class="job-group shortlist" open><summary>Employer shortlist ({len(cards['shortlist'])})</summary>
 {''.join(cards['shortlist']) or '<p>No posting currently clears the evidence screen.</p>'}</details>
 <details class="job-group needs-review"><summary>Needs verification ({len(cards['needs_review'])})</summary>{''.join(cards['needs_review'])}</details>
@@ -640,6 +642,7 @@ async function postJSON(route,payload){{
   const d=await r.json();if(!r.ok)throw new Error(d.error||'Request did not complete.');return d;
 }}
 {northstar_ui.RESULT_SCRIPT}
+{history_review.SCRIPT}
 document.querySelectorAll('.watch-job').forEach(button=>button.addEventListener('click',async()=>{{
   button.disabled=true;
   try{{

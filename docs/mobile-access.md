@@ -107,6 +107,19 @@ business logic and calls the same endpoint with the same session, Origin and CSR
 
 Résumé links (Word, PDF preview, Compare with master) are 44 px buttons on phones; on desktop they are unchanged.
 
+### Confirming application history on the phone
+
+When saved postings are waiting only on application history, the Search view shows a collapsed **Confirm application
+history** panel above the lists. It ranks them (provisional APPLY first, then fit score), and shows ten at a time.
+The ranking is **provisional saved evidence, not eligibility**; a row says when it was scored by an older engine.
+
+* For each posting: open the employer's posting, tick *I checked my own application history for this exact
+  requisition and I have not applied*, then tap **Confirm not applied**. The button stays disabled until the box is
+  ticked, and every confirmation is a separate tap. There is no confirm-all.
+* It calls the existing review action, so the server still refuses when it finds a confirmed or possible earlier
+  application, and the phone shows that message and clears the tick. Nothing is applied, emailed or submitted.
+* Recommendations update after you reload. The panel stores nothing on the phone.
+
 ### Application review on the phone
 
 **More → Application review** shows the queue only after you tap **Load queue**. It reports what the feature can
