@@ -203,7 +203,9 @@ state, question source, duplicate and application history, an active/current res
 plain public HTTPS employer link taken only from the saved posting; a request can never carry a URL) and then
 returns a deterministic **packet**: the employer link, the exact immutable résumé download and SHA-256, the
 reviewed answers in form order with sensitive/legal/hidden/declined/alternative status, the instructions and the
-method limits. Every answer is copy-only; nothing is filled in or sent. The packet digest, provider, link and
+method limits. Every answer is copy-only; nothing is filled in or sent. Multi-select answers are shown as
+separate reviewed options with individual copy buttons; select each on the employer's form rather than
+pasting a joined string. The packet digest, provider, link and
 revision are appended to the audit (`handoff_prepared`), and a refused hand-off is audited as `handoff_paused`.
 
 A hand-off reserves nothing and never marks a job Applied. Because you may submit outside Northstar, the queue

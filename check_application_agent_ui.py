@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import greenhouse_questions
 from test_application_agent import (ATTESTATION, FACTS, GREENHOUSE_JOB, MANAGER_POSTING, MANAGER_RESUME, NO_REPORTS,
-                                    QUESTIONS, SCOPE_QUESTIONS, Fixture, complete_answers, fixture_dashboard)
+                                    QUESTIONS, SCOPE_QUESTIONS, Fixture, complete_answers, explicit, fixture_dashboard)
 from test_greenhouse_questions import FakeFetcher, text_field
 from test_resume_engine import build_docx
 
@@ -136,6 +136,15 @@ def manual_flow(browser, screenshot=None):
             assert "Northstar cannot submit" in card.locator(".agent-packet").inner_text()
             assert card.locator(".agent-copy").count() == 3 and card.locator(".agent-copy-source").first.input_value()
             assert not card.locator(".agent-copy-source").first.is_editable()
+            page.evaluate("""() => {
+                window.syntheticCopies = [];
+                Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+                    writeText: async value => window.syntheticCopies.push(value)
+                }});
+            }""")
+            card.locator(".agent-copy").first.click()
+            wait_message(page, "Answer copied")
+            assert page.evaluate("window.syntheticCopies") == ["Pat Example"]
             if screenshot:
                 card.screenshot(path=str(screenshot.with_name(screenshot.stem + "-handoff-desktop.png")))
             page.set_viewport_size({"width": 390, "height": 900})
@@ -207,6 +216,8 @@ def contradiction_flow(browser, screenshot=None):
 def greenhouse_flow(browser, screenshot):
     fixture = Fixture(**GREENHOUSE_JOB)
     fetcher = FakeFetcher()
+    options = fetcher.response["questions"][7]["fields"][0]["values"]
+    options[1]["label"] = "Fabric; <Example> & Co"
     try:
         with fixture_dashboard(fixture) as (client, port, _), patch.object(
                 greenhouse_questions, "fetch_over_https", fetcher):
@@ -265,18 +276,59 @@ def greenhouse_flow(browser, screenshot):
             card.get_by_role("button", name="Approve this snapshot", exact=True).click()
             wait_message(page, "question")
             draft = client.get("/api/application-agent")[1]["drafts"][0]
-            card.locator(".agent-answers").fill(json.dumps(complete_answers(draft)))
+            answers = complete_answers(draft)
+            answers["questions:question_102"] = explicit(["Azure", "Fabric; <Example> & Co"])
+            card.locator(".agent-answers").fill(json.dumps(answers))
             card.get_by_role("button", name="Save edits (invalidates approval)", exact=True).click()
             wait_state(page, "revision 2")
             acknowledge(card)
             card.locator(".agent-select").check()
             root.get_by_role("button", name="Approve selected exact snapshots", exact=True).click()
             wait_state(page, "approved")
+            approved = client.get("/api/application-agent")[1]["drafts"][0]
+            card.get_by_text("Assisted hand-off (you submit on the employer site)", exact=True).click()
+            card.get_by_role("button", name="Prepare assisted hand-off", exact=True).click()
+            packet = card.locator(".agent-packet")
+            packet.wait_for(state="visible")
+            field = packet.locator("li", has_text="Which platforms have you used?")
+            assert "Select each reviewed option separately" in field.inner_text()
+            sources = field.locator(".agent-copy-source")
+            assert sources.count() == 2
+            assert sources.evaluate_all("(elements) => elements.map(el => el.value)") == ["Azure", "Fabric; <Example> & Co"]
+            assert sources.first.get_attribute("aria-label") == "Selected option 1 for Which platforms have you used?"
+            assert field.get_by_role("button", name="Copy selected option", exact=True).count() == 2
+            page.evaluate("""() => {
+                window.syntheticCopies = [];
+                Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+                    writeText: async value => window.syntheticCopies.push(value)
+                }});
+            }""")
+            field.get_by_role("button", name="Copy selected option", exact=True).nth(1).click()
+            wait_message(page, "Answer copied")
+            assert page.evaluate("window.syntheticCopies") == ["Fabric; <Example> & Co"]
+            page.evaluate("""() => {
+                Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+                    writeText: async () => { throw new Error('Synthetic denial'); }
+                }});
+            }""")
+            field.get_by_role("button", name="Copy selected option", exact=True).first.click()
+            wait_message(page, "Press Ctrl+C")
+            assert sources.first.evaluate("(el) => document.activeElement === el && el.selectionStart === 0 && el.selectionEnd === el.value.length")
+            shown = client.get("/api/application-agent")[1]["drafts"][0]
+            selected = next(item for item in shown["handoff"]["packet"]["fields"]
+                            if item["id"] == "questions:question_102")
+            assert selected["value"] == ["Azure", "Fabric; <Example> & Co"]
+            assert shown["digest"] == approved["digest"] and shown["state"] == "approved"
+            page.set_viewport_size({"width": 390, "height": 900})
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            assert field.get_by_role("button", name="Copy selected option", exact=True).first.bounding_box()["height"] >= 40
+            page.set_viewport_size({"width": 1280, "height": 900})
             # The employer changes its questions: the approved draft is flagged and needs a reviewed new revision.
             fetcher.response["questions"].append(text_field("Security clearance level", "question_200"))
             submit(page, "application-agent-fetch", {"job_key": fixture.job["job_key"]})
             card = page.locator("[data-agent-id]").first
             assert "Employer application questions changed since review" in card.inner_text()
+            assert card.locator(".agent-packet").count() == 0
             refresh = card.get_by_role("button", name="Adopt the newer reviewed question set", exact=True)
             refresh.click()
             wait_message(page, "attestation")

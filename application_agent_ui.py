@@ -406,11 +406,16 @@ if (agentRoot) {
     const status = {answer:'Reviewed answer', declined:'Declined (reviewed) - leave blank',
       resume_file:'Satisfied by the reviewed résumé file', alternative:'Alternative - not needed', blank:'Optional - leave blank'};
     const fields = packet.fields.map(field => {
-      const value = Array.isArray(field.value) ? field.value.join('; ') : (field.value ?? '');
+      const multiple = Array.isArray(field.value);
+      const values = multiple ? field.value : [field.value ?? ''];
+      const copies = values.map((value, index) => '<div class="agent-answer-value"><textarea class="agent-copy-source" readonly rows="2" aria-label="' +
+        agentEscape((multiple ? 'Selected option ' + (index + 1) + ' for ' : 'Answer for ') + field.label) + '">' +
+        agentEscape(value) + '</textarea><button type="button" class="button agent-copy">' +
+        (multiple ? 'Copy selected option' : 'Copy answer') + '</button></div>').join('');
       return '<li><strong>' + agentEscape(field.label) + '</strong> (' + (field.required ? 'required' : 'optional') +
         (field.kind !== 'ordinary' ? ', ' + agentEscape(field.kind) : '') + (field.hidden ? ', hidden field' : '') + ') - ' +
         agentEscape(status[field.status] || field.status) +
-        (field.status === 'answer' ? '<textarea class="agent-copy-source" readonly rows="2" aria-label="Answer for ' + agentEscape(field.label) + '">' + agentEscape(value) + '</textarea><button type="button" class="button agent-copy">Copy answer</button>' : '') + '</li>';
+        (field.status === 'answer' ? (multiple ? '<p>Select each reviewed option separately on the employer form.</p>' : '') + copies : '') + '</li>';
     }).join('');
     return '<div class="agent-packet"><p>' + (link ? '<a class="button" href="' + agentEscape(link) + '" target="_blank" rel="noopener noreferrer">Open ' + agentEscape(packet.employer) + ' application page</a> ' : '<strong>No verified employer link.</strong> ') +
       '<a class="button" href="' + agentEscape(download) + '" target="_blank" rel="noopener">Download the exact résumé</a></p>' +
