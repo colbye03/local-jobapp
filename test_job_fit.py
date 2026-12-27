@@ -189,6 +189,35 @@ class CorpusTests(unittest.TestCase):
 
 
 class QualificationAlignmentTests(unittest.TestCase):
+    def test_foreign_only_role_is_excluded_without_clearing_history(self):
+        body = ("Available Locations\nSwitzerland\nResponsibilities\n"
+                "Design architecture workshops for enterprise clients.\nRequirements\n"
+                "Experience with Azure data pipelines.\n" + BAND)
+        for status in ("unknown", "possible"):
+            with self.subTest(status=status):
+                job = make_job(location="Distributed", description=body, application_status=status)
+                result = evaluate(job)
+                self.assertEqual(result["recommendation"], "SKIP")
+                self.assertIn("location_excluded", codes(result["exclusions"]))
+                self.assertIn("history_unverified", codes(result["blockers"]))
+                self.assertEqual(result["application_status"], status)
+
+    def test_soft_items_keep_nested_preferences_and_variable_leveling_soft(self):
+        optional = ("Experience in technical consulting, preferably in a high-growth environment "
+                    "in the data market preferred but not required")
+        variable = ("Experience: Experience in a customer-facing technical role "
+                    "(years of experience required will vary based on leveling).")
+        self.assertEqual(job_fit.extract_lines("Required Qualifications\n" + optional),
+                         [{"text": optional, "kind": "preferred"}])
+        self.assertEqual(job_fit.extract_lines(
+            "Desirable Skills, Knowledge, and Experience\n" + variable),
+            [{"text": variable, "kind": "preferred"}])
+        extra = [f"Experience with fictional technology number {n}." for n in range(10)]
+        lines = job_fit.extract_lines(
+            "Desirable Skills, Knowledge, and Experience\n" + variable + "\n" + "\n".join(extra))
+        self.assertEqual([line["text"] for line in lines], [variable] + extra)
+        self.assertTrue(all(line["kind"] == "preferred" for line in lines))
+
     def test_preferred_trailing_clause_is_not_a_required_technical_gap(self):
         body = ("What You Need\n"
                 "Experience with SQL, ideally with Apache Airflow.\n"

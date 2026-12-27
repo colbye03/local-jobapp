@@ -192,6 +192,55 @@ class ValidationTests(unittest.TestCase):
             "\nThis role may require travel up to 20\u201350% to attend customer meetings."))
         self.assertTrue(travel["travel_flag"])
 
+    def test_role_specific_foreign_available_location_and_conflicts(self):
+        body = ("Available Locations\nSwitzerland\nResponsibilities\n"
+                "Design customer architectures.\nAbout Us\nWe have offices worldwide.")
+        result = job_validation.location_check(employer_job(location="Distributed", description=body))
+        self.assertEqual(result["status"], "excluded")
+        self.assertEqual(result["eligibility"], "verified_ineligible")
+        self.assertIn("Switzerland", result["evidence"])
+        for location in ("Remote - Texas", "United States (Remote)", "Dallas, Texas (Hybrid)"):
+            with self.subTest(location=location):
+                result = job_validation.location_check(employer_job(location=location, description=body))
+                self.assertEqual(result["status"], "unclear")
+                self.assertEqual(result["eligibility"], "conflicting_evidence")
+        for claim in ("This role is remote in the United States.",
+                      "This position may be also based in Texas."):
+            result = job_validation.location_check(employer_job(
+                location="Distributed", description=body + "\n" + claim))
+            self.assertEqual(result["eligibility"], "conflicting_evidence")
+        for description in (
+            "About Us\nOur company has offices in Switzerland.\nResponsibilities\nDesign systems.",
+            "Available Locations\nSwitzerland\nTexas\nResponsibilities\nDesign systems.",
+            "Available Locations\nSwitzerland\nOther locations may be available.\nResponsibilities\nDesign systems.",
+            "Available Locations\nSwitzerland\nResponsibilities\nDesign systems.\n"
+            "Available Locations\nUnited States\nResponsibilities\nDesign systems.",
+        ):
+            with self.subTest(description=description):
+                result = job_validation.location_check(employer_job(location="Distributed", description=description))
+                self.assertNotEqual(result["status"], "excluded")
+
+    def test_optional_item_with_nested_preference_stays_optional(self):
+        optional = ("Experience in technical consulting, preferably in a high-growth environment "
+                    "in the data market preferred but not required")
+        required = "5+ years of consulting experience, ideally in the data market."
+        separate = ("Python experience; Java, preferably in a high-growth environment, "
+                    "is preferred but not required.")
+        explicit = ("Python is required, preferably in a high-growth environment, "
+                    "but Java is preferred but not required.")
+        result = job_validation.qualification_check(employer_job(
+            description="Required Qualifications\n" + "\n".join((optional, required, separate, explicit))))
+        self.assertEqual(result["required"], [required, separate, explicit])
+
+    def test_level_dependent_years_wording_does_not_harden_desirable_item(self):
+        line = ("Experience: Experience in a customer-facing technical role "
+                "(years of experience required will vary based on leveling).")
+        self.assertFalse(job_validation.qualification_is_required(line))
+        self.assertTrue(job_validation.qualification_is_required(
+            line + " Python is required."))
+        self.assertTrue(job_validation.qualification_is_required(
+            "At least 3 years of experience required will vary based on leveling."))
+
     def test_optional_clauses_do_not_hide_independent_mandatory_evidence(self):
         for heading in ("Required Qualifications", "YOU MIGHT BE A GOOD FIT IF YOU"):
             with self.subTest(heading=heading):

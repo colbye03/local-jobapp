@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.4"
+ENGINE_VERSION = "fit-1.5"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -566,6 +566,7 @@ def extract_lines(description):
             parts = [piece]
             tail = re.split(r"(?<=[.!?])\s+(?=[A-Z])", split.group(2)) if split else []
             if (section == "required" and split
+                    and job_validation.qualification_is_required(piece, True)
                     and job_validation.qualification_is_required(split.group(1), True)
                     and job_validation.OPTIONAL_QUALIFICATION.search(tail[0])
                     and not job_validation.qualification_is_required(tail[0])):
@@ -575,9 +576,13 @@ def extract_lines(description):
                 if section in {"required", "preferred"}:
                     kind = ("required" if job_validation.qualification_is_required(part, section == "required")
                             else "preferred")
-                if len(part) >= (12 if len(parts) > 1 else 20) and part not in seen and counts[kind] < LINE_CAPS[kind]:
+                # Do not let a reclassified variable-leveling line displace an existing preferred item.
+                bucket = ("variable_preferred" if section == "preferred" and kind == "preferred"
+                          and job_validation.VARIABLE_EXPERIENCE_REQUIREMENT.search(part) else kind)
+                if (len(part) >= (12 if len(parts) > 1 else 20) and part not in seen
+                        and counts[bucket] < LINE_CAPS[kind]):
                     seen.add(part)
-                    counts[kind] += 1
+                    counts[bucket] += 1
                     lines.append({"text": part, "kind": kind})
     return lines
 

@@ -136,6 +136,14 @@ OPTIONAL_QUALIFICATION = re.compile(
 )
 MANDATORY_QUALIFICATION = re.compile(r"\b(?:required|mandatory|must|minimum)\b", re.I)
 NEGATED_QUALIFICATION = re.compile(r"\bnot\s+(?:strictly\s+)?(?:required|mandatory)\b", re.I)
+VARIABLE_EXPERIENCE_REQUIREMENT = re.compile(
+    r"\byears? of experience required (?:will|may) vary\b", re.I)
+NESTED_OPTIONAL_REQUIREMENT = re.compile(
+    r"^[^;.!?\n]*,\s*preferably\b[^;.!?\n]*\bpreferred but not required[.!]?\s*$", re.I)
+SWISS_AVAILABLE_LOCATION = re.compile(
+    r"(?im)^[ \t]*available locations[ \t]*:?[ \t]*\r?\n"
+    r"[ \t]*[-•]?[ \t]*Switzerland[ \t]*\r?\n"
+    r"(?=[ \t]*responsibilities[ \t]*:?[ \t]*$)")
 QUALIFICATION_BOILERPLATE = re.compile(
     r"\bvalues (?:diverse experiences|people from all walks of life)\b", re.I)
 TRAVEL_PERCENTAGE = r"\d{1,3}(?:\.\d+)?(?:\s*%?\s*(?:[-–—]|to)\s*\d{1,3}(?:\.\d+)?)?\s*%"
@@ -279,6 +287,8 @@ def location_check(job, profile=None):
         r"\b(?:this (?:is|role is)|the role is)\s+(?:a\s+)?(?:full[- ]time\s+)?"
         r"remote (?:role|position|job)\s+based in\s+(?:the\s+)?Philippines(?=\s*[.;\n]|\s*$)",
         description, re.I)
+    if len(re.findall(r"(?im)^[ \t]*available locations[ \t]*:?[ \t]*$", description)) == 1:
+        foreign_only = foreign_only or SWISS_AVAILABLE_LOCATION.search(description)
     workplace = str(job.get("workplace_type", "")).lower()
     metro_cities = _metro_cities(profile, home_state)
     location_parts = re.split(r";|\n", location)
@@ -288,6 +298,13 @@ def location_check(job, profile=None):
                         if home_state in _state_names(match.group("states"))), None)
     positive = bool(remote or nationwide or job.get("plain_us_remote") or allowed_home
                     or affirmative or local_parts)
+    us_remote_claim = (re.search(r"\bremote\b", location, re.I) and
+                       re.search(r"\b(?:United States|U\.?S\.?A?)\b", location, re.I))
+    role_location_claim = re.search(
+        rf"\b(?:this|the) (?:role|position) (?:is|may be|can be|will be)\s+"
+        rf"(?:also\s+)?(?:(?:based|located)\s+in\s+{_state_pattern(home_state)}|"
+        r"remote\s+(?:in|from|across)\s+(?:the\s+)?(?:United States|U\.?S\.?A?))\b",
+        description, re.I)
     remote_claim = remote or nationwide or job.get("plain_us_remote") or workplace == "remote"
     region_conflict = ({"evidence": f"{home_state} is explicitly remote, but structured locations also list other states."}
                        if remote and job.get("remote_region_conflict") and not allowed_home else None)
@@ -296,7 +313,7 @@ def location_check(job, profile=None):
     if conflicting_evidence:
         evidence = conflicting_evidence.group() if hasattr(conflicting_evidence, "group") \
             else conflicting_evidence["evidence"]
-        headline_home = positive
+        headline_home = positive or (foreign_only and (us_remote_claim or role_location_claim))
         if headline_home:
             return {"status": "unclear", "eligibility": "conflicting_evidence", "arrangement": "remote"
                     if remote or nationwide or job.get("plain_us_remote") or allowed_home else "unspecified",
@@ -512,7 +529,14 @@ def qualification_heading_kind(line):
 
 def qualification_is_required(line, default_required=False):
     """Keep independent mandatory clauses; a soft section alone never makes an item required."""
-    mandatory = MANDATORY_QUALIFICATION.search(NEGATED_QUALIFICATION.sub("", line))
+    mandatory_text = NEGATED_QUALIFICATION.sub("", line)
+    mandatory_text = VARIABLE_EXPERIENCE_REQUIREMENT.sub(
+        lambda match: match.group() if re.search(r"\b\d+(?:\.\d+)?\+?\s*$",
+                                                mandatory_text[:match.start()]) else "",
+        mandatory_text)
+    mandatory = MANDATORY_QUALIFICATION.search(mandatory_text)
+    if not mandatory and NESTED_OPTIONAL_REQUIREMENT.search(line):
+        return False
     clauses = re.split(r";|,\s*(?=(?:(?:and|or)\s+)?(?:ideally|preferably|preferred|bonus|nice to have)\b)|"
                        r"(?<=[.!?])\s+", line, flags=re.I)
     return bool(mandatory or default_required and any(
