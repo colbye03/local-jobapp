@@ -290,6 +290,23 @@ class FitIntegrationTests(unittest.TestCase):
                 self.assertEqual(result["application_status"], "confirmed")
                 self.assertEqual((result["disposition"], result["recommendation"]), ("SKIP", "ALREADY APPLIED"))
 
+    def test_new_possible_application_evidence_invalidates_prior_negative_review(self):
+        posting = self.posting(1)
+        key = "greenhouse:databricks:1"
+        context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+        for candidates, ledger in (
+            ({"candidates": [{"job_keys": [key]}]}, {"confirmed": []}),
+            ({"candidates": []}, {"confirmed": [], "role_evidence": [
+                {"company": posting["company"], "title": posting["title"]}]}),
+        ):
+            with self.subTest(candidates=candidates, ledger=ledger):
+                result = dict(posting, job_key=key)
+                job_product.apply_screening(result, candidates, ledger,
+                                            {"application": "user_not_applied"}, "now", context)
+                self.assertEqual(result["application_status"], "possible")
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+                self.assertIn("history_unverified", {item["code"] for item in result["fit"]["blockers"]})
+
     def test_saved_rescreen_uses_lifecycle_application_events_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

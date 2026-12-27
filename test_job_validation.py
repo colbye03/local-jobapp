@@ -630,6 +630,36 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(result["application"], "confirmed")
             self.assertEqual(json.loads(reviews.read_text(encoding="utf-8"))[key]["history"][:-1], history)
 
+    def test_not_applied_review_does_not_clear_unreviewed_possible_application(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database, reviews = root / "latest.json", root / "history.sqlite3", root / "reviews.json"
+            report = job_product.prepare_report([employer_job()], {}, {}, {}, "start", "end", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            key = report["jobs"][0]["job_key"]
+            original = latest.read_bytes()
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_recheck.applied_jobs, "read_json",
+                              side_effect=lambda path, default: {"candidates": [{"job_keys": [key]}]}
+                              if path == job_recheck.applied_jobs.CANDIDATES else default):
+                with self.assertRaisesRegex(ValueError, "possible application"):
+                    job_recheck.update_job(key, "not_applied", "", latest, database, root / "lock", reviews)
+            self.assertEqual(latest.read_bytes(), original)
+            self.assertFalse(reviews.exists())
+
+    def test_explicit_not_applied_review_persists_without_possible_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database, reviews = root / "latest.json", root / "history.sqlite3", root / "reviews.json"
+            report = job_product.prepare_report([employer_job()], {}, {}, {}, "start", "end", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            key = report["jobs"][0]["job_key"]
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_recheck.applied_jobs, "read_json", side_effect=lambda path, default: default):
+                result = job_recheck.update_job(key, "not_applied", "", latest, database, root / "lock", reviews)
+            self.assertEqual(result["application"], "user_not_applied")
+            self.assertEqual(json.loads(reviews.read_text(encoding="utf-8"))[key]["application"], "user_not_applied")
+
     def test_priority_uses_the_employer_name_as_a_stable_tiebreaker(self):
         def priority_of(company):
             job = employer_job(company=company)

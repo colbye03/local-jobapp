@@ -347,7 +347,7 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
     )
     if applied_jobs.review_confirms_application(review):
         application = "confirmed"
-    elif application != "confirmed" and review.get("application") == "user_not_applied":
+    elif application == "unknown" and review.get("application") == "user_not_applied":
         application = review["application"]
     job["application_status"] = application
     job["validation"] = job_validation.screen(job, review, context[0])
