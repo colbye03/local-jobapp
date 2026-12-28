@@ -59,6 +59,8 @@ class Context:
         self.backoff = backoff
         self.plan = plan
         self.windows = windows or {}
+        self.checkpoint = None  # optional callback(jobs, coverage) that saves partial results
+        self.rotation = 0
 
     def active_plan(self):
         if self.plan is None:
@@ -210,7 +212,13 @@ class SourceAdapter:
             for page in self.pages(context, stats):
                 stats.pages += 1
                 for raw in page:
+                    found = len(jobs)
                     self.consider(raw, context, stats, jobs)
+                    if context.checkpoint and len(jobs) > found:
+                        entry = self.coverage(jobs, stats, context.clock() - started)
+                        entry["status"] = "partial"
+                        entry["issues"] = [*entry["issues"], "Interrupted before this source finished."]
+                        context.checkpoint(jobs, {self.name: entry})
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             stats.failed_requests += 1
             stats.issue(f"{type(exc).__name__}: {exc}")

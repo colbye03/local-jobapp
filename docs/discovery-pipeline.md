@@ -93,15 +93,20 @@ Coverage entries carry `retrieved`, `evaluated`, `capped`, `rejected`, `filtered
 
 #### Time budgets and recovery
 
-Scheduled screening runs isolate source retrieval in subprocesses: a source gets at most 90 seconds, the shared
-employer-board group at most 540 seconds, and all retrieval together at most 1,050 seconds. Employer validation and
-additional employer discovery each get at most 120 seconds. A completed board is checkpointed immediately even
-when another board in the group is still running. A deadline stops the worker, reports unfinished sources as failed,
-and lets other sources continue; previous postings from failed or partial sources are carried forward by the
-existing watermark rules. Each attempt rotates the first source and the first employer board, including when a
+Scheduled screening runs isolate source retrieval in subprocesses: a source gets at most 90 seconds (Microsoft
+careers, which is rate limited, at most 300), the shared employer-board group at most 540 seconds, and all retrieval
+together at most 1,050 seconds. Each source keeps a floor of that total for itself (45 seconds, or 240 for an
+employer-board group), so a slow source cannot use the time reserved for the sources after it. Configured Workday,
+SmartRecruiters and iCIMS employer sites run concurrently, eight at a time, as one "Employer sites" group. Employer
+validation and additional employer discovery each get at most 120 seconds. A completed board is checkpointed
+immediately even when another board in the group is still running, and a single source saves the postings it has
+found so far, so an interrupted source still delivers partial results. A deadline stops the worker, reports
+unfinished sources as failed or partial, and lets other sources continue; previous postings from failed or partial
+sources are carried forward by the existing watermark rules. Each attempt rotates the first source, moves the start
+of each employer-board group by about a third of its list, and rotates the Microsoft search order, including when a
 checkpoint is resumed; completed parts keep their original identities. Output remains in the original source order.
-This prevents a fixed set of slow early
-sources from always taking the budget first, but does not guarantee complete coverage in any one run.
+This prevents a fixed set of slow early sources from always taking the budget first, but does not guarantee complete
+coverage in any one run.
 
 The existing private `northstar.sqlite3` stores a temporary, component-versioned discovery checkpoint. If a cycle is
 interrupted, a subsequent scan can reuse completed results and continue remaining work. Recovered sources are marked

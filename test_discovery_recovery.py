@@ -110,6 +110,39 @@ class Board:
 
 
 class RegistryCheckpointTests(unittest.TestCase):
+    def test_extra_sites_run_as_one_concurrent_group(self):
+        with patch.object(ats_adapters, "registry_adapters", return_value=[Board("X"), Board("Y")]):
+            sources = job_search_agent.registry_sources([Board("A")], [{}])
+        self.assertEqual([(type(item), item.names) for item in sources], [(ats_adapters.RegistryGroup, ["X", "Y"])])
+
+    def test_a_slow_source_cannot_use_the_time_reserved_for_later_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "northstar.sqlite3"
+            plan = candidate_search_plan.build()
+            clock, limits = [0.0], []
+
+            def execute(payload, timeout):
+                if payload["mode"] == "source":
+                    limits.append(timeout)
+                    clock[0] += timeout
+                    return None, "time budget exceeded"
+                if payload["mode"] == "validate":
+                    return {"jobs": payload["jobs"], "stats": {}}, None
+                return {"available": False}, None
+
+            with patch.object(job_search_agent, "resume_paragraphs", return_value=[]), \
+                 patch.object(job_search_agent.candidate_search_plan, "load", return_value=plan), \
+                 patch.object(job_search_agent, "registry_entries", return_value=[]), \
+                 patch.object(job_search_agent, "adapters", return_value=[Board("A"), Board("B"), Board("C")]), \
+                 patch.object(job_search_agent, "registry_sources", return_value=[]), \
+                 patch.object(job_search_agent, "progress"), \
+                 patch.object(discovery_execution, "RETRIEVAL_BUDGET", 100), \
+                 patch.object(discovery_execution, "SOURCE_FLOOR", 30), \
+                 patch.object(discovery_execution, "call", side_effect=execute), \
+                 patch.object(job_search_agent.time, "monotonic", side_effect=lambda: clock[0]):
+                job_search_agent.scan(details={}, checkpoint_database=db)
+            self.assertEqual(limits, [40, 30, 30])
+
     def test_group_rotation_preserves_original_checkpoint_indexes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "northstar.sqlite3"

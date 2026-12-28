@@ -473,6 +473,13 @@ class FitIntegrationTests(unittest.TestCase):
         self.assertEqual(report["jobs"][0]["recommendation"], "NEEDS VERIFICATION")
         self.assertNotIn("boom", json.dumps(report["jobs"][0]["fit"]))
 
+    def test_jobs_already_saved_under_a_url_keep_that_key_and_history(self):
+        url = "https://contoso.wd5.myworkdayjobs.com/Careers/job/Dallas/Data-Architect_R-99"
+        posting = dict(self.posting(1), url=url)
+        self.assertEqual(self.report([dict(posting)])["jobs"][0]["job_key"], "workday:contoso:r-99")
+        saved = self.report([dict(posting)], reviews={url: {"application": "confirmed"}})["jobs"][0]
+        self.assertEqual((saved["job_key"], saved["application_status"]), (url, "confirmed"))
+
     def test_cross_source_duplicates_are_not_both_recommended(self):
         original, copy = self.posting(1), self.posting(2)
         copy.update(url="https://mirror.example.test/jobs/1", source="Aggregator mirror", employer_posting=False)

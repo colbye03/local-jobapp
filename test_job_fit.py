@@ -826,7 +826,25 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue(managing["gaps"])
 
 
+class RoleScopeTests(unittest.TestCase):
+    def test_other_functions_and_junior_titles_are_excluded(self):
+        for title, code in (("Senior Technical Program Manager", "role_out_of_scope"),
+                            ("Associate Data Engineer", "level_below_scope")):
+            with self.subTest(title):
+                self.assertIn(code, codes(evaluate(make_job(title=title))["exclusions"]))
+        for title in ("Principal Architect, Product Analytics", "Associate Director, Data Architecture"):
+            with self.subTest(title):
+                found = codes(evaluate(make_job(title=title))["exclusions"])
+                self.assertFalse({"role_out_of_scope", "level_below_scope"} & set(found))
+
+
 class DuplicateTests(unittest.TestCase):
+    def test_distinct_requisitions_and_remote_countries_are_not_duplicates(self):
+        first = make_job(requisition_id="REQ-100", location="Remote - US")
+        for other in (make_job(job_key="o", url="https://o/1", requisition_id="REQ-101", location="Remote - US"),
+                      make_job(job_key="c", url="https://c/2", location="Remote - Canada")):
+            self.assertEqual(job_fit.find_duplicates(first, [other]), [])
+
     def pair(self, **other):
         first = make_job(job_key="gh-1", url="https://job-boards.greenhouse.io/databricks/jobs/1")
         second = make_job(job_key="lever-1", url="https://jobs.lever.co/databricks/1", source="Lever: databricks",

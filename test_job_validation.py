@@ -1149,5 +1149,30 @@ class GeographicRestrictionTests(unittest.TestCase):
         self.assertEqual(self.location(statement, "Remote - Arizona")["eligibility"], "verified_ineligible")
 
 
+class ActualRequirementTests(unittest.TestCase):
+    def location(self, statement):
+        description = employer_job()["description"] + "\n" + statement
+        return job_validation.location_check(employer_job(location="Remote - Texas", description=description))
+
+    def test_office_days_or_relocation_outside_the_metro_need_verification(self):
+        for statement in ("You will work three days a week from our Austin office.",
+                          "Candidates must relocate to Denver before starting."):
+            with self.subTest(statement):
+                self.assertEqual(self.location(statement)["eligibility"], "conflicting_evidence")
+        for statement in ("You are welcome to drop into our Austin office whenever you like.",
+                          "Our clients must be on-site in Ohio during audits."):
+            with self.subTest(statement):
+                self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
+
+    def test_only_base_pay_that_reaches_the_target_counts(self):
+        def screened(statement):
+            qualifications = employer_job()["description"].split("\n", 1)[1]
+            return job_validation.screen(employer_job(description=f"{statement}\n{qualifications}"))
+
+        self.assertEqual(screened("The base salary range is $165,000 to $200,000 USD per year.")["lane"], "shortlist")
+        variable = screened("On-target earnings are $250,000 to $300,000 USD, split 50/50 base and commission.")
+        self.assertNotEqual(variable["pay"]["status"], "meets")
+
+
 if __name__ == "__main__":
     unittest.main()

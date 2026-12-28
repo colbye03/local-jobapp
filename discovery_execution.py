@@ -13,7 +13,10 @@ import time
 import discovery_recovery
 
 SOURCE_TIMEOUT = 90
+SOURCE_FLOOR = 45
+SLOW_SOURCE_TIMEOUTS = {"Microsoft careers": 300}  # rate limited to one request every few seconds
 REGISTRY_TIMEOUT = 540
+REGISTRY_FLOOR = 240
 RETRIEVAL_BUDGET = 1050
 VALIDATION_TIMEOUT = 120
 EMPLOYER_DISCOVERY_TIMEOUT = 120
@@ -111,10 +114,12 @@ def locked_worker(payload):
             skip = set(payload.get("skip", []))
             selected = [(i, item) for i, item in enumerate(adapter.adapters) if str(i) not in skip]
             if selected:
-                offset = payload.get("rotation", 0) % len(selected)
+                # Start a third further along each run, so boards cut off by the budget go first next time.
+                offset = payload.get("rotation", 0) * max(1, len(selected) // 3) % len(selected)
                 selected = selected[offset:] + selected[:offset]
             group = agent.ats_adapters.RegistryGroup(
-                [item for _, item in selected], workers=adapter.workers, budget=adapter.budget)
+                [item for _, item in selected], workers=adapter.workers,
+                budget=min(adapter.budget, payload.get("timeout", float("inf")) * 0.9))
 
             def save_board(position, jobs, coverage):
                 original_index = selected[position][0]
@@ -123,6 +128,10 @@ def locked_worker(payload):
 
             group.search(context, on_result=save_board)
         else:
+            def save_partial(jobs, coverage):
+                discovery_recovery.save(payload["database"], payload["fingerprint"], index, "complete", jobs, coverage)
+
+            context.checkpoint, context.rotation = save_partial, payload.get("rotation", 0)
             jobs, coverage = agent.run_source(adapter, context)
             discovery_recovery.save(payload["database"], payload["fingerprint"], index, "complete", jobs, coverage)
         return {"completed": True}

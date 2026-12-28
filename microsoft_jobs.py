@@ -100,7 +100,9 @@ class MicrosoftAdapter(source_adapters.SourceAdapter):
         horizon = datetime.now(timezone.utc).timestamp() - RECENCY_HORIZON_DAYS * 86400
         stats.complete = True
         failed_queries = 0
-        for query in self.search_queries(context):
+        queries = self.search_queries(context)
+        offset = getattr(context, "rotation", 0) % len(queries)
+        for query in queries[offset:] + queries[:offset]:  # a cut-off run starts elsewhere next time
             for number in range(self.max_pages):
                 params = urlencode({"domain": "microsoft.com", "query": query, "location": "United States",
                                     "start": number * PAGE_SIZE, "sort_by": "timestamp"})

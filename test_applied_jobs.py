@@ -35,6 +35,20 @@ class ApplicationTests(unittest.TestCase):
                     "http://job-boards.greenhouse.io/example/jobs/123"):
             self.assertIsNone(applied.job_key(url))
 
+    def test_requisition_keys_for_more_platforms(self):
+        for url, key in (
+                ("https://contoso.wd5.myworkdayjobs.com/en-US/Careers/job/Dallas-TX/Data-Architect_R-4521-1/apply",
+                 "workday:contoso:r-4521"),
+                ("https://jobs.smartrecruiters.com/Contoso/744000012345678-data-architect",
+                 "smartrecruiters:contoso:744000012345678"),
+                ("https://careers-contoso.icims.com/jobs/4321/data-architect/job", "icims:contoso:4321"),
+                ("https://www.contoso.example/careers/opening?gh_jid=7788990", "ghjid:7788990")):
+            with self.subTest(url):
+                self.assertEqual(applied.job_key(url), key)
+        embedded = {"url": "https://www.contoso.example/careers/opening?gh_jid=7788990"}
+        self.assertTrue(applied.is_recorded(embedded, {"greenhouse:contoso:7788990"}))
+        self.assertFalse(applied.is_recorded(embedded, {"greenhouse:contoso:7788991"}))
+
     def test_extracts_only_supported_links_and_reports_skipped_parts(self):
         text = '<a href="https://boards.greenhouse.io/example/jobs/123?x=1">Job</a>'
         encoded = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")

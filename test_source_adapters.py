@@ -366,6 +366,15 @@ class MicrosoftTests(unittest.TestCase):
         self.assertEqual(source_adapters.contract_problems(
             microsoft_jobs.MicrosoftAdapter(queries=("solutions architect",)), context(fetch)), [])
 
+    def test_partial_results_are_checkpointed_before_the_source_finishes(self):
+        rows = [ms_row(1970000300 + n, "Cloud Solution Architect") for n in range(3)]
+        details = {str(row["id"]): {**row, "jobDescription": "Role"} for row in rows}
+        saved = []
+        scan = context(microsoft_fetch([rows], details))
+        scan.checkpoint = lambda jobs, coverage: saved.append((len(jobs), coverage["Microsoft careers"]["status"]))
+        microsoft_jobs.MicrosoftAdapter(queries=("solutions architect",)).search(scan)
+        self.assertEqual(saved, [(1, "partial"), (2, "partial"), (3, "partial")])
+
     def test_pages_are_followed_and_duplicates_across_queries_are_fetched_once(self):
         first = [ms_row(1970000100 + n, "Cloud Solution Architect") for n in range(10)]
         second = [ms_row(1970000200, "Cloud Solution Architect")]

@@ -40,6 +40,7 @@ PROGRESS_CATEGORIES = frozenset({"AmazonJobs", "SnowflakeJobs", "AppleJobs", "Gr
                                  "PlatformFeedAdapter", "OtherAdapter"})
 
 ROOT = Path(__file__).resolve().parent
+SITE_WORKERS = 8
 BOARDS = (
     "databricks", "datadog", "cloudflare", "mongodb", "dataiku", "fivetran",
     "starburst", "elastic", "anthropic", "scaleai", "grafanalabs", "cockroachlabs",
@@ -597,7 +598,22 @@ def registry_sources(existing, entries):
         if known.isdisjoint(names_of(adapter)):
             known.update(names_of(adapter))
             fresh.append(adapter)
+    # Site adapters run concurrently with per-host limits and save each site as it finishes.
+    sites = [adapter for adapter in fresh if isinstance(getattr(adapter, "entry", None), dict)]
+    group_type = getattr(module, "RegistryGroup", None)
+    if group_type is not None and len(sites) > 1:
+        group = group_type(sites, workers=SITE_WORKERS)
+        group.name = "Employer sites"
+        fresh = [adapter for adapter in fresh if adapter not in sites] + [group]
     return fresh
+
+
+def source_time(adapter):
+    """(guaranteed, maximum) retrieval seconds for one discovery unit."""
+    if isinstance(adapter, ats_adapters.RegistryGroup):
+        return discovery_execution.REGISTRY_FLOOR, discovery_execution.REGISTRY_TIMEOUT
+    cap = discovery_execution.SLOW_SOURCE_TIMEOUTS.get(adapter.name, discovery_execution.SOURCE_TIMEOUT)
+    return min(cap, discovery_execution.SOURCE_FLOOR), cap
 
 
 def failed_source(adapter, exc):
@@ -758,7 +774,7 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
     if bounded and source_order:
         offset = rotation % len(source_order)
         source_order = source_order[offset:] + source_order[:offset]
-    for source_index in source_order:
+    for position, source_index in enumerate(source_order):
         adapter = sources[source_index]
         index = source_index + 1
         saved = existing[index - 1] if bounded else []
@@ -786,8 +802,10 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
             remaining = max(0, deadline - time.monotonic())
             error = None
             if not already_complete and remaining > 0 and not (remotive_deferred and adapter.name == "Remotive"):
-                limit = min(remaining, discovery_execution.REGISTRY_TIMEOUT if group
-                            else discovery_execution.SOURCE_TIMEOUT)
+                floor, cap = source_time(adapter)
+                later = sum(source_time(sources[i])[0] for i in source_order[position + 1:])
+                # Use up to the cap without eating later sources' minimum share.
+                limit = min(cap, max(remaining - later, min(floor, remaining)))
                 _, error = discovery_execution.call(
                     {**worker_args, "mode": "source", "index": source_index, "skip": sorted(finished)}, limit)
             elif not already_complete:
@@ -805,6 +823,8 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
                             "Recovered from an interrupted discovery scan; this is not a fresh complete search."]
                     source_coverage[name] = item
             missing = [name for name in names_of(adapter) if name not in source_coverage]
+            if error and not missing:
+                interruptions.append({"sources": names_of(adapter), "reason": error})
             if missing:
                 reason = error or "worker did not produce source coverage"
                 interruptions.append({"sources": missing, "reason": reason})
@@ -882,7 +902,7 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
     if details is not None:
         details.update(plan=context.plan.describe(), duplicates=duplicates, validation=validation,
                        registry={"entries": len(entries), "enabled": sum(bool(e.get("enabled")) for e in entries),
-                                 "extra_sources": len(sources) - built_in},
+                                 "extra_sources": sum(len(names_of(adapter)) for adapter in sources[built_in:])},
                        employer_discovery=employer_discovery)
         if bounded:
             incomplete = [name for name, item in coverage.items()
