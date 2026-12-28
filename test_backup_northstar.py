@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 import backup_northstar as bk
+import discovery_recovery
 
 
 def sha(data):
@@ -132,6 +133,36 @@ class BackupTests(unittest.TestCase):
         with closing(sqlite3.connect(target / "northstar.sqlite3")) as restored:
             self.assertEqual(restored.execute("SELECT key FROM applications ORDER BY key").fetchall(),
                              [("req-1",), ("req-2",)])
+
+    def test_checkpoint_migration_and_backup_restore_preserve_history_and_recovery(self):
+        database = self.app / "northstar.sqlite3"
+        jobs = [{"url": "https://example.test/1", "description": "Synthetic saved evidence"}]
+        coverage = {"Example": {"status": "searched", "matches": 1}}
+        discovery_recovery.start(database, "old-plan")
+        discovery_recovery.save(database, "old-plan", 0, "0", jobs, coverage)
+        archive_id, _ = discovery_recovery.start(database, "current-plan")
+        discovery_recovery.save(database, "current-plan", 1, "complete", jobs, coverage)
+
+        archive = self.make()["archive"]
+        self.assertEqual(bk.verify(archive)["databases"], 1)
+        target = self.base / "restored"
+        bk.restore(archive, target)
+        restored_database = target / "northstar.sqlite3"
+        self.assertEqual(discovery_recovery.parts(restored_database, "current-plan", 1),
+                         [("complete", jobs, coverage)])
+        with closing(discovery_recovery.connection(restored_database)) as restored:
+            self.assertEqual([row[0] for row in restored.execute("SELECT key FROM applications ORDER BY key")],
+                             ["req-1", "req-2"])
+            self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual([row[0] for row in restored.execute(
+                "SELECT version FROM schema_migrations WHERE component='discovery_checkpoint'")], [1])
+            archived = restored.execute(
+                "SELECT fingerprint, jobs, coverage FROM discovery_checkpoint_archive "
+                "JOIN discovery_checkpoint_archived_parts ON archive_id=id WHERE id=?", (archive_id,)).fetchone()
+            self.assertEqual((archived["fingerprint"], json.loads(archived["jobs"]), json.loads(archived["coverage"])),
+                             ("old-plan", jobs, coverage))
+        discovery_recovery.finish(restored_database, "current-plan")
+        self.assertEqual(discovery_recovery.parts(database, "current-plan", 1), [("complete", jobs, coverage)])
 
     def test_verify_and_restore_round_trip_with_identical_bytes(self):
         archive = self.make()["archive"]
