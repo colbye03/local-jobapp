@@ -394,6 +394,38 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(pay["status"], "meets")
             self.assertIn("annual" if description.startswith("Annual") else "per year", pay["evidence"].lower())
 
+    def test_unverified_national_base_evidence_does_not_infer_period_or_eligibility(self):
+        evidence = "US only national base pay ranges\n$128,000—$160,000 USD"
+        result = job_validation.screen(employer_job(description=evidence))
+        pay = result["pay"]
+        self.assertEqual(pay["status"], "unverified")
+        self.assertEqual(pay["target_status"], "unknown")
+        self.assertEqual(pay["region_status"], "unknown")
+        self.assertEqual(pay["evidence"], evidence)
+        self.assertIn("verify its pay period", pay["detail"])
+        self.assertNotIn("low", pay)
+        self.assertNotIn("high", pay)
+        self.assertEqual(result["lane"], "needs_review")
+        self.assertFalse(result["exclusion"])
+
+    def test_unverified_base_evidence_requires_a_single_explicit_national_base_range(self):
+        for description in (
+            "US only national OTE pay ranges\n$128,000—$160,000 USD",
+            "US only national total compensation ranges\n$128,000—$160,000 USD",
+            "California base pay ranges\n$128,000—$160,000 USD",
+            "US only national base pay ranges\n$160,000—$128,000 USD",
+            "US only national base pay ranges\n$128,000—$160,000 CAD",
+            "US only national base pay ranges\n$128,000—$160,000 USD\n"
+            "US only national base pay ranges\n$170,000—$190,000 USD",
+        ):
+            with self.subTest(description=description):
+                pay = job_validation.screen(employer_job(description=description))["pay"]
+                self.assertEqual(pay["status"], "unverified")
+                self.assertEqual(pay["evidence"], "")
+        job = employer_job(description="US only national base pay ranges\n$128,000—$160,000 USD",
+                           employer_posting=False)
+        self.assertEqual(job_validation.screen(job)["pay"]["evidence"], "")
+
     def test_remote_needs_affirmative_texas_evidence_and_conflicts_are_not_guessed(self):
         for location in ("Remote", "United States (Remote)", "Arlington, VA"):
             self.assertEqual(job_validation.location_check(employer_job(location=location))["status"], "unclear")

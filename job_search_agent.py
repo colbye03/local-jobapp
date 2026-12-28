@@ -240,8 +240,30 @@ def default_plan():
 def location_decision(location, workplace=""):
     """"accept" what is plainly eligible, "reject" what plainly is not, and "verify" what is ambiguous."""
     text = (location or "").strip()
+    def accepted():
+        return "verify" if re.search(
+            r"\b(?:not|no|never|except|exclud(?:e|es|ed|ing)|cannot|can't|ineligible|"
+            r"prohibited|restricted|only)\b", text, re.I) else "accept"
+
+    parts = [part.strip() for part in re.split(r"[|/\r\n\u2022]+", text) if part.strip()]
+    if not parts:
+        return "verify"
+    if len(parts) <= 1:
+        dash_parts = [part.strip() for part in re.split(r"\s+[-–—]\s+", text) if part.strip()]
+        state_parts = sum(bool(TEXAS_ANY.search(part) or OTHER_STATES.search(part)
+                               or OTHER_STATE_CODES.search(part)) for part in dash_parts)
+        if state_parts >= 2:
+            parts = dash_parts
+    if len(parts) > 1:
+        decisions = [location_decision(part, workplace) for part in parts]
+        # A multi-location listing needs the complete posting checked for restrictions.
+        return "verify" if any(decision != "reject" for decision in decisions) else "reject"
+    if re.search(r"(?:^|;)\s*US-TX-[^;]+", text, re.I) or re.search(
+            r"(?:^|;)\s*(?:remote[\s,:()\-–]+(?:united states|u\.?s\.?a?\.?)|"
+            r"(?:united states|u\.?s\.?a?\.?)[\s,:()\-–]+remote)\s*[,/]", text, re.I):
+        return "verify"
     if acceptable_location(text):
-        return "accept"
+        return accepted()
     parts = [part for part in re.split(r";", text) if part.strip()]
     if any(DFW.search(part) and not (OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part)) for part in parts):
         return "verify"
@@ -260,7 +282,7 @@ def location_decision(location, workplace=""):
         return bool(GENERIC_LOCATION.search(part))
 
     if any(ambiguous(part) for part in parts):
-        return "accept" if workplace == "remote" else "verify"
+        return accepted() if workplace == "remote" else "verify"
     if workplace == "remote" and not any(
             OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part) or NON_US.search(part)
             or REGIONAL_EXCLUDED.search(part) for part in parts):

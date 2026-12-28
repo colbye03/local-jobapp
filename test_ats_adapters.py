@@ -10,6 +10,7 @@ import ats_adapters
 import ats_common
 import ats_icims
 import ats_workday
+import candidate_profile
 import candidate_search_plan
 import employer_registry
 import job_search_agent
@@ -152,6 +153,27 @@ SALARY = {"compensationTierSummary": "$200K - $240K", "summaryComponents": [
 
 
 class GreenhouseTests(unittest.TestCase):
+    def test_pipe_separated_remote_location_reaches_screening(self):
+        location = "US-Remote | US-VA-Arlington | US-CA-Sacramento | US-TX-Austin"
+        net = Net([("greenhouse", {"jobs": [greenhouse_job(1, location=location)]})])
+        adapter, clock = build("greenhouse", net)
+        jobs, coverage, _ = run(adapter, net, clock)
+        self.assertEqual((len(jobs), coverage["filtered_location"]), (1, 0))
+        self.assertTrue(jobs[0]["location_review"])
+        self.assertNotEqual(job_validation.location_check(jobs[0])["eligibility"], "verified_eligible")
+
+    def test_remote_and_structured_location_alternatives_reach_screening(self):
+        locations = ("US-VA-Arlington | US-TX-Austin", "Remote - US / San Francisco, CA",
+                     "Remote - US, New York, NY")
+        for location in locations:
+            with self.subTest(location=location):
+                net = Net([("greenhouse", {"jobs": [greenhouse_job(1, location=location)]})])
+                adapter, clock = build("greenhouse", net)
+                jobs, coverage, _ = run(adapter, net, clock)
+                self.assertEqual((len(jobs), coverage["filtered_location"]), (1, 0))
+                self.assertTrue(jobs[0]["location_review"])
+                self.assertNotEqual(job_validation.location_check(jobs[0])["eligibility"], "verified_eligible")
+
     def test_posting_carries_registry_identity_pay_and_contract_fields(self):
         pay = [{"min_cents": 18000000, "max_cents": 24000000, "currency_type": "USD", "title": "US range", "blurb": ""}]
         net = Net([("greenhouse", {"jobs": [greenhouse_job(101, pay_input_ranges=pay),
@@ -185,6 +207,24 @@ class GreenhouseTests(unittest.TestCase):
         adapter, clock = build("greenhouse", net)
         job = run(adapter, net, clock)[0][0]
         self.assertNotEqual(job_validation.base_pay_check(job, {}).get("status"), "meets")
+
+    def test_national_base_evidence_with_no_period_is_visible_but_unverified(self):
+        body = ("&lt;div&gt;US only national base pay ranges&lt;/div&gt;"
+                "&lt;div&gt;$128,000&amp;mdash;$160,000 USD&lt;/div&gt;")
+        pay = [{"min_cents": 12800000, "max_cents": 16000000, "currency_type": "USD",
+                "title": "US only national base pay ranges", "blurb": ""}]
+        net = Net([("greenhouse", {"jobs": [greenhouse_job(1, content=body, pay_input_ranges=pay)]})])
+        adapter, clock = build("greenhouse", net)
+        job = run(adapter, net, clock)[0][0]
+        result = job_validation.screen(job, profile=candidate_profile.defaults())
+        self.assertEqual(result["pay"]["status"], "unverified")
+        self.assertEqual(result["pay"]["target_status"], "unknown")
+        self.assertEqual(result["pay"]["region_status"], "unknown")
+        self.assertNotIn("low", result["pay"])
+        self.assertNotIn("high", result["pay"])
+        self.assertIn("$128,000", result["pay"]["evidence"])
+        self.assertIn("verify its pay period", result["pay"]["detail"])
+        self.assertEqual(result["lane"], "needs_review")
 
     def test_a_missing_board_is_reported_as_missing_not_empty(self):
         for answer in (http_error(404), {"message": "not a board"}):

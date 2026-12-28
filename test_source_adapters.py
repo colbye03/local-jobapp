@@ -10,6 +10,7 @@ import applied_jobs
 import ashby_jobs
 import job_recheck
 import job_search_agent
+import job_validation
 import microsoft_jobs
 import source_adapters
 
@@ -77,6 +78,67 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(decide(rejected), "reject", rejected)
         for ambiguous in ("United States", "Distributed", "Central - United States", "Remote - Americas"):
             self.assertEqual(decide(ambiguous), "verify", ambiguous)
+
+    def test_pipe_separated_locations_are_retained_for_full_screening(self):
+        decide = job_search_agent.location_decision
+        for location in (
+            "US-Remote | US-VA-Arlington | US-CA-Sacramento | US-TX-Austin",
+            "US-VA-Arlington | US-TX-Austin",
+            "US-VA-Arlington; US-TX-Austin",
+            "Remote - US / San Francisco, CA",
+            "Remote - US, New York, NY",
+            "Remote - California; Remote - US, New York, NY",
+            "United States Remote / New York, NY",
+            "Dallas, TX / Seattle, WA",
+            "Dallas, TX/Seattle, WA",
+            "Dallas/Fort Worth, TX",
+            "Chicago, IL — Dallas, TX",
+            "Chicago, IL - Dallas, TX",
+            "Seattle, WA • Fort Worth, TX",
+            "Boston, MA\nDallas, TX",
+            "Remote - California | Dallas, TX",
+            "Remote - Texas | Excluding Texas",
+            "Remote - Texas | No need to live in California",
+            "Remote - Texas | Optional travel to Boston",
+        ):
+            with self.subTest(location=location):
+                self.assertEqual(decide(location), "verify")
+        for location in ("Remote - California | Remote - New York", "London | Berlin",
+                         "Los Angeles, CA / Seattle, WA", "Chicago, IL — Seattle, WA"):
+            with self.subTest(location=location):
+                self.assertEqual(decide(location), "reject")
+
+    def test_pipe_locations_do_not_override_full_posting_restrictions(self):
+        for description in ("Applicants must not live in Texas.",
+                            "Remote work is only available to California residents."):
+            job = {"location": "Remote - Texas | Remote - California",
+                   "description": description, "employer_posting": True}
+            with self.subTest(description=description):
+                self.assertEqual(job_search_agent.location_decision(job["location"]), "verify")
+                self.assertNotEqual(job_validation.location_check(job)["eligibility"], "verified_eligible")
+        for location in ("Remote - United States | Excluding Texas",
+                         "Remote - Texas | Not eligible in Texas",
+                         "Remote - US, excluding Texas",
+                         "Remote - US / excluding Texas",
+                         "Dallas, TX / excluding Texas",
+                         "Dallas, TX — excluding Texas",
+                         "Dallas, TX\nnot eligible in Texas"):
+            with self.subTest(location=location):
+                job = {"location": location, "description": "", "employer_posting": True}
+                self.assertEqual(job_search_agent.location_decision(location), "verify")
+                self.assertNotEqual(job_validation.location_check(job)["eligibility"], "verified_eligible")
+        for location in ("Remote - Texas | No need to live in California",
+                         "Remote - Texas | Optional travel to Boston"):
+            with self.subTest(location=location):
+                job = {"location": location, "description": "", "employer_posting": True}
+                self.assertEqual(job_validation.location_check(job)["eligibility"], "verified_eligible")
+
+    def test_explicit_restrictions_are_never_unconditionally_accepted(self):
+        for location in ("Dallas, TX (excluding Texas)",
+                         "Dallas, TX; excluding Texas",
+                         "Remote - Texas, except Texas"):
+            with self.subTest(location=location):
+                self.assertEqual(job_search_agent.location_decision(location, "remote"), "verify")
 
 
 class AdapterContractTests(unittest.TestCase):

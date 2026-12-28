@@ -60,6 +60,12 @@ unusual title with strong description evidence is retained and evaluated.
 
 Each rejection is counted under one of these reasons in the source's coverage entry (`rejected{reason: n}`):
 
+Pipe-, slash-, bullet- and newline-separated location alternatives are checked individually at the source gate;
+spaced dashes are also treated as separators when at least two parts name states. If any alternative is not rejected,
+the whole posting is retained for verification, rather than treating an alternative as proof of eligibility.
+Structured `US-TX-...` location entries and a U.S.-remote headline followed by a comma alternative are also
+retained for verification. Qualification still checks the complete employer location and description for restrictions.
+
 | Reason | Meaning |
 |---|---|
 | `non-target title` | The title is clearly outside the candidate's field and the description gave no strong evidence |
@@ -121,6 +127,9 @@ Among equally fitting postings in a lane:
   ranges that only reach those levels, then lower or unknown pay. Then by the higher end of the range, then title.
 * Unknown pay is **retained** in the `needs_review` lane and marked for review. It is never dropped. Pay below
   $170K is excluded.
+* A single U.S. national base-pay range with no verified period can be shown as employer evidence, but remains
+  unverified: the user must confirm its pay period and applicability. It does not set an annual range, pay
+  threshold, or recommendation.
 * Previously applied postings are detected through the existing application ledger and counted in the metrics.
 
 ## Metrics (`discovery_metrics.py`)

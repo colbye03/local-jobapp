@@ -9,7 +9,7 @@ import re
 import candidate_profile
 
 # Bump when screening evidence semantics change so saved validations are recomputed, not reused.
-RULES_VERSION = "validation-1.11"
+RULES_VERSION = "validation-1.12"
 MIN_BASE = 170_000
 TARGET_BASE = 190_000
 PRIORITY_BASE = 200_000
@@ -101,6 +101,14 @@ BASE = re.compile(
 )
 ANNUAL_BASE_PREFIX = re.compile(r"\b(?:annual|annualized|yearly)\s*$", re.I)
 ANNUAL_BASE_SUFFIX = re.compile(r"^\s*(?:(?:per\s+(?:year|annum))|annually|yearly|a\s+year|/\s*year)\b", re.I)
+UNVERIFIED_US_BASE_HEADING = re.compile(
+    r"(?:US|U\.S\.?|United States)[ \t]+(?:only[ \t]+)?national[ \t]+base[ \t]+"
+    r"(?:pay|salary|compensation)[ \t]+ranges?[ \t]*:?", re.I,
+)
+UNVERIFIED_US_BASE_RANGE = re.compile(
+    rf"(?P<d1>\$)?[ \t]*(?P<low>{MONEY})[ \t]*(?:-|–|—|to)[ \t]*"
+    rf"(?P<d2>\$)?[ \t]*(?P<high>{MONEY})[ \t]*USD", re.I,
+)
 AWS_CITY_PAY = re.compile(
     rf"\bUSA,\s*TX,\s*(?P<city>{DFW_CITY}|virtual(?: location)?|remote)\s*[-–—]\s*"
     rf"{RANGE}\s*USD\s+annually\b", re.I,
@@ -1218,6 +1226,18 @@ def _metro_cities(profile, home_state):
     return list(dict.fromkeys(cities))
 
 
+def _unverified_us_base_evidence(description):
+    lines = description.splitlines()
+    evidence = []
+    for heading, line in zip(lines, lines[1:]):
+        if not UNVERIFIED_US_BASE_HEADING.fullmatch(heading.strip()):
+            continue
+        match = UNVERIFIED_US_BASE_RANGE.fullmatch(line.strip())
+        if match and whole_dollars(match["low"]) <= whole_dollars(match["high"]):
+            evidence.append(heading + "\n" + line)
+    return evidence[0] if len(evidence) == 1 else ""
+
+
 def base_pay_check(job, location, profile=None):
     description = job.get("description", "")
     profile = _profile(profile)
@@ -1285,6 +1305,12 @@ def base_pay_check(job, location, profile=None):
         pay["region_status"] = "other_region_only" if nonmatching_regions else "unknown"
         if nonmatching_regions:
             pay["region_evidence"] = [evidence for _, evidence in nonmatching_regions]
+        if not ranges and not nonmatching_regions and home_state and job.get("employer_posting"):
+            observed = _unverified_us_base_evidence(description)
+            if observed:
+                pay["evidence"] = observed
+                pay["detail"] = ("Employer lists a base-pay range; verify its pay period and applicability to "
+                                 "your location before comparing it with your annual target.")
     if "region_status" not in pay:
         pay["region_status"] = "candidate_region" if matches else "unknown"
     pay["other_components"] = {

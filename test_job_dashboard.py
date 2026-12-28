@@ -15,6 +15,7 @@ import zipfile
 import dashboard_auth
 import job_dashboard
 import job_product
+import job_validation
 from test_job_product import job
 from test_job_validation import employer_job
 
@@ -46,6 +47,17 @@ class DashboardTests(unittest.TestCase):
     def test_rejects_untrusted_posting_links(self):
         self.assertEqual(job_dashboard.safe_url("javascript:alert(1)"), "")
         self.assertEqual(job_dashboard.safe_url("https://example.test/\x00bad"), "")
+
+    def test_unverified_base_range_is_shown_without_claiming_an_annual_period(self):
+        evidence = "US only national base pay ranges\n$128,000—$160,000 USD"
+        result = job_validation.screen(employer_job(description=evidence))
+        job = {"validation": result, "salary_status": result["pay"]["detail"]}
+        body = job_dashboard.render_screening(job)
+        self.assertIn("verify its pay period", body)
+        self.assertIn("$128,000", body)
+        self.assertIn("$160,000", body)
+        self.assertIn("<strong>Base pay</strong>", body)
+        self.assertNotIn("<strong>Annual base pay</strong>", body)
 
     def test_brief_pairs_requirements_with_saved_excerpts_without_claiming_fit(self):
         posting = employer_job(description="Minimum Qualifications\n"

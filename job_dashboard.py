@@ -124,7 +124,7 @@ def render_screening(job):
     return f"""
 <div class="evidence-grid"><div><strong>Work location</strong><p>{escape(place['detail'])}</p>
 <small>{escape(place['evidence'])}</small></div>
-<div><strong>Annual base pay</strong><p>{escape(job['salary_status'])}</p><small>{escape(pay['evidence'])}</small></div></div>
+<div><strong>Base pay</strong><p>{escape(job['salary_status'])}</p><small>{escape(pay['evidence'])}</small></div></div>
 <p class="muted">Employer posting: {escape(result['posting'])} · {escape(local_time(job.get('screened_at')))}</p>
 {f'<p class="exclusion"><strong>Excluded:</strong> {escape(result["exclusion"])}</p>' if result["exclusion"] else ''}
 {f'<p><strong>Your correction:</strong> {escape(review.get("note"))}</p>' if review.get("note") else ''}
