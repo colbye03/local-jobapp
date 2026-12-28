@@ -317,8 +317,10 @@ python -m unittest test_mobile_integration                              # result
 python check_northstar_mobile.py out/                                   # screenshots of every view at every size
 ```
 
-The browser tests need `pip install playwright` and an installed Edge or Chrome; they are skipped otherwise, so CI
-without a browser still passes. All of them use synthetic data and a throwaway loopback server.
+Local browser tests need Playwright and an available Chromium-family browser; they skip when developer tooling is
+absent. The official Ubuntu CI installs pinned Playwright 1.66.0 and Chromium and requires a real headless launch
+before the full suite, so missing browser tooling fails CI instead of silently skipping coverage. All browser tests
+use synthetic data and a throwaway loopback server.
 The profile editor loads from `/api/profile` after hash navigation. Browser layout checks wait for the visible
 `.profile-form`, not just the visible section or selected tab; a held-response regression verifies this readiness
 boundary without relaxing the nonempty-field or 16 px font assertions.

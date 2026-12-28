@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, northstar-phase2-integration, northstar-phase2-integration-noreply]
+    branches: [main, northstar-phase2-integration]
   pull_request:
   workflow_dispatch:
 
