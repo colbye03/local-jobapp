@@ -878,8 +878,9 @@ def _score_role(ctx, style):
 
 
 _LEVELS = (
-    ("management", re.compile(r"\b(?:director|head of|vice president|vp|(?:engineering|data|architecture|"
-                              r"software|platform|delivery|practice|development|analytics) manager|manager of)\b", re.I)),
+    ("management", re.compile(r"\b(?:director|head of|vice president|[rsae]?vp|mgr|(?:engineering|data|architecture|"
+                              r"software|platform|delivery|practice|development|analytics) manager|manager of)\b|"
+                              r"^\W*(?:(?:senior|sr\.?|regional|area|group)\s+)*manager\b", re.I)),
     ("principal", re.compile(r"\b(?:principal|distinguished|fellow)\b", re.I)),
     ("staff", re.compile(r"\bstaff\b", re.I)),
     ("lead", re.compile(r"\b(?:lead|leader)\b", re.I)),
@@ -893,7 +894,7 @@ _LEVELS = (
 # Job functions outside the target families. An architect, engineer or similar head noun keeps a title in scope.
 _OTHER_FUNCTION = re.compile(
     r"\b(?:(?:product|program(?:me)?|project|portfolio|release|delivery)\s+(?:manage(?:r|ment)|coordinator|lead)|"
-    r"product\s+owner|scrum\s+master|account\s+(?:executive|manager|director)|"
+    r"product\s+owner|scrum\s+master|account\s+(?:executive|director)|(?<!technical )account\s+manager|"
     r"(?:sales|business\s+development)\s+(?:representative|development\s+representative|rep|manager|director)|"
     r"recruit(?:er|ing|ment)|talent\s+(?:acquisition|partner)|sourcer|marketing|communications|"
     r"customer\s+success\s+manager|(?:ux|ui|product|graphic|visual|interaction)\s+design(?:er)?|"

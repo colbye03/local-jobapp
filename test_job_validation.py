@@ -110,10 +110,10 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(result["requirements"]["required_count"], 2)
         self.assertIn("travel up to 25%", result["requirements"]["travel"])
         self.assertFalse(result["requirements"]["travel_flag"])
-        self.assertEqual(result["location"]["eligibility"], "eligibility_unknown")
+        self.assertEqual(result["location"]["eligibility"], "verified_ineligible")
         self.assertEqual(result["pay"]["status"], "unverified")
         self.assertEqual(result["pay"]["other_components"], {})
-        self.assertEqual(result["lane"], "needs_review")
+        self.assertEqual(result["lane"], "excluded")
         formal = job_validation.qualification_check(employer_job(description=
             "Required Qualifications\n" + scripting + "\nYou may also have:\n"
             "A MongoDB Certification\nA Cloud Provider Certification"))
@@ -1150,6 +1150,22 @@ class GeographicRestrictionTests(unittest.TestCase):
 
 
 class ActualRequirementTests(unittest.TestCase):
+    def test_non_us_listings_are_excluded_but_shared_us_listings_are_not(self):
+        def eligibility(title, location):
+            return job_validation.location_check(employer_job(title=title, location=location))["eligibility"]
+
+        for title, location in (("Partner Solutions Architect", "Kuala Lumpur"),
+                                ("Solutions Engineer", "Poland, Remote; Romania, Remote"),
+                                ("Senior Customer Engineer - Nova Scotia", "Distributed")):
+            with self.subTest(location=location, title=title):
+                self.assertEqual(eligibility(title, location), "verified_ineligible")
+        for title, location in (("Solutions Engineer", "Lisbon; Remote (United States)"),
+                                ("Solutions Engineer - LatAm", "Miami, FL"),
+                                ("Solutions Engineer", "Remote, AMER"),
+                                ("Solutions Engineer", "Paris, Texas")):
+            with self.subTest(location=location, title=title):
+                self.assertNotEqual(eligibility(title, location), "verified_ineligible")
+
     def location(self, statement):
         description = employer_job()["description"] + "\n" + statement
         return job_validation.location_check(employer_job(location="Remote - Texas", description=description))
@@ -1160,9 +1176,13 @@ class ActualRequirementTests(unittest.TestCase):
             with self.subTest(statement):
                 self.assertEqual(self.location(statement)["eligibility"], "conflicting_evidence")
         for statement in ("You are welcome to drop into our Austin office whenever you like.",
-                          "Our clients must be on-site in Ohio during audits."):
+                          "Our clients must be on-site in Ohio during audits.",
+                          "You won't need to be in our Denver office three days a week.",
+                          "There is no requirement to relocate to Seattle."):
             with self.subTest(statement):
                 self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
+        both = "You don't need to relocate, but you must be in our Denver office three days a week."
+        self.assertEqual(self.location(both)["eligibility"], "conflicting_evidence")
 
     def test_only_base_pay_that_reaches_the_target_counts(self):
         def screened(statement):

@@ -53,14 +53,20 @@ _MOVE = re.compile(
     r"\b(?:must|required\s+to|expected\s+to|needs?\s+to|will\s+(?:need|be\s+(?:required|expected))\s+to)\s+"
     r"(?:be\s+(?:willing|able)\s+to\s+)?move\s+(?:(?:your\s+)?(?:home|residence)\s+)?to\s+", re.I)
 _RELOCATION_WAIVED = re.compile(
-    r"\bno\s+relocation\b|\brelocation\b[^.;\n]{0,30}?\b(?:is\s+)?not\s+(?:required|necessary|mandatory|expected)\b|"
+    r"\bno\s+relocation\b(?!\s+(?:assistance|package|support|stipend|reimbursement|benefits?|help|budget))|"
+    r"\brelocation\b[^.;\n]{0,30}?\b(?:is\s+)?not\s+(?:required|necessary|mandatory|expected)\b|"
     r"\bif\s+you\s+(?:wish|want|choose|prefer)\b|\bopen\s+to\s+relocat|\brelocation\b[^.;\n]{0,30}\ba\s+plus\b", re.I)
+_NEGATED = re.compile(
+    r"(?:\b(?:do|does|will|would|should|is|are)\s+not|n['’]t|\bnever)\s+"
+    r"(?:(?:need|have|be\s+(?:required|expected|asked))\s+to\b|(?:be\s+)?(?:required|expected)\b)|"
+    r"\bno\s+(?:need|requirement|obligation)\s+to\b", re.I)
 _OFFICE_NAME = re.compile(
     r"\b(?:our|the|a|an|your)\s+(?P<place>(?:[A-Z][\w.'’-]*[\s,]+){1,4}?)(?:office|headquarters|HQ|hub|campus|facility)\b|"
     r"\b(?:office|headquarters|HQ|hub|campus|relocat\w+)\s+(?:located\s+)?(?:in|to|near)\s+(?P<after>[A-Z][\w.'’-]*)")
 _GENERIC_NAMES = frozenset({"our", "the", "a", "an", "corporate", "main", "local", "home", "company", "new", "global",
                             "central", "your", "this", "nearest", "regional", "client", "customer", "partner"})
-_CLAUSES = re.compile(r"[\r\n]+|(?<=[.!?])(?<!U\.S\.)\s+(?=[A-Z])|;\s*|\s+[\u2022\u00b7|]\s+")
+_CLAUSES = re.compile(r"[\r\n]+|(?<=[.!?])(?<!U\.S\.)\s+(?=[A-Z])|;\s*|\s+[\u2022\u00b7|]\s+|"
+                      r",\s+(?=(?i:but|however|although)\b)")
 
 
 def outside_attendance(description, home_metro, named_places, remote, other_party):
@@ -88,7 +94,7 @@ def outside_attendance(description, home_metro, named_places, remote, other_part
                 continue
         else:
             required = cue
-        if other_party(clause[:cue.start()]) or home_metro.search(clause):
+        if other_party(clause[:cue.start()]) or home_metro.search(clause) or _NEGATED.search(clause[:cue.end()]):
             continue
         places = [name for _, _, _, name in named_places(clause)]
         places += [value for match in _OFFICE_NAME.finditer(clause)

@@ -1195,6 +1195,21 @@ def location_check(job, profile=None):
                       "considering it."}
 
 
+_US_KINDS = frozenset({"state", "us", "us_region", "us_city", "us_subregion", "district"})
+
+
+def _outside_us(title, location):
+    """The location (or, for a placeless "Remote"/"Distributed" listing, title) text naming only non-U.S. places."""
+    kinds = {item[2] for item in _place_mentions(location)}
+    if kinds:
+        return "" if kinds & _US_KINDS else location
+    for segment in re.split(r"\s[-–—]\s|[(,|]", str(title or ""))[1:]:
+        found = {item[2] for item in _place_mentions(segment)}
+        if found and not found & _US_KINDS:
+            return f"{title}; location: {location or 'not stated'}"
+    return ""
+
+
 def _stated_location_check(job, profile):
     description = job.get("description", "")
     location = re.sub(r"\s*\(Texas eligibility requires verification\)", "", job.get("location", ""), flags=re.I)
@@ -1206,6 +1221,13 @@ def _stated_location_check(job, profile):
         return {"status": "unclear", "eligibility": "eligibility_unknown", "evidence": "",
                 "detail": "Candidate home state is not a recognized U.S. state."}
     location_text = f"{location}\n{description}"
+    if abroad := _outside_us(job.get("title", ""), location):
+        if NATIONWIDE_REMOTE.search(description) or _remote_for_state(description, home_state):
+            return {"status": "unclear", "eligibility": "conflicting_evidence", "arrangement": "unspecified",
+                    "evidence": abroad, "detail": "The listed location is outside the United States but the "
+                                                  "description mentions U.S. remote work; verify eligibility."}
+        return {"status": "excluded", "eligibility": "verified_ineligible", "evidence": abroad,
+                "detail": "Posting is located outside the United States."}
     geo_location, geo_description = geographic_restrictions(location), geographic_restrictions(description)
     explicit_exclusion = (_state_exclusion(location_text, home_state)
                           or _geo_exclusion(geo_location + geo_description, home_state))
