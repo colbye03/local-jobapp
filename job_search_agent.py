@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -27,6 +28,14 @@ import source_adapters
 
 LOGGER = logging.getLogger("northstar.discovery")
 VALIDATION_BOARD_LIMIT = 25  # employer boards read only to validate an aggregator copy, per run
+PROGRESS_PREFIX = "northstar-progress "
+PROGRESS_PHASES = frozenset({"scan", "screening", "model_review", "save", "finalize", "deduplicate",
+                             "validate", "employer_discovery", "annotation"})
+PROGRESS_CATEGORIES = frozenset({"AmazonJobs", "SnowflakeJobs", "AppleJobs", "GreenhouseAdapter", "LegacyAdapter",
+                                 "AshbyAdapter", "RemotiveAdapter", "MicrosoftAdapter", "AtsAdapter",
+                                 "IcimsAdapter", "GreenhouseBoardAdapter", "LeverBoardAdapter",
+                                 "AshbyBoardAdapter", "SmartRecruitersAdapter", "WorkdayAdapter",
+                                 "PlatformFeedAdapter", "OtherAdapter"})
 
 ROOT = Path(__file__).resolve().parent
 BOARDS = (
@@ -672,6 +681,10 @@ def validate_jobs(jobs, entries, context, scanned):
     return result, {"available": True, "checked": len(pending), **dict(stats or {})}
 
 
+def progress(event):
+    print(PROGRESS_PREFIX + f"{int(time.time())} {event}", file=sys.stderr, flush=True)
+
+
 def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
     """Discover postings from every source.
 
@@ -688,21 +701,32 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
     sources += registry_sources(sources, entries)
     jobs = []
     coverage = {}
-    for adapter in sources:
+    for index, adapter in enumerate(sources, 1):
         if remotive_deferred and adapter.name == "Remotive":
             coverage["Remotive"] = {"status": "deferred", "matches": 0, "issues": [remotive_deferred],
                                     "source_type": source_adapters.AGGREGATOR}
             continue
+        category = {"Amazon Jobs: AWS": "AmazonJobs", "Snowflake careers": "SnowflakeJobs",
+                    "Apple careers": "AppleJobs"}.get(adapter.name, type(adapter).__name__)
+        if category not in PROGRESS_CATEGORIES:
+            category = "OtherAdapter"
+        marker = f"source:{index}/{len(sources)}:{category}"
+        progress(marker + ":start")
         found, source_coverage = run_source(adapter, context)
+        progress(marker + ":done")
         jobs.extend(found)
         coverage.update(source_coverage)
     for source, reason in NOT_CONNECTED.items():
         coverage[source] = {"status": "not connected", "matches": 0, "reason": reason,
                             "source_type": source_adapters.EMAIL_ALERT
                             if source in {"LinkedIn direct", "Indeed direct"} else source_adapters.DIRECT_EMPLOYER}
+    progress("phase:deduplicate")
     unique, duplicates = deduplicate(jobs)
+    progress("phase:validate")
     validated, validation = validate_jobs([job for job in unique if job.get("url")], entries, context, jobs)
+    progress("phase:employer_discovery")
     employer_discovery = discover_employers(validated) if details is not None else {"available": False}
+    progress("phase:annotation")
     results = []
     for job in validated:
         annotate_job(job, paragraphs)

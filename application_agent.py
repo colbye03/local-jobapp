@@ -35,6 +35,7 @@ import candidate_profile
 import greenhouse_questions
 import northstar_db
 import resume_engine
+import job_fit
 import job_validation
 
 MODES = ("manual", "assisted", "autonomous")
@@ -505,19 +506,34 @@ def eligibility(job, profile, *, at=None):
     validation = job.get("validation") or {}
     location, pay = validation.get("location", {}), validation.get("pay", {})
     fit = job.get("fit") or {}
+    # A saved screening or fit is accepted only from the current rules and engine, and the text-derived gates are
+    # recomputed from the posting itself, so a cached positive cannot survive a rule change or an edited posting.
+    try:
+        profile = candidate_profile.validate(profile)
+        current = job_validation.screen(job, job.get("user_review"), profile)
+    except (candidate_profile.ProfileError, KeyError, TypeError, ValueError):
+        return ["The candidate profile is invalid; correct it before applying."]
+    if validation.get("rules_version") != job_validation.RULES_VERSION \
+            or fit.get("engine_version") != job_fit.ENGINE_VERSION:
+        blockers.append("The saved screening or fit predates the current rules; screen and score the posting again.")
     if not safe_url(job.get("url")) or not job.get("employer_posting"):
         blockers.append("An authorized employer posting is required.")
     if validation.get("posting") != "listed":
         blockers.append("The active employer screening does not verify an open posting.")
-    if location.get("status") != "verified":
+    if location.get("status") != "verified" or current["location"].get("status") != "verified":
         blockers.append("Geographic eligibility is unresolved.")
-    if pay.get("status") not in ("meets", "overlaps") or type(pay.get("low")) not in (int, float) \
-            or not math.isfinite(pay["low"]) or pay["low"] < profile["compensation"]["minimum_base"]:
+    minimum = profile["compensation"]["minimum_base"]
+
+    def pay_unmet(result):
+        return result.get("status") not in ("meets", "overlaps") or type(result.get("low")) not in (int, float) \
+            or not math.isfinite(result["low"]) or result["low"] < minimum
+    if pay_unmet(pay) or pay_unmet(current["pay"]):
         blockers.append("Verified compensation does not meet the minimum base requirement.")
     if job.get("application_status") != "user_not_applied":
         blockers.append("Application history must be explicitly verified as not applied.")
     if fit.get("exclusions") or fit.get("blockers") or fit.get("recommendation") in (
-            "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION") or validation.get("lane") == "excluded":
+            "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION") or "excluded" in (
+            validation.get("lane"), current["lane"]) or current["requirements"]["clearance_prerequisites"]:
         blockers.append("Qualification blockers require resolution; fit score cannot override them.")
     posting = job.get("application_posting") or {}
     try:

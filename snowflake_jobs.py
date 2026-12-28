@@ -6,6 +6,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
@@ -135,6 +136,15 @@ def read_posting(url, fetch_url=fetch):
     return parser.jobs[0]
 
 
+def capped_batch(urls, day):
+    """Rotate a stable capped sitemap batch daily; this does not establish complete coverage."""
+    if len(urls) <= MAX_JOBS:
+        return urls
+    ordered = sorted(urls)
+    start = (day.toordinal() * MAX_JOBS) % len(ordered)
+    return (ordered[start:] + ordered[:start])[:MAX_JOBS]
+
+
 def search(role_pattern, plain, fetch_url=fetch, delay=0.1):
     issues = []
     try:
@@ -153,9 +163,10 @@ def search(role_pattern, plain, fetch_url=fetch, delay=0.1):
         if role_pattern.search(title):
             urls.append(node.text)
     if len(urls) > MAX_JOBS:
-        issues.append(f"Relevant sitemap URLs capped at {MAX_JOBS} of {len(urls)}.")
+        issues.append(f"Relevant sitemap URLs capped at {MAX_JOBS} of {len(urls)}; the batch rotates daily.")
+    batch = capped_batch(urls, datetime.now(timezone.utc).date())
     found = []
-    for url in urls[:MAX_JOBS]:
+    for url in batch:
         try:
             if delay:
                 time.sleep(delay)
@@ -170,7 +181,7 @@ def search(role_pattern, plain, fetch_url=fetch, delay=0.1):
         "status": "partial" if issues else "searched",
         "matches": len(found),
         "relevant_urls": len(urls),
-        "pages_checked": min(len(urls), MAX_JOBS),
+        "pages_checked": len(batch),
         "issues": issues,
         "notice": "Public career sitemap, filtered by title; remote eligibility is not verified.",
     }

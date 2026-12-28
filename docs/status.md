@@ -2,6 +2,52 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
+**Historical development validation: geographic-restriction correction (validation-1.10 / fit-1.10, staging only).** An
+independent review showed that explicit role restrictions in the description ("only available to residents of Florida",
+"unable to hire candidates in Texas", "a remote role based in Germany", "Remote within Germany only") still produced an
+APPLY recommendation under a Texas-remote headline. `job_validation.location_check` now reads geographic restrictions
+with one structural analyzer instead of fixed phrase tables: place mentions (states and abbreviations, U.S. regions and
+cities, countries, regions, major foreign cities and demonyms before a person noun) are grouped and judged by whether a
+cue that is bound to the role or candidate governs them (residency, "only", hiring refusal, based-in, work
+authorization, payroll or entity limits, on-site or relocation duty). Customers, partners, products, benefits,
+offices, headquarters, travel, pay-zone and salary-scope notes, soft "ideally" preferences and negated statements ("you do
+not need to be based in Ireland") are not restrictions, and a clause whose subject is a product or other thing is scoped
+out by the same rule for the legacy state regexes. Findings are negative evidence only and never verify eligibility. A
+restriction that leaves the candidate's home state out is a conflict (NEEDS VERIFICATION, with the restriction text kept)
+when the headline already claims Texas, a regional headline that may contain Texas, or a U.S.-remote headline; without
+such a headline it is a hard exclusion. A stated allowed list that names the home state, or the whole United States, no
+longer lets the legacy "must live in" check downgrade a Texas-remote headline. A clearly role-bound residency or
+work-location requirement whose place cannot be parsed ("must reside in <unknown province>") is reported as unresolved
+instead of silently keeping verified eligibility; that fallback and the legacy "must live in" check both honor subject
+scope (customers, subsidiaries, products) and negation. Headline-only foreign locations are unchanged.
+
+Saved results cannot carry a stale decision across this change. `screen()` now emits `rules_version` and a
+`posting_digest` of the posting evidence it was computed from; `job_fit` reuses a saved validation only with the current
+`rules_version`, the same profile and an unchanged posting digest (otherwise it recomputes the deterministic screening),
+and `application_agent.eligibility` (used by prepare, approve, draft blockers, question discovery and dispatch) requires the current screening rules and fit engine and also recomputes
+the location, pay, lane and clearance gates from the posting's own text, so a cached positive validation or fit cannot
+authorize a posting whose text was edited or that was screened under older rules; an invalid candidate profile is
+returned as an explicit blocker rather than raising. The canonical refresh path for saved
+results remains `job_product.py --rescreen-saved`, which always recomputes validation; nothing was rescreened or deployed
+during this development.
+
+Evidence, development only: the seven reported statements went from 7/7 APPLY to 7/7 NEEDS VERIFICATION under a
+Texas-remote headline and to a hard exclusion without one. Independent authors without repository access wrote five
+fictional holdout sets (about 40% restricting, 60% benign, including customer, travel, office, product, pay-zone and
+compatible-restriction snippets). Recall on the first run of each set before any rule was tuned to it was 37/50, 33/50,
+23/50, 34/50 and 33/50, with 0 false flags in 0/80, 0/70, 0/70, 0/70 and 1/70 benign items (the one false flag was a
+regional pay note and was fixed). After tuning to those misses the same sets give 49/50, 50/50, 46/50, 48/50 and 40/50 with
+0 false flags in 450 benign items, but those are regression numbers, not unseen-data accuracy. The observed first-run
+recall of 46-74% is uncalibrated evidence from fictional, synthetic sets, not an estimate for real postings. An offline replay of the 310 postings saved by the deployed run (no network,
+no production write) changed 28 postings and none of the 121 verified ones: 20 Cloudflare "Available Location(s)"
+postings became hard exclusions, and Grafana ("Located on the West Coast"), Collibra (on-site in Chantilly, Virginia),
+three OpenAI ("based in our SF or NYC office"), two Snowflake and one Databricks posting became conflicts to verify. Each
+was read and judged a real restriction. Remaining limits: indirect or anaphoric statements ("those states", the country
+of a registered entity), implied on-site duty without a place anchor, FAQ answers, licensure-driven limits, unlisted
+cities, provinces and demonyms, and time-zone or "Sun Belt" style regions are not detected; detection is keyword and
+grammar based and has no semantic understanding. The remaining restriction misses are kept in
+`test_geographic_restrictions.py` as documented limitations.
+
 **Historical development validation: qualification-section boundary follow-up (fit-1.6).** Compensation-and-benefits and
 explicit recruitment-fraud/company-footer headings now end a qualification section. A later explicit
 qualification heading can start another section, preserving mandatory legal or security requirements

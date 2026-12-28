@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 import candidate_profile
@@ -1158,6 +1159,66 @@ class RecommendationThresholdTests(unittest.TestCase):
         self.assertFalse(any("preferred-employer" in " ".join(result["why"]) for result in results))
         plain = profile_with(companies={"preferred": []})
         self.assertEqual(evaluate(profile=plain)["total"], evaluate()["total"])
+
+
+class GeographicRestrictionDecisionTests(unittest.TestCase):
+    STATEMENTS = (
+        "This role is only available to residents of Florida.",
+        "This role is only open to candidates residing in Florida.",
+        "Applicants must be residents of Florida.",
+        "We are unable to hire candidates in Texas.",
+        "We cannot consider applications from Texas residents.",
+        "This is a remote role based in Germany.",
+        "Remote within Germany only.",
+        "Work location must be within Ireland.",
+    )
+
+    def job(self, statement="", location="Remote - Texas"):
+        return make_job(location=location, description=description(extra=statement))
+
+    def test_an_explicit_geographic_restriction_never_becomes_an_apply_recommendation(self):
+        self.assertEqual(evaluate(self.job())["recommendation"], "APPLY")
+        for statement in self.STATEMENTS:
+            with self.subTest(statement):
+                result = evaluate(self.job(statement))
+                self.assertNotEqual(result["recommendation"], "APPLY")
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+                self.assertIn("conflicting Texas location evidence", " ".join(codes_and_text(result)))
+
+    def test_a_saved_validation_from_older_rules_cannot_carry_positive_geography_into_a_new_decision(self):
+        job = self.job("Applicants must be residents of Florida.")
+        stale = dict(make_job(location="Remote - Texas")["validation"])
+        self.assertEqual(stale["location"]["eligibility"], "verified_eligible")
+        for version in (None, "validation-1.7"):
+            with self.subTest(version=version):
+                saved = {key: value for key, value in stale.items() if key != "rules_version"}
+                if version:
+                    saved["rules_version"] = version
+                result = evaluate({**job, "validation": saved})
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        current = make_job(location="Remote - Texas")
+        with mock.patch.object(job_validation, "screen", wraps=job_validation.screen) as screen:
+            evaluate(current)
+        screen.assert_not_called()
+        self.assertEqual(current["validation"]["rules_version"], job_validation.RULES_VERSION)
+
+    def test_a_current_version_validation_cannot_outlive_an_edit_to_the_posting(self):
+        for statement in self.STATEMENTS:
+            with self.subTest(statement):
+                job = make_job(location="Remote - Texas")
+                self.assertEqual(evaluate(job)["recommendation"], "APPLY")
+                job["description"] += "\n" + statement
+                self.assertEqual(job["validation"]["location"]["eligibility"], "verified_eligible")
+                self.assertEqual(evaluate(job)["recommendation"], "NEEDS VERIFICATION")
+        unchanged = make_job(location="Remote - Texas")
+        unchanged["fit"] = {"engine_version": "ignored"}
+        with mock.patch.object(job_validation, "screen", wraps=job_validation.screen) as screen:
+            evaluate(unchanged)
+        screen.assert_not_called()
+
+
+def codes_and_text(result):
+    return [str(item) for key in ("why", "blockers", "exclusions", "cautions") for item in (result.get(key) or [])]
 
 
 if __name__ == "__main__":

@@ -465,7 +465,8 @@ class ScanTests(unittest.TestCase):
                                                    "employer_discovery": None}), \
              unittest.mock.patch.object(job_search_agent.lever_jobs, "search", return_value=([], {})), \
              unittest.mock.patch.object(job_search_agent.snowflake_jobs, "search", side_effect=quiet), \
-             unittest.mock.patch.object(job_search_agent.apple_jobs, "search", side_effect=quiet):
+             unittest.mock.patch.object(job_search_agent.apple_jobs, "search", side_effect=quiet), \
+             unittest.mock.patch.object(job_search_agent, "progress") as progress:
             jobs, coverage = job_search_agent.scan("Employer-only refresh; no Remotive request.", fetch)
         self.assertEqual(coverage["Remotive"]["status"], "deferred")
         self.assertEqual(coverage["Greenhouse: databricks"]["status"], "searched")
@@ -475,6 +476,11 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(coverage["LinkedIn direct"]["source_type"], "email alert")
         self.assertTrue(jobs and all(job["source_type"] == "direct employer" for job in jobs))
         self.assertEqual({job["title_match"] for job in jobs}, {"strong", "broad"})
+        markers = [call.args[0] for call in progress.call_args_list]
+        self.assertTrue(any("MicrosoftAdapter:start" in marker for marker in markers))
+        self.assertTrue(any("MicrosoftAdapter:done" in marker for marker in markers))
+        self.assertEqual(markers[-4:], ["phase:deduplicate", "phase:validate",
+                                       "phase:employer_discovery", "phase:annotation"])
 
 
 HOOKS = ("employer_registry", "ats_adapters", "job_identity", "employer_validation", "employer_discovery")

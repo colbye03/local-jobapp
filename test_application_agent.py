@@ -64,8 +64,9 @@ def posting(number=1, **overrides):
                            "Preferred Qualifications\nCloud experience.\n",
             "application_status": "user_not_applied",
             "job_families": ["Enterprise & Data Architecture"],
-            "fit": {"total": 95, "recommendation": "APPLY", "exclusions": [], "blockers": []},
-            "validation": {"posting": "listed", "lane": "shortlist",
+            "fit": {"engine_version": job_fit.ENGINE_VERSION, "total": 95, "recommendation": "APPLY",
+                    "exclusions": [], "blockers": []},
+            "validation": {"rules_version": job_validation.RULES_VERSION, "posting": "listed", "lane": "shortlist",
                            "location": {"status": "verified", "arrangement": "remote"},
                            "pay": {"status": "meets", "low": 190000, "high": 210000}},
             "application_posting": {"available": True, "checked_at": northstar_db.now(),
@@ -714,6 +715,63 @@ class ApplicationAgentRouteTests(unittest.TestCase):
         self.assertIn("clearance_unresolved", {item["code"] for item in required["fit"]["blockers"]})
         self.assertEqual(agent.eligibility(required, self.f.profile),
                          ["Qualification blockers require resolution; fit score cannot override them."])
+
+    def test_direct_library_calls_do_not_trust_a_cached_positive_screening_or_fit(self):
+        self.f.verify()
+        draft = self.f.prepare()
+        self.assertEqual(agent.eligibility(self.f.job, self.f.profile), [])
+        stale = copy.deepcopy(self.f.job)
+        stale["validation"].pop("rules_version")
+        stale["fit"]["engine_version"] = "fit-1.0"
+        self.assertEqual(agent.eligibility(stale, self.f.profile),
+                         ["The saved screening or fit predates the current rules; screen and score the posting again."])
+        for statement in ("This role is only available to residents of Florida.", "We are unable to hire candidates in Texas.",
+                          "Remote within Germany only.", "Work location must be within Ireland."):
+            edited = copy.deepcopy(self.f.job)
+            edited["description"] += "\n" + statement
+            legacy = copy.deepcopy(edited)
+            legacy["validation"].pop("rules_version")
+            legacy["fit"].pop("engine_version")
+            for label, job in (("current version, posting edited after screening", edited),
+                               ("legacy cached screening and fit", legacy)):
+                with self.subTest(statement=statement, cached=label):
+                    self.assertEqual(job["validation"]["location"]["status"], "verified")
+                    self.assertEqual(job["fit"]["recommendation"], "APPLY")
+                    self.assertIn("Geographic eligibility is unresolved.", agent.eligibility(job, self.f.profile))
+                    with self.assertRaisesRegex(agent.AgentError, "Geographic eligibility is unresolved"):
+                        self.f.prepare(job)
+                    with agent.session(self.f.db) as connection:
+                        self.assertIn("Geographic eligibility is unresolved.", agent.draft_blockers(
+                            connection, agent.get_draft(connection, draft["id"]), job, self.f.profile, self.f.directory))
+                    with self.assertRaisesRegex(agent.AgentError, "Geographic eligibility is unresolved"):
+                        self.f.approve([draft], {self.f.job["job_key"]: job})
+
+    def test_an_invalid_candidate_profile_is_an_explicit_blocker_not_a_crash(self):
+        profile = copy.deepcopy(self.f.profile)
+        for field, value in (("minimum_base", "invalid"), ("minimum_base", 10 ** 9), ("target_base", None)):
+            with self.subTest(field=field, value=value):
+                profile["compensation"][field] = value
+                self.assertEqual(agent.eligibility(self.f.job, profile),
+                                 ["The candidate profile is invalid; correct it before applying."])
+                profile = copy.deepcopy(self.f.profile)
+
+    def test_explicit_geographic_restriction_keeps_a_history_verified_posting_ineligible(self):
+        corpus = [{"text": "Designed enterprise data architecture and Azure governance for healthcare customers.",
+                   "source": "fictional.docx", "kind": "resume"}]
+
+        def current(statement):
+            job = posting(description=posting()["description"] + statement)
+            job["validation"] = job_validation.screen(job, profile=self.f.profile)
+            job["fit"] = job_fit.evaluate(job, self.f.profile, corpus, job["application_status"])
+            return job
+
+        self.assertEqual(agent.eligibility(current(""), self.f.profile), [])
+        for statement in ("This role is only available to residents of Florida.\n",
+                          "We are unable to hire candidates in Texas.\n", "Remote within Germany only.\n"):
+            with self.subTest(statement):
+                restricted = current(statement)
+                self.assertEqual(restricted["application_status"], "user_not_applied")
+                self.assertTrue(agent.eligibility(restricted, self.f.profile))
 
     def test_matched_application_evidence_cannot_be_lifted_by_the_per_posting_attestation(self):
         self.f.verify()

@@ -269,10 +269,14 @@ the allowance, the service `TimeoutStartSec` and its comment, and `test_job_cycl
 
 ## Known limitations
 
+* If the discovery subprocess times out, the cycle records its last bounded, non-sensitive phase/source-class marker
+  and Unix timestamp when available. This is diagnostic only, not a resumable discovery checkpoint. The source and
+  duration of an earlier uninstrumented timeout remain unknown.
 * Detail-fetching sources triage on the title alone before they open a posting; only neutral titles (at most 40 per
   source per run) are opened. A clearly irrelevant title is rejected without its description, and that rejection is
   recorded.
-* The Snowflake source reads at most 100 sitemap URLs a run.
+* The Snowflake source reads at most 100 sitemap URLs a run. When capped, it rotates a stable batch daily;
+  coverage remains partial and changing sitemap contents can still leave gaps.
 * The transfer graph is hand-written and small. A related link can outrank a transfer (see above).
 * Per-employer and per-family counts have no reason breakdown.
 * An old report that is re-screened does not gain a Discovery block, because its retrieval was not measured.

@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.7"
+ENGINE_VERSION = "fit-1.10"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -1242,7 +1242,9 @@ def _employment_types(job, validation):
 def _validation(job, profile):
     validation = job.get("validation")
     fingerprint = candidate_profile.fingerprint(profile)
-    if not isinstance(validation, dict) or validation.get("profile_fingerprint") != fingerprint:
+    if (not isinstance(validation, dict) or validation.get("profile_fingerprint") != fingerprint
+            or validation.get("rules_version") != job_validation.RULES_VERSION
+            or validation.get("posting_digest") != job_validation.posting_digest(job)):
         validation = job_validation.screen(job, job.get("user_review"), profile)
     validation = dict(validation)
     for key in ("pay", "location", "requirements"):

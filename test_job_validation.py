@@ -944,5 +944,135 @@ class ValidationTests(unittest.TestCase):
         self.assertGreater(unknown, dfw_hybrid)
 
 
+REPORTED_RESTRICTIONS = (
+    "This role is only available to residents of Florida.",
+    "This role is only open to candidates residing in Florida.",
+    "Applicants must be residents of Florida.",
+    "We are unable to hire candidates in Texas.",
+    "We cannot consider applications from Texas residents.",
+    "This is a remote role based in Germany.",
+    "Remote within Germany only.",
+)
+
+
+class GeographicRestrictionTests(unittest.TestCase):
+    def location(self, statement, headline="Remote - Texas"):
+        description = employer_job()["description"] + "\n" + statement
+        return job_validation.location_check(employer_job(location=headline, description=description))
+
+    def test_role_bound_restrictions_cannot_pass_as_texas_compatible(self):
+        for statement in REPORTED_RESTRICTIONS:
+            with self.subTest(statement):
+                conflict, neutral = self.location(statement), self.location(statement, "Remote")
+                self.assertEqual((conflict["status"], conflict["eligibility"]), ("unclear", "conflicting_evidence"))
+                self.assertIn(statement.rstrip("."), conflict["evidence"])
+                self.assertEqual((neutral["status"], neutral["eligibility"]), ("excluded", "verified_ineligible"))
+                screened = job_validation.screen(employer_job(
+                    location="Remote - Texas", description=employer_job()["description"] + "\n" + statement))
+                self.assertEqual(screened["location"]["eligibility"], "conflicting_evidence")
+                self.assertEqual(screened["rules_version"], job_validation.RULES_VERSION)
+
+    def test_restrictions_are_recognised_by_structure_not_by_one_wording(self):
+        for statement in (
+            "Open exclusively to candidates who live in Ohio, Michigan or Indiana.",
+            "We have no entity in Texas, so we cannot employ anyone who lives there.",
+            "Location: Berlin or Munich, Germany.\nWork authorization for Germany is required.",
+            "Candidates outside of Canada will not be considered for this position.",
+            "Our payroll is registered only in Colorado, Washington and Oregon.",
+            "Work location must be within Ireland.",
+            "Home base must be in Oregon; we cannot support work from outside the state.",
+            "Our contracts require instructional staff to reside in Wisconsin and hold a valid teaching license.",
+        ):
+            with self.subTest(statement):
+                self.assertEqual(self.location(statement)["eligibility"], "conflicting_evidence")
+
+    def test_geography_that_does_not_limit_who_may_hold_the_role_is_ignored(self):
+        for statement in (
+            "Our customers are located in Germany and we ship product to Florida.",
+            "Travel up to 25% to customer sites in Chicago and Atlanta.",
+            "Our headquarters is in Boston, Massachusetts and we have offices in Berlin and Singapore.",
+            "Our platform is available only in the European Union for regulated customers.",
+            "Applicants do not need to be based in Ireland, although our Dublin office is open to those who are.",
+            "Candidates ideally located in the Midwest, though we welcome applicants from anywhere in the US.",
+            "Roles in the San Francisco Bay Area and New York City are paid at Tier 1 rates.",
+            "The salary range below applies only to candidates residing in Colorado.",
+            "For California based hires: the base range is $190,000 to $225,000.",
+        ):
+            with self.subTest(statement):
+                self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
+
+    def test_restrictions_that_include_the_home_state_or_exclude_other_places_stay_compatible(self):
+        for statement in (
+            "This role is only open to residents of Texas, Oklahoma and Louisiana.",
+            "Remote within the United States only.",
+            "Open to candidates in any US state except New York and California.",
+            "We are unable to hire candidates in New York, California or Washington.",
+            "Must reside in the Central time zone.",
+        ):
+            with self.subTest(statement):
+                self.assertNotIn(self.location(statement)["eligibility"], {"conflicting_evidence", "verified_ineligible"})
+
+    def test_things_that_are_unavailable_in_a_state_are_not_restrictions_on_the_role(self):
+        for state, other in (("Texas", "Florida"), ("Florida", "Texas"), ("Washington", "New York"),
+                             ("New York", "California"), ("California", "Washington")):
+            profile = candidate_profile.defaults()
+            profile["location"]["home_state"] = state
+            for statement in (f"Our product is not available to residents of {state}.",
+                              f"Our platform is only available in {other}.",
+                              f"Our benefits program is not offered to employees in {state}.",
+                              f"Our services are unable to support customers in {state}."):
+                with self.subTest(state=state, statement=statement):
+                    job = employer_job(location=f"Remote - {state}",
+                                       description=employer_job()["description"] + "\n" + statement)
+                    self.assertEqual(job_validation.location_check(job, profile)["eligibility"], "verified_eligible")
+            role = employer_job(location=f"Remote - {state}", description=employer_job()["description"]
+                                + f"\nThis role is not available to residents of {state}.")
+            self.assertEqual(job_validation.location_check(role, profile)["eligibility"], "conflicting_evidence")
+
+    def test_an_allowed_list_that_names_the_home_state_keeps_the_headline_eligibility(self):
+        for statement in ("Applicants must live in either Texas or California.",
+                          "Candidates must reside in one of the following states: TX, OK, LA or AR.",
+                          "Must reside in the United States or Canada.",
+                          "Eligible states for this remote role: Texas, Colorado and Utah.\n"
+                          "Applicants should live in one of these states at the time of hire."):
+            with self.subTest(statement):
+                self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
+        self.assertEqual(self.location("Applicants must live in either Ohio or California.")["eligibility"],
+                         "conflicting_evidence")
+
+    def test_an_unparsed_role_bound_location_requirement_is_unresolved_not_verified(self):
+        for statement in ("Candidates must reside in Kaltenburg Province.",
+                          "Applicants must be based in the greater Brelmont metropolitan area."):
+            with self.subTest(statement):
+                result = self.location(statement)
+                self.assertEqual((result["status"], result["eligibility"]), ("unclear", "eligibility_unknown"))
+                self.assertIn(statement.rstrip("."), result["evidence"])
+                self.assertIn("could not be resolved", result["detail"])
+        for statement in ("You must live in a place with reliable internet.", "Candidates must live in the United States.",
+                          "You must be located in Dallas or Austin.", "Applicants must reside in one of these states."):
+            with self.subTest(statement):
+                self.assertIsNone(job_validation.unresolved_location_requirement(statement))
+        self.assertEqual(self.location("Candidates must live in the United States.")["eligibility"], "verified_eligible")
+
+    def test_the_unresolved_fallback_keeps_subject_scope_and_negation(self):
+        for statement in ("Our customers must reside in Brelmont Province.",
+                          "Our customers must be based in the Isle of Brelmont.",
+                          "Company subsidiaries must be located in Brelmont Province.",
+                          "Applicants do not need to be located in Brelmont Province.",
+                          "You will not be required to live in the Brelmont region."):
+            with self.subTest(statement):
+                self.assertIsNone(job_validation.unresolved_location_requirement(statement))
+                self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
+        for statement in ("Applicants must reside in Brelmont Province.", "You must be based in the Brelmont region.",
+                          "Work location must be in the Brelmont region."):
+            with self.subTest(statement):
+                self.assertTrue(job_validation.unresolved_location_requirement(statement))
+
+    def test_a_regional_headline_that_may_contain_the_home_state_is_a_conflict_not_an_exclusion(self):
+        statement = "This role is open to residents of Arizona only."
+        self.assertEqual(self.location(statement, "Remote - Southwest")["eligibility"], "conflicting_evidence")
+        self.assertEqual(self.location(statement, "Remote - Arizona")["eligibility"], "verified_ineligible")
+
+
 if __name__ == "__main__":
     unittest.main()

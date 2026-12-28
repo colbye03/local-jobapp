@@ -4,6 +4,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -48,6 +49,25 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def discovery_progress(stderr):
+    """Keep only the last bounded, non-sensitive progress marker from a timed-out child."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    for line in reversed((stderr or "").splitlines()):
+        if not line.startswith(job_product.job_search_agent.PROGRESS_PREFIX):
+            continue
+        value = line[len(job_product.job_search_agent.PROGRESS_PREFIX):]
+        if len(value) > 160:
+            continue
+        match = re.fullmatch(
+            r"[0-9]{10} (?:phase:([a-z_]+)|source:[0-9]+/[0-9]+:([A-Za-z_][A-Za-z_0-9]*):(?:start|done))",
+            value)
+        if match and (match.group(1) in job_product.job_search_agent.PROGRESS_PHASES
+                      or match.group(2) in job_product.job_search_agent.PROGRESS_CATEGORIES):
+            return value
+    return ""
+
+
 def stage(name, arguments, timeout):
     started = timestamp()
     try:
@@ -61,7 +81,13 @@ def stage(name, arguments, timeout):
             "exit_code": result.returncode,
             "detail": (result.stderr if result.returncode else result.stdout).strip()[-2000:],
         }
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        if name == "job_discovery":
+            progress = discovery_progress(exc.stderr)
+            detail = "Job discovery timed out before reporting completion; check the saved report and source status."
+            detail += f" Last progress: {progress}." if progress else " No phase progress was captured."
+            return {"name": name, "started_at": started, "finished_at": timestamp(),
+                    "status": "failed", "detail": detail}
         return {"name": name, "started_at": started, "finished_at": timestamp(),
                 "status": "failed", "detail": "Agent timed out; its saved checkpoint was preserved."}
 

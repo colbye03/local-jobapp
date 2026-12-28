@@ -628,6 +628,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         )
         details = {}
         windows = source_watermarks.guarded(scan_windows, started, marks, default={})
+        job_search_agent.progress("phase:scan")
         jobs, coverage = job_search_agent.scan(remotive_deferred, details=details, windows=windows)
         # Persist incomplete outcomes immediately; successful windows wait until the results and report are durable.
         unsuccessful_coverage = {
@@ -655,6 +656,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             (store for store in alert_stores if store.get("_source_name") == job_alerts.EMPLOYER_SOURCE), None)
         add_alert_coverage(coverage, job_alerts.EMPLOYER_SOURCE,
                            employer_alert_data or {"messages": {}}, cycle_data)
+        job_search_agent.progress("phase:screening")
         with closing(open_database(database)) as connection, connection:
             known = {row[0] for row in connection.execute("SELECT job_key FROM jobs")}
             report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
@@ -668,6 +670,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             review_jobs = queue[:MAX_MODEL_REVIEWS_PER_CYCLE]
             failures = []
             completed = 0
+            job_search_agent.progress("phase:model_review")
             for _, job, fingerprint in review_jobs:
                 try:
                     quotes = model_review.review(job, ROOT)
@@ -710,6 +713,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             report["run_id"] = cursor.lastrowid
             connection.execute("UPDATE runs SET report=? WHERE id=?",
                                (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
+        job_search_agent.progress("phase:save")
         gmail_reader.write_private_json(latest, report)
         write_markdown(latest.with_suffix(".md"), report)
         successful_coverage = {
@@ -728,6 +732,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         source_watermarks.guarded(discovery_metrics.record, report["discovery"]["metrics"], started,
                                   report["completed_at"], db=marks)
         save_report_update(report, latest, database)
+        job_search_agent.progress("phase:finalize")
         record_registry_health(coverage)
         sync_lifecycle(report, ledger, reviews, database)
         try:
