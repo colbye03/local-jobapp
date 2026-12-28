@@ -115,11 +115,7 @@ ROLE_FAMILIES = {
 ROLE = re.compile("(?:" + "|".join(
     "(?:" + "|".join(patterns) + ")" for patterns in ROLE_FAMILIES.values()
 ) + ")", re.I)
-DFW = re.compile(
-    r"\b(?:dallas|fort worth|plano|irving|frisco|richardson|"
-    r"allen|mckinney|carrollton|addison|grapevine|arlington|dfw)\b",
-    re.I,
-)
+DFW = re.compile(rf"\b(?:{job_validation.DFW_CITY})\b", re.I)
 US_REMOTE = re.compile(
     r"^(?:remote(?:[\s,:()\-–]+(?:united states|u\.?s\.?a?\.?|north america|"
     r"texas|worldwide|anywhere(?: in (?:the )?(?:united states|u\.?s\.?a?\.?))?|global)[\s)]*)?"
@@ -166,9 +162,11 @@ def acceptable_location(location):
         part = part.strip()
         if US_REMOTE.fullmatch(part):
             return True
-        if not DFW.search(part) or OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part):
+        match = DFW.search(part)
+        if not match or OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part) or NON_US.search(part):
             continue
-        if re.search(r"\barlington\b", part, re.I) and not re.search(
+        cities = {found.group().lower() for found in DFW.finditer(part)}
+        if cities <= job_validation.DFW_NEEDS_STATE and not re.search(
             r"\b(?:TX|Texas|DFW|Dallas|Fort Worth)\b", part, re.I
         ):
             continue
@@ -188,10 +186,16 @@ BROAD_EXCLUDE = re.compile(
     r"legal|counsel|finance|accountant|payroll|hardware|firmware|mechanical|electrical|silicon|asic|"
     r"manufacturing|facilities|nurse|physician|attorney|talent)\b", re.I)
 NON_US = re.compile(
-    r"\b(?:canada|toronto|vancouver|india|bangalore|bengaluru|hyderabad|pune|mumbai|united kingdom|uk|london|"
-    r"ireland|dublin|germany|berlin|munich|france|paris|spain|madrid|italy|netherlands|amsterdam|poland|warsaw|"
-    r"sweden|stockholm|switzerland|zurich|israel|tel aviv|singapore|japan|tokyo|australia|sydney|new zealand|"
-    r"brazil|mexico|argentina|china|beijing|shanghai|korea|seoul|emea|apac|latam|europe|asia)\b", re.I)
+    r"\b(?:canada|toronto|vancouver|montreal|ontario|india|bangalore|bengaluru|hyderabad|pune|mumbai|gurgaon|delhi|"
+    r"united kingdom|uk|london|manchester|ireland|dublin|germany|berlin|munich|france|paris|spain|madrid|barcelona|"
+    r"italy|milan|rome|netherlands|amsterdam|belgium|brussels|luxembourg|benelux|poland|warsaw|krakow|sweden|"
+    r"stockholm|denmark|copenhagen|norway|oslo|finland|helsinki|nordics?|switzerland|zurich|geneva|austria|vienna|"
+    r"dach|portugal|lisbon|czech|prague|romania|bucharest|hungary|budapest|greece|athens|turkey|istanbul|israel|"
+    r"tel aviv|uae|united arab emirates|dubai|abu dhabi|saudi|riyadh|qatar|doha|egypt|cairo|south africa|"
+    r"johannesburg|nigeria|kenya|singapore|japan|tokyo|australia|sydney|melbourne|new zealand|auckland|brazil|"
+    r"sao paulo|mexico(?!\s+city,\s*mo)|argentina|buenos aires|colombia|bogota|chile|peru|costa rica|china|beijing|"
+    r"shanghai|hong kong|taiwan|taipei|korea|seoul|philippines|manila|vietnam|indonesia|jakarta|malaysia|thailand|"
+    r"bangkok|emea|apac|latam|europe|middle east|asia)\b", re.I)
 GENERIC_LOCATION = re.compile(
     r"\b(?:multiple|various|flexible|anywhere|nationwide|distributed|remote|united states|usa|"
     r"north america|americas|us[\s-]based)\b|\bu\.?s\.?a?\.?\b", re.I)
@@ -247,7 +251,8 @@ def location_decision(location, workplace=""):
             r"\b(?:not|no|never|except|exclud(?:e|es|ed|ing)|cannot|can't|ineligible|"
             r"prohibited|restricted|only)\b", text, re.I) else "accept"
 
-    parts = [part.strip() for part in re.split(r"[|/\r\n\u2022]+", text) if part.strip()]
+    parts = [part.strip() for part in re.split(
+        r"[|/\r\n\u2022]+|\s+(?:or|and|&)\s+|(?<=\b[A-Z]{2}),\s+(?=[A-Z][a-z])", text) if part.strip()]
     if not parts:
         return "verify"
     if len(parts) <= 1:

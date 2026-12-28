@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 import json
 import re
 
+import attendance
 import candidate_profile
 import pay_statements
 
@@ -63,16 +64,21 @@ _STATE_POST_EXCLUSION = re.compile(
 DFW_CITY = (
     r"dallas|fort worth|plano|frisco|richardson|irving|allen|mckinney|"
     r"carrollton|addison|grapevine|arlington|southlake|lewisville|coppell|"
-    r"flower mound|the colony|denton|garland|mesquite|grand prairie|dfw"
+    r"flower mound|the colony|denton|garland|mesquite|grand prairie|westlake|las colinas|keller|farmers branch|"
+    r"euless|bedford|hurst|colleyville|north richland hills|trophy club|roanoke|rockwall|prosper|little elm|"
+    r"cedar hill|duncanville|desoto|mansfield|rowlett|sachse|wylie|dfw"
 )
+# City names that also exist elsewhere, so a listing needs Texas wording beside them.
+DFW_NEEDS_STATE = frozenset({"arlington", "the colony", "garland", "westlake", "keller", "bedford", "hurst",
+                             "roanoke", "prosper", "cedar hill", "desoto", "mansfield", "wylie", "euless"})
 DFW_TEXAS = re.compile(rf"\b(?:{DFW_CITY})(?:-fort worth)?\s*,?\s+(?:TX|Texas)\b", re.I)
 TEXAS_REMOTE = re.compile(
     r"\b(?:remote(?:ly)?(?:\s+(?:work|workplace))?\s*[-:,(/ ]+\s*"
     r"(?:(?:in|from|within)\s+)?Texas|Texas[\s,(:/-]+(?:fully\s+)?remote)\b", re.I,
 )
 NATIONWIDE_REMOTE = re.compile(
-    r"\b(?:remote(?:ly)?\s+(?:from|in|across)\s+anywhere\s+"
-    r"(?:in\s+)?(?:the\s+)?(?:United States|U\.?S\.?A?)|"
+    r"\b(?:remote(?:ly)?\s+(?:(?:from|in|across)\s+)?anywhere\s+"
+    r"(?:(?:in|within|across)\s+)?(?:the\s+)?(?:United States|U\.?S\.?A?)|"
     r"remote\s+(?:work\s+)?(?:in|from)\s+all\s+50\s+(?:states|United States)|"
     r"work\s+(?:remotely\s+)?from\s+anywhere\s+in\s+(?:the\s+)?(?:United States|U\.?S\.?A?))\b", re.I,
 )
@@ -1173,12 +1179,28 @@ def _city_state_pair(text, cities, state):
 
 
 def location_check(job, profile=None):
+    profile = _profile(profile)
+    result = _stated_location_check(job, profile)
+    if result["status"] != "verified":
+        return result
+    cities = _metro_cities(profile, _home_state(profile))
+    metro = re.compile(rf"\b(?:{'|'.join(re.escape(city) for city in sorted(cities, key=len, reverse=True))})\b", re.I)
+    required = attendance.outside_attendance(job.get("description", ""), metro, _place_mentions,
+                                             result.get("arrangement") == "remote", _benign_subject)
+    if not required:
+        return result
+    return {"status": "unclear", "eligibility": "conflicting_evidence",
+            "arrangement": result.get("arrangement", "unspecified"), "evidence": required,
+            "detail": "Posting requires office attendance or relocation outside your metro area; verify before "
+                      "considering it."}
+
+
+def _stated_location_check(job, profile):
     description = job.get("description", "")
     location = re.sub(r"\s*\(Texas eligibility requires verification\)", "", job.get("location", ""), flags=re.I)
     if not job.get("employer_posting"):
         return {"status": "unclear", "eligibility": "eligibility_unknown", "evidence": "",
                 "detail": "Employer location not independently checked."}
-    profile = _profile(profile)
     home_state = _home_state(profile)
     if not home_state:
         return {"status": "unclear", "eligibility": "eligibility_unknown", "evidence": "",
