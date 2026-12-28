@@ -243,6 +243,19 @@ class ProductTests(unittest.TestCase):
         self.assertIn("%29", job_product.markdown_url("https://example.test/a)b"))
         self.assertNotIn("<script>", job_product.markdown_text("<script>\n# injected"))
 
+    def test_employer_alert_links_are_listed_unless_the_role_was_already_screened(self):
+        def store(*urls):
+            return {"messages": {"m1": {"id": "m1", "subject": "Jobs", "date": "d",
+                                        "links": [{"url": url, "label": "Role", "source": "Alert"} for url in urls]}}}
+
+        report = job_product.prepare_report(
+            [job()], {"test": {"status": "searched"}}, {"candidates": []}, {"confirmed": []}, "start", "end", set(),
+            alert_data=store("https://www.linkedin.com/jobs/view/1"),
+            employer_alerts=store("https://www.metacareers.com/jobs/123456/", job()["url"] + "?utm_source=a"),
+        )
+        self.assertEqual([lead["url"] for lead in report["job_alerts"]],
+                         ["https://www.linkedin.com/jobs/view/1", "https://www.metacareers.com/jobs/123456/"])
+
     def test_refreshing_imported_resume_evidence_updates_readable_report(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -574,7 +574,7 @@ def _clean_text(text):
 def _clean_url(url, warnings):
     url = str(url or "").strip()
     if not url:
-        warnings.append("No URL was given, so this role cannot be opened or matched by link.")
+        warnings.append("No URL was given, so this posting is kept but not screened; import it again with --url.")
         return ""
     try:
         parts = urlsplit(url)

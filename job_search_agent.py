@@ -840,6 +840,9 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
         found, source_coverage = source_results[source_index]
         jobs.extend(found)
         coverage.update(source_coverage)
+    platforms = optional_module("platform_sources")
+    if platforms is not None:  # postings the user pasted; a link is needed to track them
+        jobs.extend(job for job in platforms.load_imports() if job.get("url"))
     for source, reason in NOT_CONNECTED.items():
         coverage[source] = {"status": "not connected", "matches": 0, "reason": reason,
                             "source_type": source_adapters.EMAIL_ALERT

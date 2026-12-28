@@ -108,5 +108,6 @@ def render_platforms(rows):
             f'<p class="lead">{lead}</p>'
             '<p class="muted">Add a role you found on any of these sites by pasting its description: '
             '<code>python platform_sources.py --import-file posting.txt --url &lt;link&gt;</code>. '
-            'Nothing is fetched; the role is still checked against the employer\'s own posting.</p>'
+            'Nothing is fetched. The next search run screens it and checks it against the employer\'s own posting; '
+            'without a link it is kept but not screened.</p>'
             '<div class="grid">' + "".join(_row(row) for row in rows) + '</div></section>')

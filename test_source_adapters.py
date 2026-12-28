@@ -554,7 +554,8 @@ class ScanTests(unittest.TestCase):
                                        "phase:employer_discovery", "phase:annotation"])
 
 
-HOOKS = ("employer_registry", "ats_adapters", "job_identity", "employer_validation", "employer_discovery")
+HOOKS = ("employer_registry", "ats_adapters", "job_identity", "employer_validation", "employer_discovery",
+         "platform_sources")
 
 
 def fake_module(name, **members):
@@ -609,6 +610,16 @@ class ScanHookTests(unittest.TestCase):
     def acme_rows(self):
         return board_rows(("Senior Solutions Architect", "Remote - United States", RICH_DESCRIPTION, ""),
                           ("Data Architect", "Remote - United States", RICH_DESCRIPTION, ""))
+
+    def test_pasted_postings_with_a_link_are_screened(self):
+        pasted = [{"title": "Data Architect", "company": "Pasted Co", "url": url, "location": "Remote - Texas",
+                   "source": "Pasted posting", "description": RICH_DESCRIPTION, "updated": ""}
+                  for url in ("https://jobs.example.test/pasted/1", "")]
+        jobs, _ = self.run_scan({"acme": self.acme_rows()}, modules={
+            "platform_sources": fake_module("platform_sources", load_imports=lambda: pasted)})
+        screened = [job for job in jobs if job["source"] == "Pasted posting"]
+        self.assertEqual([job["url"] for job in screened], ["https://jobs.example.test/pasted/1"])
+        self.assertIn("job_families", screened[0])
 
     def test_unknown_employers_and_peers_use_bounded_unverified_discovery(self):
         discovered = fake_module(

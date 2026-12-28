@@ -194,7 +194,8 @@ workplace, requisition id and pay where recognisable). **It never fetches the UR
 link is dropped with a warning. The result is typed `aggregator` with `employer_posting: false`, because Northstar
 cannot prove a pasted posting came from the employer, so `employer_validation.validate` still checks it.
 `append_import` stores it in `imported-postings.json` (gitignored); `load_imports` reads those back (60 days) and
-never raises.
+never raises. Each search run screens the pasted postings that have a link alongside discovered jobs, so
+de-duplication prefers an employer copy of the same role. A posting without a link is kept but not screened.
 
 ## Identity, deduplication and employer validation
 

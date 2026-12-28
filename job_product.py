@@ -476,7 +476,7 @@ def scan_windows(started, database):
 
 
 def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, known_keys, alert_data=None,
-                   cycle_data=None, reviews=None, discovery=None):
+                   cycle_data=None, reviews=None, discovery=None, employer_alerts=None):
     candidates = candidate_data.get("candidates", [])
     confirmed = applied_jobs.recorded_keys(ledger)
     role_evidence = ledger.get("role_evidence", [])
@@ -508,13 +508,18 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
         }
         for name, item in coverage.items() if item.get("kind") == "family"
     }
+    screened = {job["job_key"] for job in results} | {job["url"] for job in results}
     alert_leads = {}
-    for message in (alert_data or {}).get("messages", {}).values():
-        for link in message.get("links", []):
-            alert_leads[link["url"]] = {
-                **link, "email_subject": message.get("subject", ""), "email_date": message.get("date", ""),
-                "message_id": message["id"], "disposition": "HOLD",
-            }
+    for store in (alert_data, employer_alerts):
+        for message in (store or {}).get("messages", {}).values():
+            for link in message.get("links", []):
+                url = link["url"]
+                if url in screened or applied_jobs.job_key(url) in screened:
+                    continue  # already screened as a job above
+                alert_leads[url] = {
+                    **link, "email_subject": message.get("subject", ""), "email_date": message.get("date", ""),
+                    "message_id": message["id"], "disposition": "HOLD",
+                }
     report = {
         "format_version": 1,
         "started_at": started,
@@ -684,7 +689,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         with closing(open_database(database)) as connection, connection:
             known = {row[0] for row in connection.execute("SELECT job_key FROM jobs")}
             report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
-                                    cycle_data, reviews, discovery=details)
+                                    cycle_data, reviews, discovery=details, employer_alerts=employer_alert_data)
             report["run_scope"] = "Employer-only refresh; saved Gmail evidence reused." if employers_only else "Scheduled workflow"
             report["carried_forward"] = {}
             for item in carried:
