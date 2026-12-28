@@ -424,6 +424,48 @@ def focus_of(headline):
     return headline.split("|", 1)[1].strip() if "|" in headline else headline.strip()
 
 
+PLATFORMS = {
+    "databricks": r"(?<!azure )\bdatabricks\b",
+    "snowflake": r"\bsnowflake\b",
+    "aws": r"\b(?:aws|amazon web services)\b",
+    "azure": r"\bazure\b",
+    "fabric": r"(?<!data )\bfabric\b",
+    "gcp": r"\b(?:gcp|google cloud)\b",
+}
+VENDOR_PLATFORMS = {"databricks": {"databricks"}, "snowflake": {"snowflake"}, "amazon": {"aws"},
+                    "microsoft": {"azure", "fabric"}, "google": {"gcp"}}
+
+
+def platforms_in(text):
+    text = normalize(text)
+    return {name for name, pattern in PLATFORMS.items() if re.search(pattern, text)}
+
+
+def headline_platforms(job):
+    """Vendor platforms a tailored headline may lead with: those the title names, plus the employer's own, or,
+    for an employer that sells none of these, those the posting asks for."""
+    named = platforms_in(job.get("title", ""))
+    company = normalize(job.get("company", ""))
+    for vendor, own in VENDOR_PLATFORMS.items():
+        if re.search(rf"\b{vendor}\b", company):
+            return named | own
+    return named | platforms_in(str(job.get("description") or ""))
+
+
+def allowed_focus(focus, allowed):
+    """Drop the taglines ("|" segments) that name a platform this role is not about."""
+    parts = [part.strip() for part in focus.split("|")]
+    return " | ".join(part for part in parts if part and platforms_in(part) <= allowed)
+
+
+def focus_supported(item, headlines):
+    """True when every tagline in a rewritten headline comes from one of the user's own headlines."""
+    if item["source"] == "title from posting":
+        return "|" not in item["text"]
+    parts = {normalize(part) for part in focus_of(item["text"]).split("|")}
+    return any(parts <= {normalize(part) for part in focus_of(headline).split("|")} for headline, _ in headlines)
+
+
 def too_similar(text, others, threshold=0.6):
     """True when text mostly repeats another bullet already in the same entry."""
     mine = terms(text)
@@ -504,8 +546,13 @@ def plan(parsed, corpus, job, mode="tailor", master_title=None):
     if "headline" in chosen:
         master_head = chosen["headline"]["master"]
         focuses = [(focus_of(h), s) for h, s in corpus["headlines"]]
-        best = max(focuses, key=lambda f: scorer.score(f[0]), default=None)
         master_focus = focus_of(master_head)
+        if mode != "master":
+            allowed = headline_platforms(job)
+            focuses = [(allowed_focus(f, allowed), s) for f, s in focuses]
+            focuses = [(f, s) for f, s in focuses if f]
+            master_focus = allowed_focus(master_focus, allowed)
+        best = max(focuses, key=lambda f: scorer.score(f[0]), default=None)
         focus, source = master_focus, "master"
         if best and scorer.score(best[0]) > max(scorer.score(master_focus) * SWAP_MARGIN, 0.05):
             focus, source = best
@@ -518,6 +565,8 @@ def plan(parsed, corpus, job, mode="tailor", master_title=None):
             if title and focus:
                 chosen["headline"].update(text=f"{title} | {focus.upper() if focus.isupper() else focus}",
                                           source=f"title from posting + focus from {source}")
+            elif title and master_focus != focus_of(master_head):
+                chosen["headline"].update(text=title, source="title from posting")
     for entry in chosen.values():
         entry["changed"] = entry["text"] != entry["master"]
         entry["score"] = scorer.score(entry["text"])
@@ -548,7 +597,7 @@ def validate(master_xml, new_xml, parsed, chosen, corpus):
     unsupported = []
     for item in chosen:
         if item["slot"] == "headline" and item["changed"]:
-            if normalize(focus_of(item["text"])) not in {normalize(focus_of(h)) for h, _ in corpus["headlines"]}:
+            if not focus_supported(item, corpus["headlines"]):
                 unsupported.append(item["slot"])
         elif item["changed"] and normalize(item["text"]) not in corpus["texts"]:
             unsupported.append(item["slot"])

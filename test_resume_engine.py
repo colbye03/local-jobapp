@@ -245,6 +245,31 @@ class ResumeEngineTests(unittest.TestCase):
         self.assertFalse(engine.too_similar("Lead architecture workshops with healthcare customers.",
                                             ["Advise executives on roadmap decisions."]))
 
+    def test_headline_never_leads_with_another_vendors_platform(self):
+        master = self.directory / "master-architecture.docx"
+        build_docx(master, **{**ARCH, "headline": "DATA ARCHITECT | DATABRICKS | DATA & AI ARCHITECTURE"})
+        xml = engine.read_document_xml(master)
+        parsed = engine.layout(xml)
+        corpus = engine.load_corpus(self.directory)
+
+        def tailored(company, title, description, corpus=corpus):
+            chosen = engine.plan(parsed, corpus, {"title": title, "company": company, "description": description})
+            _, problems = engine.validate(xml, engine.render_plan(xml, parsed, chosen), parsed, chosen, corpus)
+            self.assertEqual(problems, [])
+            return next(slot["text"] for slot in chosen if slot["slot"] == "headline")
+
+        posting = "Design data and AI architecture and win evaluations against Databricks."
+        for company in ("Snowflake", "Amazon Web Services", "Microsoft", "Google"):
+            self.assertNotIn("DATABRICKS", tailored(company, "Principal Solutions Architect", posting), company)
+        self.assertIn("DATABRICKS", tailored("Acme", "Data Architect", "Design Databricks data and AI architecture."))
+        self.assertIn("DATABRICKS", tailored("Snowflake", "Databricks Migration Architect", posting))
+        only_databricks = {**corpus, "headlines": [("DATA ENGINEER | DATABRICKS", "resume-9.docx")]}
+        build_docx(master, **{**ARCH, "headline": "DATA ARCHITECT | DATABRICKS"})
+        xml = engine.read_document_xml(master)
+        parsed = engine.layout(xml)
+        self.assertEqual(tailored("Snowflake", "Principal Solutions Architect", posting, only_databricks),
+                         "PRINCIPAL SOLUTIONS ARCHITECT")
+
     def test_headline_without_separator_is_supported(self):
         path = self.directory / "examples" / "resume-4.docx"
         build_docx(path, **{**ENG, "headline": "SECURE CLOUD & ENTERPRISE INTEGRATION"})

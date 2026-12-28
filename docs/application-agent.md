@@ -66,6 +66,9 @@ new immutable revision and returns the draft to review.
 ## Résumé and answer review
 
 The résumé engine copies text only from your own supplied résumés, so it cannot write new claims.
+A tailored headline only names a vendor platform (Databricks, Snowflake, AWS, Azure, Fabric, Google Cloud)
+if the job title names it or it is the employer's own; for an employer that sells none of these, the posting
+may also ask for it. Other taglines are dropped, leaving the title alone if none remain.
 Copying is not the same as being consistent with your verified facts, and the headline takes its
 *title* from the posting. `application_review.py` therefore derives a review from the exact snapshot
 (so any edit changes its digest) covering the headline, the tailorable résumé slots and your answers:
