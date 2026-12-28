@@ -541,7 +541,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <p class="muted">Visibility only: no historical records are deleted. Clear Results hides the visible active results; restore them from Cleared results. Evidence totals describe the latest search, before visibility filters. Reasons do not change scoring policy.</p>
 <p><span id="result-action-status" role="status"></span> <button type="button" class="button" id="undo-results" hidden>Undo last action</button></p></div>
 <p id="job-filter-result" role="status"></p>
-{history_review.section(latest_jobs, safe_url, local_time(report["completed_at"]))}
+{history_review.section(latest_jobs, safe_url, local_time(report["completed_at"]), extras.get("history_receipts"))}
 <details class="job-group shortlist" open><summary>Employer shortlist ({len(cards['shortlist'])})</summary>
 {''.join(cards['shortlist']) or '<p>No posting currently clears the evidence screen.</p>'}</details>
 <details class="job-group needs-review"><summary>Needs verification ({len(cards['needs_review'])})</summary>{''.join(cards['needs_review'])}</details>
@@ -585,6 +585,7 @@ Every sentence in a generated résumé is copied from your own résumés; nothin
 <option value="recheck">Recheck the employer posting</option><option value="flag_location">Correct the location or work arrangement</option>
 <option value="flag_pay">Correct the base-pay evidence</option><option value="flag_requirements">Correct a qualification or requirement</option>
 <option value="applied">I already applied to this requisition</option><option value="not_applied">I confirm I have not applied to this requisition</option>
+<option value="reset_history">Undo my not-applied confirmation</option>
 <option value="clear_flag">Clear my unresolved correction</option></select>
 <label for="review-note">Your evidence or note</label><textarea id="review-note" maxlength="600" placeholder="For example: the employer says this is onsite, not hybrid."></textarea>
 <button class="button" type="submit">Save and update</button> <span id="review-result" role="status"></span></form></div>
@@ -840,6 +841,18 @@ def confirmed_application_keys():
     reviews = applied_jobs.read_json(job_product.REVIEWS, {})
     return applied_jobs.recorded_keys(ledger) | {
         key for key, review in reviews.items() if applied_jobs.review_confirms_application(review)}
+
+
+def record_history_application(latest, key, reason):
+    """Mirror a confirmed history review into the lifecycle record; returns a warning when that fails."""
+    try:
+        lifecycle_sync.ensure_tracked(saved_job(latest, key), NORTHSTAR_DB)
+        lifecycle_sync.record_applied(key, reason=reason, db=NORTHSTAR_DB)
+    except (lifecycle.LifecycleError, LookupError, OSError, sqlite3.Error) as exc:
+        print(f"Lifecycle could not record the application: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return ("The application review was saved, but the lifecycle record could not be updated. "
+                "Check application history.")
+    return ""
 
 
 def saved_job(latest, key):
@@ -1214,6 +1227,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                      application_agent_ui.MAX_POST if path == "/api/application-agent" else
                      MAX_PROFILE_POST if path == "/api/profile" else
                      128 * 1024 if path == "/api/results" else
+                     16 * 1024 if path == "/api/history-bulk" else
                      MAX_LIFECYCLE_POST if path == "/api/lifecycle" else
                      256 if path == "/api/session" else 4096)
             if not 0 <= length <= limit:
@@ -1403,8 +1417,10 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     report = json.load(handle)
                 watchlist = applied_jobs.read_json(WATCHLIST, {})
                 displayed = job_results.result_report(report, NORTHSTAR_DB, confirmed_application_keys())
+                extras = panel_extras(report)
+                extras["history_receipts"] = history_review.page_receipts(displayed["jobs"])
                 self.respond(200, render(displayed, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
-                                         resume_engine.dashboard_state(), panel_extras(report)),
+                                         resume_engine.dashboard_state(), extras),
                              nonce=nonce)
             except FileNotFoundError:
                 self.respond(503, "No completed search is available yet.")
@@ -1642,6 +1658,29 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     print(f"Dashboard could not read application evidence: {type(exc).__name__}", file=sys.stderr)
                     self.respond_json(503, {"error": "Application evidence could not be read locally."})
                 return
+            if path == "/api/history-bulk":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected one bulk history action.")
+                    result = job_recheck.update_jobs(data.get("job_keys"), data.get("action"), latest=latest)
+                    if data.get("action") == "applied":
+                        for item in result["results"]:
+                            if item["saved"] and (warning := record_history_application(
+                                    latest, item["job_key"], job_recheck.BULK_NOTES["applied"])):
+                                item["message"] = warning
+                    self.respond_json(200, result)
+                except ValueError as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except RuntimeError:
+                    self.respond_json(409, {"error": "Another search or review is active. Try again when it finishes."})
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"Dashboard could not write bulk reviews: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond_json(503, {"error": "Could not save the reviews locally."})
+                return
             if path == "/api/review":
                 if self.headers.get_content_type() != "application/json":
                     self.respond_json(415, {"error": "JSON is required."})
@@ -1653,16 +1692,9 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     result = job_recheck.update_job(data.get("job_key"), data.get("action"), data.get("note", ""),
                                                     latest=latest)
                     if data.get("action") == "applied":
-                        try:
-                            lifecycle_sync.ensure_tracked(saved_job(latest, data["job_key"]), NORTHSTAR_DB)
-                            lifecycle_sync.record_applied(
-                                data["job_key"], reason=(data.get("note") or "").strip() or "You confirmed that you applied.",
-                                db=NORTHSTAR_DB)
-                        except (lifecycle.LifecycleError, LookupError, OSError, sqlite3.Error) as exc:
-                            print(f"Lifecycle could not record the application: {type(exc).__name__}: {exc}",
-                                  file=sys.stderr)
-                            result["message"] = ("The application review was saved, but the lifecycle record "
-                                                 "could not be updated. Check application history.")
+                        reason = (data.get("note") or "").strip() or "You confirmed that you applied."
+                        if warning := record_history_application(latest, data["job_key"], reason):
+                            result["message"] = warning
                     self.respond_json(200, result)
                 except ValueError as exc:
                     self.respond_json(400, {"error": str(exc)})

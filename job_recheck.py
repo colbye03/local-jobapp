@@ -17,7 +17,14 @@ import microsoft_jobs
 import snowflake_jobs
 
 FLAGS = {"flag_location": "location", "flag_pay": "base pay", "flag_requirements": "requirements"}
-ACTIONS = {"recheck", "applied", "not_applied", "clear_flag", *FLAGS}
+ACTIONS = {"recheck", "applied", "not_applied", "reset_history", "clear_flag", *FLAGS}
+BULK_ACTIONS = {"applied", "not_applied", "reset_history"}
+BULK_NOTES = {
+    "applied": "Confirmed applied from the history review queue.",
+    "not_applied": "Confirmed not applied from the history review queue.",
+    "reset_history": "Undid a not-applied confirmation; history is unknown again.",
+}
+BULK_LIMIT = 100
 MAX_RESPONSE = 3_000_000
 
 
@@ -107,83 +114,132 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
     if not isinstance(note, str) or len(note) > 600 or (action in FLAGS and not note.strip()):
         raise ValueError("Corrections need a note of 1–600 characters.")
     with job_product.exclusive_run(lock):
-        with latest.open(encoding="utf-8") as stream:
-            report = json.load(stream)
-        job = next((row for row in report["jobs"] if row["job_key"] == key), None)
-        if job is None:
-            raise LookupError("That job is no longer in the latest saved search.")
-        if action in {"applied", "not_applied"} and not applied_jobs.is_key_for(job["url"], key):
-            raise ValueError("Application status needs a recognized exact employer requisition.")
-        reviews = applied_jobs.read_json(reviews_path, {})
-        ledger = job_product.ledger_with_lifecycle(
-            applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
-        candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
-        entries, problems = job_product.history_aliases()
-        if action == "not_applied":
-            if (applied_jobs.is_recorded(job, applied_jobs.recorded_keys(ledger))
-                    or applied_jobs.review_confirms_application(reviews.get(key))):
-                raise ValueError("This requisition has a confirmed application; a not-applied review cannot override it.")
-            if job_search_agent.application_status(
-                    job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
-                    ledger.get("role_evidence", [])) == "possible":
-                raise ValueError("There is possible application evidence for this requisition; review it before proceeding.")
-            if problems:
-                raise ValueError("Employer aliases could not be read reliably; application history remains unresolved.")
-            if (applied_jobs.candidate_matches_with_aliases(candidate_data.get("candidates", []), job, entries)
-                    or applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)):
-                raise ValueError("There is possible application evidence for an employer alias; review it before proceeding.")
-        review = reviews.setdefault(key, {})
-        previous = review.get("note", "")
-        now = job_product.now()
-        updated_posting = False
-        if action == "recheck" or action in FLAGS:
-            try:
-                fresh = reread(job)
-                job.update(fresh)
-                if job["posting_status"] == "listed":
-                    job.pop("model_selected_quotes", None)
-                    job.pop("model_draft_error", None)
-                    try:
-                        paragraphs = job_search_agent.resume_paragraphs(job_product.ROOT / "resumes")
-                        job_search_agent.annotate_job(job, paragraphs)
-                    except (OSError, ValueError) as exc:
-                        job.update(resume_mentions={}, resume_evidence=[], keyword_coverage="not measured")
-                        job["resume_refresh_error"] = f"Could not refresh résumé evidence: {type(exc).__name__}"
-                status_message = job["checked_source"]
-                updated_posting = True
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                job["posting_status"] = "unverified"
-                job["checked_source"] = "Employer recheck did not complete."
-                status_message = f"Live employer verification unavailable: {exc}"
-        else:
-            status_message = "Saved locally; this does not submit or change an employer application."
-        if action in FLAGS:
-            review["flag"] = FLAGS[action]
-        elif action == "clear_flag":
-            review.pop("flag", None)
-        elif action in {"applied", "not_applied"}:
-            review["application"] = {"applied": "confirmed", "not_applied": "user_not_applied"}[action]
-        if note.strip():
-            review["note"] = note.strip()
-        review["updated_at"] = now
-        entry = {"action": action, "at": now, "note": note.strip() or previous}
-        review["history"] = [*review.get("history", []), entry]
-        confirmed = applied_jobs.recorded_keys(ledger)
-        for record in report["jobs"]:
-            if (record is job or "validation" not in record
-                    or (record.get("application_status") != "confirmed"
-                        and (applied_jobs.is_recorded(record, confirmed)
-                             or applied_jobs.review_confirms_application(reviews.get(record["job_key"]))))):
-                job_product.apply_screening(record, candidate_data, ledger, reviews.get(record["job_key"], {}),
-                                            now if record is job and (updated_posting or action == "recheck"
-                                                                      or action in FLAGS)
-                                            else record.get("screened_at", report["completed_at"]),
-                                            aliases=(entries, problems))
-        job_product.update_screening_summary(report)
-        gmail_reader.write_private_json(reviews_path, reviews)
-        job_product.save_report_update(report, latest, database)
+        state = _load(latest, database, reviews_path)
+        job, status_message, updated_posting = _apply(state, key, action, note)
+        refreshed = updated_posting or action == "recheck" or action in FLAGS
+        _save(state, {id(job): refreshed}, latest, database, reviews_path)
         return {
             "message": status_message, "title": job["title"], "lane": job["validation"]["lane"],
             "location": job["validation"]["location"]["detail"], "pay": job["salary_status"],
             "posting": job["validation"]["posting"], "application": job["application_status"],
         }
+
+
+def update_jobs(keys, action, latest=job_product.LATEST, database=job_product.DATABASE,
+                lock=job_product.LOCK, reviews_path=job_product.REVIEWS):
+    """The same checks as ``update_job`` for each selected requisition; one refusal never blocks the others."""
+    if action not in BULK_ACTIONS:
+        raise ValueError("Choose a supported bulk history action.")
+    if not isinstance(keys, list) or not 0 < len(keys) <= BULK_LIMIT or not all(isinstance(k, str) for k in keys):
+        raise ValueError(f"Select between 1 and {BULK_LIMIT} saved jobs.")
+    results, changed = [], {}
+    with job_product.exclusive_run(lock):
+        state = _load(latest, database, reviews_path)
+        for key in dict.fromkeys(keys):
+            try:
+                job, message, _ = _apply(state, key, action, BULK_NOTES[action])
+            except (ValueError, LookupError) as exc:
+                results.append({"job_key": key, "saved": False, "message": str(exc)})
+                continue
+            changed[id(job)] = False
+            results.append({"job_key": key, "saved": True, "message": message, "title": job["title"]})
+        if changed:
+            _save(state, changed, latest, database, reviews_path)
+    return {"results": results}
+
+
+def _load(latest, database, reviews_path):
+    with latest.open(encoding="utf-8") as stream:
+        report = json.load(stream)
+    return {
+        "report": report,
+        "reviews": applied_jobs.read_json(reviews_path, {}),
+        "ledger": job_product.ledger_with_lifecycle(
+            applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database),
+        "candidates": applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []}),
+        "aliases": job_product.history_aliases(),
+        "now": job_product.now(),
+    }
+
+
+def _apply(state, key, action, note):
+    """Check and record one review action on the loaded report; nothing is written here."""
+    report, reviews, ledger = state["report"], state["reviews"], state["ledger"]
+    candidate_data, (entries, problems) = state["candidates"], state["aliases"]
+    job = next((row for row in report["jobs"] if row["job_key"] == key), None)
+    if job is None:
+        raise LookupError("That job is no longer in the latest saved search.")
+    if action in {"applied", "not_applied"} and not applied_jobs.is_key_for(job["url"], key):
+        raise ValueError("Application status needs a recognized exact employer requisition.")
+    if action == "reset_history" and reviews.get(key, {}).get("application") != "user_not_applied":
+        raise ValueError("Only your own not-applied confirmation can be undone.")
+    if action == "not_applied":
+        if (applied_jobs.is_recorded(job, applied_jobs.recorded_keys(ledger))
+                or applied_jobs.review_confirms_application(reviews.get(key))):
+            raise ValueError("This requisition has a confirmed application; a not-applied review cannot override it.")
+        if job_search_agent.application_status(
+                job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
+                ledger.get("role_evidence", [])) == "possible":
+            raise ValueError("There is possible application evidence for this requisition; review it before proceeding.")
+        if problems:
+            raise ValueError("Employer aliases could not be read reliably; application history remains unresolved.")
+        if (applied_jobs.candidate_matches_with_aliases(candidate_data.get("candidates", []), job, entries)
+                or applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)):
+            raise ValueError("There is possible application evidence for an employer alias; review it before proceeding.")
+    review = reviews.setdefault(key, {})
+    previous = review.get("note", "")
+    now = state["now"]
+    updated_posting = False
+    if action == "recheck" or action in FLAGS:
+        try:
+            fresh = reread(job)
+            job.update(fresh)
+            if job["posting_status"] == "listed":
+                job.pop("model_selected_quotes", None)
+                job.pop("model_draft_error", None)
+                try:
+                    paragraphs = job_search_agent.resume_paragraphs(job_product.ROOT / "resumes")
+                    job_search_agent.annotate_job(job, paragraphs)
+                except (OSError, ValueError) as exc:
+                    job.update(resume_mentions={}, resume_evidence=[], keyword_coverage="not measured")
+                    job["resume_refresh_error"] = f"Could not refresh résumé evidence: {type(exc).__name__}"
+            status_message = job["checked_source"]
+            updated_posting = True
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            job["posting_status"] = "unverified"
+            job["checked_source"] = "Employer recheck did not complete."
+            status_message = f"Live employer verification unavailable: {exc}"
+    else:
+        status_message = "Saved locally; this does not submit or change an employer application."
+    if action in FLAGS:
+        review["flag"] = FLAGS[action]
+    elif action == "clear_flag":
+        review.pop("flag", None)
+    elif action == "reset_history":
+        review.pop("application", None)
+    elif action in {"applied", "not_applied"}:
+        review["application"] = {"applied": "confirmed", "not_applied": "user_not_applied"}[action]
+    if note.strip():
+        review["note"] = note.strip()
+    review["updated_at"] = now
+    entry = {"action": action, "at": now, "note": note.strip() or previous}
+    review["history"] = [*review.get("history", []), entry]
+    return job, status_message, updated_posting
+
+
+def _save(state, changed, latest, database, reviews_path):
+    """Rescreen changed and newly confirmed records, then persist the reviews and report together."""
+    report, reviews, ledger = state["report"], state["reviews"], state["ledger"]
+    confirmed = applied_jobs.recorded_keys(ledger)
+    for record in report["jobs"]:
+        if (id(record) in changed or "validation" not in record
+                or (record.get("application_status") != "confirmed"
+                    and (applied_jobs.is_recorded(record, confirmed)
+                         or applied_jobs.review_confirms_application(reviews.get(record["job_key"]))))):
+            job_product.apply_screening(record, state["candidates"], ledger, reviews.get(record["job_key"], {}),
+                                        state["now"] if changed.get(id(record))
+                                        else record.get("screened_at", report["completed_at"]),
+                                        aliases=state["aliases"])
+    job_product.update_screening_summary(report)
+    gmail_reader.write_private_json(reviews_path, reviews)
+    job_product.save_report_update(report, latest, database)

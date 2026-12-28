@@ -8,6 +8,7 @@ import json
 import re
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ import history_review
 import job_dashboard
 import job_fit
 import job_product
+import job_recheck
 from mobile_browser import BrowserUnavailable, launch
 from mobile_fixture import fit, running_dashboard, sample_report
 from test_job_validation import employer_job
@@ -84,7 +86,8 @@ class Rendering(unittest.TestCase):
             self.assertIn(text, html)
         self.assertEqual(html.count('class="button history-confirm" disabled'), 2)
         self.assertEqual(html.count('class="history-check"'), 2)
-        self.assertNotRegex(html, r"(?i)confirm all|select all|mark all|data-result-key|history-bulk")
+        self.assertEqual(html.count('class="history-select"'), 2)
+        self.assertNotRegex(html, r"(?i)confirm all|select all|mark all|data-result-key|class=\"history-select\" checked")
         self.assertEqual(html.count('rel="noopener noreferrer"'), 2)
         self.assertNotIn("Applied", html.replace("Nothing is applied", ""))
 
@@ -212,6 +215,58 @@ class Evidence(unittest.TestCase):
             self.assertTrue(result["matches"][0]["requisition_match"])
 
 
+class Receipts(unittest.TestCase):
+    def test_only_a_confirmation_naming_the_job_is_suggested_and_nothing_else_is_implied(self):
+        def email(subject, snippet="", sender="Example Careers <noreply@example.test>"):
+            return {"message_id": subject, "from": sender, "subject": subject, "snippet": snippet, "job_keys": []}
+
+        jobs = [posting(1, title="Data Engineer", requisition_id="R5550001"),
+                posting(2, title="Solutions Architect"), posting(3, title="Platform Lead"),
+                posting(4, title="Security Engineer", company="Other Corp")]
+        mail = [email("Thank you for applying", "Req ID: R5550001 at Example"),
+                email("We received your application for Solutions Architect", "Example"),
+                email("Complete your application for Platform Lead", "Example")]
+        found = history_review.receipts(jobs, mail, [])
+        self.assertEqual({key: level for key, (level, _) in found.items()},
+                         {jobs[0]["job_key"]: "named", jobs[1]["job_key"]: "title", jobs[2]["job_key"]: "possible"})
+        self.assertEqual(history_review.receipts([posting(5, title="Cloud Engineer")], mail[:1], [])[
+                             "greenhouse:example:5"], ("employer", 1))
+
+
+class Bulk(unittest.TestCase):
+    def test_each_ticked_job_gets_the_single_save_checks_and_not_applied_can_be_undone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = {name: root / f"{name}.json" for name in ("latest", "ledger", "candidates", "reviews")}
+            report = queue_report(3)
+            paths["latest"].write_text(json.dumps(report), encoding="utf-8")
+            keys = [row["job_key"] for row in report["jobs"]]
+            paths["ledger"].write_text(json.dumps({"confirmed": [{"job_key": keys[0]}]}), encoding="utf-8")
+            paths["candidates"].write_text('{"candidates": []}', encoding="utf-8")
+            options = {"latest": paths["latest"], "database": root / "search.sqlite3",
+                       "lock": root / "search.lock", "reviews_path": paths["reviews"]}
+
+            def bulk(action, chosen):
+                with patch.object(applied_jobs, "LEDGER", paths["ledger"]), \
+                     patch.object(applied_jobs, "CANDIDATES", paths["candidates"]), \
+                     patch.object(job_product, "exclusive_run", return_value=nullcontext()):
+                    result = job_recheck.update_jobs(chosen, action, **options)
+                return [item["saved"] for item in result["results"]]
+
+            def statuses():
+                saved = json.loads(paths["latest"].read_text(encoding="utf-8"))
+                found = {row["job_key"]: row["application_status"] for row in saved["jobs"]}
+                return [found[key] for key in keys]
+
+            self.assertEqual(bulk("not_applied", [*keys, "greenhouse:gone:1"]), [False, True, True, False])
+            self.assertEqual(statuses()[1:], ["user_not_applied", "user_not_applied"])
+            self.assertEqual(bulk("reset_history", keys), [False, True, True])
+            self.assertEqual(statuses()[1:], ["unknown", "unknown"])
+            self.assertEqual(bulk("applied", keys[1:2]), [True])
+            self.assertEqual(bulk("reset_history", keys[1:2]), [False])
+            self.assertEqual(statuses()[1], "confirmed")
+
+
 class PhoneCase(BrowserCase):
     """One dashboard per test; the review action is a recorder."""
 
@@ -298,6 +353,30 @@ class PhoneBehaviour(PhoneCase):
         second = page.locator("#history-review .history-row").nth(1)
         self.assertTrue(second.locator(".history-confirm").is_disabled(), "other rows are untouched")
         self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.errors, [])
+
+    def test_ticked_rows_are_listed_for_confirmation_saved_together_and_undoable(self):
+        calls = []
+
+        def bulk(keys, action, latest=None):
+            calls.append((action, keys))
+            return {"results": [{"job_key": key, "saved": True, "message": "m"} for key in keys]}
+
+        with patch.object(job_dashboard.job_recheck, "update_jobs", side_effect=bulk):
+            page = self.opened("iphone-15")
+            rows = page.locator("#history-review .history-row")
+            self.assertTrue(page.locator("#history-bulk-not").is_disabled())
+            rows.nth(0).locator(".history-select").check()
+            rows.nth(2).locator(".history-select").check()
+            page.locator("#history-bulk-not").click()
+            self.assertEqual(page.locator("#history-bulk-box li").count(), 2)
+            self.assertEqual(calls, [])
+            page.locator("#history-bulk-yes").click()
+            self.until(page, "document.querySelectorAll('.history-row[data-done=true]').length === 2")
+            page.locator("#history-undo").click()
+            self.until(page, "document.querySelectorAll('.history-row[data-done=true]').length === 0")
+        keys = [rows.nth(i).get_attribute("data-history-key") for i in (0, 2)]
+        self.assertEqual(calls, [("not_applied", keys), ("reset_history", keys)])
         self.assertEqual(self.errors, [])
 
     def test_show_more_reveals_the_remaining_rows_only(self):

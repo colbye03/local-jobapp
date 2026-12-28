@@ -85,9 +85,9 @@ def job_key(url):
     if host in {"remotive.com", "www.remotive.com"}:
         if len(parts) == 3 and parts[0] == "remote-jobs" and all(IDENTIFIER.fullmatch(x) for x in parts[1:]):
             return "remotive:" + ":".join(parts[1:])
-    identifiers = query.get("gh_jid", [])
-    if len(identifiers) == 1 and re.fullmatch(r"[0-9]{4,}", identifiers[0]):
-        return f"ghjid:{identifiers[0]}"  # an employer page embedding Greenhouse, whose ids are global
+    identifiers = set(query.get("gh_jid", []))  # some boards repeat the same id twice
+    if len(identifiers) == 1 and re.fullmatch(r"[0-9]{4,}", next(iter(identifiers))):
+        return f"ghjid:{identifiers.pop()}"  # an employer page embedding Greenhouse, whose ids are global
     return None
 
 
