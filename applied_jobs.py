@@ -64,9 +64,12 @@ def job_key(url):
     if host.endswith(".icims.com") and len(parts) >= 2 and parts[0] == "jobs" and re.fullmatch(r"[0-9]+", parts[1]):
         company = re.sub(r"^(?:us)?(?:careers|jobs|external|internal)-", "", host.split(".")[0])
         return f"icims:{company}:{parts[1]}" if IDENTIFIER.fullmatch(company) else None
-    if host in {"amazon.jobs", "www.amazon.jobs"} and len(parts) == 4 and parts[:2] == ["en", "jobs"]:
-        if re.fullmatch(r"[0-9]+", parts[2]) and IDENTIFIER.fullmatch(parts[3]):
+    if host in {"amazon.jobs", "www.amazon.jobs"} and len(parts) in {3, 4} and parts[:2] == ["en", "jobs"]:
+        if re.fullmatch(r"[0-9]+", parts[2]) and all(IDENTIFIER.fullmatch(x) for x in parts[3:]):
             return f"amazon:{parts[2]}"
+    if host == "jobs.careers.microsoft.com" and len(parts) in {4, 5} and parts[0] == "global" and parts[2] == "job":
+        if re.fullmatch(r"[0-9]{5,20}", parts[3]):
+            return f"msjob:{parts[3]}"  # the older careers site; its ids differ from apply.careers.microsoft.com
     if host == "careers.snowflake.com" and len(parts) == 5 and parts[:3] == ["us", "en", "job"]:
         if IDENTIFIER.fullmatch(parts[3]) and IDENTIFIER.fullmatch(parts[4]):
             return f"snowflake:{parts[3]}"

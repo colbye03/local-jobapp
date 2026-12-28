@@ -44,7 +44,9 @@ class ApplicationTests(unittest.TestCase):
                 ("https://careers-contoso.icims.com/jobs/4321/data-architect/job", "icims:contoso:4321"),
                 ("https://www.contoso.example/careers/opening?gh_jid=7788990", "ghjid:7788990"),
                 ("https://jobs.contoso.example/jobs?gh_jid=7788991&gh_jid=7788991", "ghjid:7788991"),
-                ("https://jobs.contoso.example/jobs?gh_jid=7788991&gh_jid=7788992", None)):
+                ("https://jobs.contoso.example/jobs?gh_jid=7788991&gh_jid=7788992", None),
+                ("https://amazon.jobs/en/jobs/2876541?cmpid=x", "amazon:2876541"),
+                ("https://jobs.careers.microsoft.com/global/en/job/1804467/Cloud-Architect", "msjob:1804467")):
             with self.subTest(url):
                 self.assertEqual(applied.job_key(url), key)
         embedded = {"url": "https://www.contoso.example/careers/opening?gh_jid=7788990"}

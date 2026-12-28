@@ -1013,6 +1013,9 @@ def _score_compensation(ctx):
     if pay.get("basis") == "published_salary":
         ctx.caution("pay_basis", "The employer publishes a salary range without calling it base pay; confirm it is "
                                  "base salary.", caps=False)
+    elif pay.get("basis") in {"hourly", "monthly"}:
+        ctx.caution("pay_converted", f"Pay is annualized from a {pay['basis']} rate; confirm the contract type, "
+                                     "benefits and annual base.", caps=pay["basis"] == "hourly")
     if high < target:
         ceiling = settings["below_target_recommendation"]
         text = f"The published band does not reach your {_money(target)} base target."
@@ -1322,7 +1325,10 @@ def _apply_gates(ctx, status, style, short):
     if pay.get("status") in {"meets", "overlaps", "below"} and ceiling is not None:
         minimum = profile["compensation"]["minimum_base"]
         if pay["status"] == "below" or ceiling < minimum:
-            if verified:
+            if pay.get("basis") == "hourly":
+                ctx.caution("pay_hourly_below", f"The hourly rate annualizes to at most {_money(ceiling)}, below your "
+                                                f"{_money(minimum)} minimum; confirm contract terms before applying.")
+            elif verified:
                 ctx.exclude("pay_below_minimum", f"Verified base pay tops out at {_money(ceiling)}, below your "
                                                  f"{_money(minimum)} minimum.")
             else:
@@ -1337,7 +1343,9 @@ def _apply_gates(ctx, status, style, short):
                                                  "no remote option is mentioned.")
     remote_verified = verified and place.get("arrangement") == "remote"
     for phrase in profile["disqualifying_criteria"]:
-        found = re.search(re.escape(phrase), ctx.text, re.I)
+        found = next((match for match in re.finditer(re.escape(phrase), ctx.text, re.I)
+                      if not re.search(r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}$",
+                                       ctx.text[max(0, match.start() - 40):match.start()], re.I)), None)
         if not found:
             continue
         if remote_verified:

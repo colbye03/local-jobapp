@@ -527,6 +527,41 @@ class ValidationTests(unittest.TestCase):
                 result = job_validation.location_check(employer_job(location=location, description=description))
                 self.assertEqual(result["eligibility"], expected)
 
+    def test_us_wide_remote_wording_verifies_without_counting_company_footprint(self):
+        verified = (
+            "This position is fully remote for candidates anywhere in the United States.",
+            "You will work remotely from the U.S. alongside colleagues in Toronto.",
+            "This is a remote role; you may work from home anywhere in Texas.",
+            "Remote hiring is open to residents of Arizona, Florida, Texas and Washington.",
+        )
+        unverified = (
+            "Our teams work remotely across the United States.",
+            "You will support customers across the United States from a remote office.",
+            "This role is remote in the United States, but only in certain states.",
+            "Fully remote candidates in the United States are not eligible.",
+        )
+        for description in verified:
+            with self.subTest(description=description):
+                result = job_validation.location_check(employer_job(location="Remote - US", description=description))
+                self.assertEqual(result["status"], "verified")
+        for description in unverified:
+            with self.subTest(description=description):
+                result = job_validation.location_check(employer_job(location="Remote - US", description=description))
+                self.assertNotEqual(result["status"], "verified")
+
+    def test_monthly_and_hourly_rates_are_annualized_without_excluding_hourly_roles(self):
+        for description, low, high, basis in (
+            ("Base pay is $17,500 to $19,000 per month.", 210000, 228000, "monthly"),
+            ("The pay rate is $65 to $75 per hour.", 135200, 156000, "hourly"),
+            ("On-target earnings are $300,000, consisting of a $210,000 base salary and $90,000 in variable pay.",
+             210000, 210000, "base"),
+        ):
+            with self.subTest(description=description):
+                result = job_validation.screen(employer_job(location="Remote - Texas", description=description))
+                self.assertEqual((result["pay"].get("low"), result["pay"].get("high"), result["pay"]["basis"]),
+                                 (low, high, basis))
+                self.assertNotEqual(result["lane"], "excluded")
+
     def test_product_availability_does_not_verify_remote_work_eligibility(self):
         job = employer_job(location="Remote - US",
                            description="Our products are available in Texas. "

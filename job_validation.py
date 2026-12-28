@@ -11,7 +11,7 @@ import candidate_profile
 import pay_statements
 
 # Bump when screening evidence semantics change so saved validations are recomputed, not reused.
-RULES_VERSION = "validation-2.0"
+RULES_VERSION = "validation-2.1"
 MIN_BASE = 170_000
 TARGET_BASE = 190_000
 PRIORITY_BASE = 200_000
@@ -236,6 +236,65 @@ def _state_names(text):
 def _state_pattern(state):
     abbreviation = next(abbr for name, abbr in STATES if name == state)
     return rf"(?:(?i:\b{re.escape(state)}\b)|\b{abbreviation}\b)"
+
+
+_REMOTE_CUE = re.compile(
+    r"\bremote(?:ly)?\b|\bfrom\s+(?:your\s+(?:own\s+)?)?home\b|\bhome[\s-]based\b|\btelecommut\w*|"
+    r"\blive\s+(?:wherever|anywhere)\b", re.I)
+_US_NAME = r"(?:United\s+States(?:\s+of\s+America)?|(?-i:USA?)(?![\w]))"
+_US_SCOPE = re.compile(
+    rf"\bany(?:where|place)\s+(?:(?:in|within|across)\s+)?(?:the\s+)?(?:(?:continental|contiguous)\s+)?"
+    rf"(?:{_US_NAME}|country\b)"
+    rf"|\bany\s+(?:(?:US|U\.S\.)\s+)?state\b|\bnationwide\b|\ball\s+50\s+(?:US\s+)?states\b"
+    rf"|\b(?:in|from|within|across|throughout)\s+(?:the\s+)?(?:(?:continental|contiguous)\s+)?{_US_NAME}"
+    rf"|\bwherever\s+you\s+(?:like|are|want|choose)\s+in\s+(?:the\s+)?{_US_NAME}"
+    rf"|(?<![\w]){_US_NAME}[\s-]*(?:based\b|remote\b)|\bremote[\s-]+{_US_NAME}", re.I)
+_ROLE_BINDING = re.compile(
+    r"\b(?:role|position|job|opportunity|opening|candidates?|applicants?|you|your|residents?|hiring|eligible|"
+    r"open\s+to|people)\b|\b(?:fully|100%)\s*-?\s*remote\b|^\W*remote\b|"
+    r"\bremote(?:ly)?\s+(?:from|in|within|across)\b|\bwork(?:ing)?\s+remotely\b", re.I)
+_ROLE_IS_REMOTE = re.compile(
+    r"\b(?:this|the)\s+(?:role|position|job|opportunity|opening)\s+is\s+(?:a\s+)?(?:(?:fully|100%)\s+)?remote\b|"
+    r"\b(?:this|it)\s+is\s+a\s+(?:(?:fully|100%)\s+)?remote\s+(?:US\s+)?(?:role|position|job|opportunity)\b|"
+    r"^\W*(?:fully|100%)\s+remote\b", re.I)
+_SCOPE_BLOCK = re.compile(
+    r"\b(?:not|no|never|cannot|can't|won't|unable|ineligible|except|excluding|excludes?|hybrid|on[\s-]?site|"
+    r"in[\s-](?:the[\s-])?office|days?\s+(?:a|per|each)\s+week)\b", re.I)
+_SCOPE_BENIGN = re.compile(
+    r"\b(?:customers?|clients?|accounts?|offices?|headquarter\w*|sites?|territory|market|"
+    r"our\s+(?:teams?|company|employees|workforce|partners)|(?:we|company)\s+(?:have|has|operates?|serves?))\b", re.I)
+_STATES_LIMITED = re.compile(
+    r"\b(?:eligible|approved|registered|certain|select|specific|limited|many|most|some|several|listed)\s+"
+    r"(?:(?:US|list\s+of)\s+)?states?\b|\bstates?\s+(?:where|in\s+which)\b|\beligible\s+state\s+list\b", re.I)
+_ELIGIBLE_LIST = re.compile(
+    rf"\b(?:open|available)\s+to\s+(?:residents|candidates|applicants|people)\s+"
+    rf"(?:of|in|from|who\s+(?:live|reside)\s+in)\s+(?P<states>{_STATE_LIST})", re.I)
+
+
+def affirmative_remote(description, home_state, us_headline):
+    """The sentence saying the role itself is remote and open to the home state, or ""."""
+    text = re.sub(r"\bU\.\s?S\.(?:\s?A\.)?", "US", str(description or ""))
+    if _STATES_LIMITED.search(text):
+        return ""
+    home = _state_pattern(home_state)
+    home_scope = re.compile(
+        rf"(?i:\b(?:anywhere\s+(?:in|within)|live[sd]?\s+in|living\s+in|resid(?:e|es|ing)\s+in|based\s+in|"
+        rf"(?:candidates?|applicants?|people|employees|residents?)\s+(?:in|from|of)|including)\s+"
+        rf"(?:the\s+state\s+of\s+)?){home}|{home}(?i:[\s-]+(?:residents?|candidates?|applicants?)\b)")
+    for clause in re.split(r"[.!?](?=\s|$)|[;:\n]|\s+but\s+|\s+however,?\s+", text):
+        if _SCOPE_BLOCK.search(clause):
+            continue
+        listed = _ELIGIBLE_LIST.search(clause)
+        if us_headline and listed and home_state in _state_names(listed.group("states")):
+            return clause.strip()
+        if us_headline and _ROLE_IS_REMOTE.search(clause):
+            return clause.strip()
+        if not (_REMOTE_CUE.search(clause) and _ROLE_BINDING.search(clause)):
+            continue
+        scope = _US_SCOPE.search(clause) or home_scope.search(clause)
+        if scope and not _SCOPE_BENIGN.search(clause[:scope.start()]):
+            return clause.strip()
+    return ""
 
 
 def _remote_for_state(text, state):
@@ -1271,10 +1330,13 @@ def _stated_location_check(job, profile):
     allowed_home = next((item for item in restrictions if home_state in item["states"]), None) or stated_home
     affirmative = next((match for match in _STATE_AFFIRMATIVE.finditer(description)
                         if home_state in _state_names(match.group("states"))), None)
-    positive = bool(remote or nationwide or job.get("plain_us_remote") or allowed_home
-                    or affirmative or local_parts)
     us_remote_claim = (re.search(r"\bremote\b", location, re.I) and
                        re.search(r"\b(?:United States|U\.?S\.?A?)\b", location, re.I))
+    us_headline = bool(us_remote_claim or (workplace == "remote" and re.search(
+        r"(?i:\bUnited States\b|\bU\.S\.?)|\bUSA?\b", location)))
+    stated_remote = affirmative_remote(description, home_state, us_headline)
+    positive = bool(remote or nationwide or job.get("plain_us_remote") or allowed_home
+                    or affirmative or local_parts or stated_remote)
     role_location_claim = re.search(
         rf"\b(?:this|the) (?:role|position) (?:is|may be|can be|will be)\s+"
         rf"(?:also\s+)?(?:(?:based|located)\s+in\s+{_state_pattern(home_state)}|"
@@ -1326,6 +1388,10 @@ def _stated_location_check(job, profile):
             return {"status": "verified", "eligibility": "verified_eligible", "arrangement": "remote",
                     "evidence": affirmative.group(),
                     "detail": f"Employer explicitly allows {home_state} residents to apply remotely."}
+        if stated_remote and not limitation and not job.get("remote_region_conflict"):
+            return {"status": "verified", "eligibility": "verified_eligible", "arrangement": "remote",
+                    "evidence": stated_remote,
+                    "detail": f"Employer states the role is remote and open to candidates in {home_state}."}
         if (workplace == "remote" or re.search(r"\bremote\b", location, re.I)) and re.search(
                 r"(?i:\bUnited States\b|\bU\.S\.?\b)|\bUS\b", location):
             return {"status": "unclear", "eligibility": "likely_eligible", "arrangement": "remote",
@@ -1335,8 +1401,9 @@ def _stated_location_check(job, profile):
         if part in local_parts:
             onsite = re.search(r"\bon[\s-]?site\b|\bin[\s-]office\b", part, re.I)
             hybrid = re.search(r"\bhybrid\b", part, re.I) or re.search(
-                r"\bhybrid (?:work (?:model|schedule|arrangement)|schedule|role|position|arrangement)\b"
-                r"|\b(?:role|position|work model) is hybrid\b", description, re.I,
+                r"\bhybrid (?:work (?:model|schedule|arrangement)|schedule|role|position|arrangement|from|out of)\b"
+                r"|\b(?:role|position|work (?:model|arrangement|style)) is hybrid\b"
+                r"|\bwork (?:arrangement|model|style)\s*:\s*hybrid\b|\bthis is a hybrid\b", description, re.I,
             )
             if ((workplace == "hybrid" and onsite) or (workplace == "on-site" and hybrid)
                     or (workplace == "remote" and (onsite or hybrid))):
@@ -1426,10 +1493,19 @@ def base_pay_check(job, location, profile=None):
     elif ranges:
         problem = f"Multiple base ranges; the applicable {home_state} band could not be isolated."
     elif home_state and "detail" not in pay and job.get("employer_posting"):
-        statements = pay_statements.find_statements(description, _PayStates, home_state,
-                                                    _home_cities(profile, home_state))
+        title = str(job.get("title") or "")
+        statements = pay_statements.find_statements(f"{title}\n{description}" if "$" in title else description,
+                                                    _PayStates, home_state, _home_cities(profile, home_state))
         low, high, evidence, basis, problem = pay_statements.choose(
             statements, description, settings["minimum_base"], settings["target_base"])
+        structured = job.get("structured_pay")
+        if not evidence and not statements and isinstance(structured, dict) \
+                and structured.get("currency") == "USD" and structured.get("interval") in {"year", "hour"} \
+                and isinstance(structured.get("min"), int) and isinstance(structured.get("max"), int):
+            factor = 2080 if structured["interval"] == "hour" else 1
+            low, high = structured["min"] * factor, structured["max"] * factor
+            evidence = f"Employer-published pay: ${structured['min']:,} - ${structured['max']:,} per {structured['interval']}"
+            basis = "hourly" if factor > 1 else "published_salary"
         if evidence:
             chosen = (low, high, evidence)
         else:
@@ -1445,7 +1521,8 @@ def base_pay_check(job, location, profile=None):
         pay.update(evidence=evidence, basis=basis, region_status="candidate_region")
         pay["target_status"] = ("meets" if low is not None and low >= target else
                                 "below" if high is not None and high < target else "overlaps")
-        label = "base" if basis == "base" else "salary"
+        label = {"base": "base", "hourly": "hourly (annualized) pay",
+                 "monthly": "monthly (annualized) pay"}.get(basis, "salary")
         if high is not None and high < minimum:
             pay.update(status="below", detail=f"Published annual {label} ceiling is below ${minimum:,}.")
         elif low is not None and low >= minimum:
@@ -1495,7 +1572,9 @@ def pay_band(pay):
         return ""
     amount = (f"Up to ${high:,}" if low is None else f"From ${low:,}" if high is None
               else f"${low:,}" if low == high else f"${low:,}–${high:,}")
-    return f"{amount} annual {'salary (not labelled base)' if pay.get('basis') == 'published_salary' else 'base'}"
+    suffix = {"published_salary": "salary (not labelled base)", "hourly": "from an hourly rate (2,080 hours)",
+              "monthly": "from a monthly rate"}.get(pay.get("basis"), "base")
+    return f"{amount} annual {suffix}"
 
 
 def qualification_heading_kind(line):
@@ -1671,7 +1750,8 @@ def screen(job, review=None, profile=None):
         "Already applied to this requisition." if job.get("application_status") == "confirmed" else
         "Employer no longer lists this exact posting." if posting == "closed" else
         location["detail"] if location["status"] == "excluded" else
-        pay["detail"] if pay["status"] == "below" and location["status"] == "verified" else ""
+        pay["detail"] if pay["status"] == "below" and location["status"] == "verified"
+        and pay.get("basis") != "hourly" else ""
     )
     if posting != "listed":
         blockers.append("Employer posting availability is not confirmed.")

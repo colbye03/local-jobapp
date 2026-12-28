@@ -79,6 +79,12 @@ class PolicyTests(unittest.TestCase):
         for ambiguous in ("United States", "Distributed", "Central - United States", "Remote - Americas"):
             self.assertEqual(decide(ambiguous), "verify", ambiguous)
 
+    def test_state_wide_and_remote_office_city_locations_are_kept_for_screening(self):
+        decide = job_search_agent.location_decision
+        self.assertEqual(decide("Texas"), "verify")
+        self.assertEqual(decide("Seattle, WA", "remote"), "verify")
+        self.assertEqual(decide("Remote - California", "remote"), "reject")
+
     def test_pipe_separated_locations_are_retained_for_full_screening(self):
         decide = job_search_agent.location_decision
         for location in (

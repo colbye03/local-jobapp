@@ -282,6 +282,8 @@ def location_decision(location, workplace=""):
         if OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part) or NON_US.search(part) \
                 or REGIONAL_EXCLUDED.search(part):
             return False
+        if re.fullmatch(r"\W*(?:texas|tx)(?:\W+(?:united states|usa|us|u\.s\.?))?\W*", part, re.I):
+            return True  # a state-wide location names no city to rule out
         if TEXAS_ANY.search(part) and not re.search(r"\bremote\b", part, re.I):
             return False
         region = REMOTE_REGION.match(part)
@@ -291,9 +293,11 @@ def location_decision(location, workplace=""):
 
     if any(ambiguous(part) for part in parts):
         return accepted() if workplace == "remote" else "verify"
+    # A remote posting that names a U.S. city without saying "remote" there is usually naming an office.
     if workplace == "remote" and not any(
-            OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part) or NON_US.search(part)
-            or REGIONAL_EXCLUDED.search(part) for part in parts):
+            NON_US.search(part) or REGIONAL_EXCLUDED.search(part)
+            or (re.search(r"\bremote\b", part, re.I)
+                and (OTHER_STATES.search(part) or OTHER_STATE_CODES.search(part))) for part in parts):
         return "verify"
     return "reject"
 

@@ -708,6 +708,8 @@ class DecisionTests(unittest.TestCase):
         self.assertGreaterEqual(good["total"], 70)
         self.assertEqual(good["recommendation"], "SKIP")
         self.assertIn("disqualifying_phrase", codes(good["exclusions"]))
+        negated = evaluate(make_job(description=description(BAND, "No relocation is required.")))
+        self.assertNotIn("disqualifying_phrase", codes(negated["exclusions"]))
 
     def test_confirmed_prior_application_is_never_apply(self):
         for total_boost in (make_job(), make_job(description=description(BAND, "Remote-friendly team."))):

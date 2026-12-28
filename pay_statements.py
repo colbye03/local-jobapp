@@ -58,6 +58,7 @@ _QUALIFIER_AFTER = re.compile(
     r"(?:(?:in|of|as)\s+)?(?:an?\s+)?(?:annual(?:ized)?\s+)?"
     r"(?P<word>base(?:\s+(?:salary|pay|compensation))?\b|OTE\b|on[\s-]target\w*|total\s+(?:target\s+)?"
     r"(?:comp(?:ensation)?|cash|rewards)\b|(?:sign[\s-]?on\s+)?bonus\w*|equity\b|stock\b|RSUs?\b|stipend\w*|"
+    r"variable\s+(?:pay|comp(?:ensation)?|component|bonus|incentive)\b|commissions?\b|"
     r"(?:in\s+)?funding\b|(?:in\s+)?revenue\b|ARR\b|allowance\b|budget\b|salary\b)", re.I)
 _UNIT_AFTER = re.compile(
     r"^\s*(?:(?:USD)\s*)?(?:\)\s*)?(?:(?:per|an?|each|/)\s*(?P<per>hour|hr|month|mo|week|wk|day|year|yr|annum)\b|"
@@ -106,7 +107,9 @@ def _groups(clause):
         if join and join["sep"].lower() == "and" and not re.search(r"\bbetween\b[^$\d]{0,40}$",
                                                                   clause[:first.start()], re.I):
             join = None
-        if join and (_has_currency(first) or _has_currency(second)):
+        compact = join and (second["mult"] or "").strip().lower() == "k" and re.search(
+            r"\b(?:salary|base|pay|comp|compensation)\b", clause, re.I)
+        if join and (_has_currency(first) or _has_currency(second) or compact):
             yield first.start(), second.end(), [first, second], join["sep"].lower()
             index += 2
             continue
@@ -142,7 +145,7 @@ def _kind(clause, start, end, heading, previous, line):
     qualifier = _QUALIFIER_AFTER.match(clause[end:end + 60])
     if qualifier:
         word = qualifier["word"].lower()
-        composite = re.match(r"\s*(?:plus|and|\+|&|\))", clause[end + qualifier.end():])
+        composite = re.match(r"\s*(?:plus|and|\+|&|\))(?!\s*(?:US)?\$?\s*\d)", clause[end + qualifier.end():])
         if word.startswith("base") and not (composite and _last_keyword(clause[:start], previous) == "ote"):
             return "base"
         if word.startswith(("ote", "on-target", "on target", "total")):
@@ -151,6 +154,8 @@ def _kind(clause, start, end, heading, previous, line):
             return "other"
     before = clause[:start]
     kind = _last_keyword(before, previous)
+    if not kind and before.rstrip().endswith(":") and _last_keyword(previous) in {"base", "salary"}:
+        return _last_keyword(previous)  # a location label under a pay heading
     if not kind and len(before.strip(" :-–—$")) <= 40:
         kind = _last_keyword(heading)
     if _PUBLISHED_LINE.match(line):
@@ -198,7 +203,10 @@ def _scope(clause, heading, states, home_state, home_cities):
         return named, others
 
     named, others = places(clause)
-    if not named and not others and heading and len(heading) <= 120:
+    label = heading and len(heading) <= 120 and (
+        not heading.rstrip().endswith((".", "!", "?"))
+        or re.search(r"\b(?:salar\w*|pay|compensation|ranges?|base)\b", heading, re.I))
+    if not named and not others and label:
         named, others = places(heading)
     if len(named) > 1:
         return "ambiguous", ""
@@ -242,11 +250,15 @@ def find_statements(description, states, home_state, home_cities=""):
                                  else (value, value))
                 ceiling = high if high is not None else low
                 scope, region = _scope(clause, heading, states, home_state, home_cities)
+                unit = _unit(clause, start, end, ceiling)
+                kind = _kind(clause, start, end, heading, previous, line)
+                if kind == "other" and unit == "hourly" and re.search(r"\brate\b", clause, re.I):
+                    kind = "salary"
                 statements.append(Statement(
-                    low, high, _kind(clause, start, end, heading, previous, line),
-                    _unit(clause, start, end, ceiling), _currency(clause, start, end, matches), scope, region,
+                    low, high, kind, unit, _currency(clause, start, end, matches), scope, region,
                     clause.strip() if len(clause) <= 400 else clause[max(0, start - 150):end + 150].strip()))
-            previous = clause
+            if _last_keyword(clause):
+                previous = clause
         # Rows of a pay table share the heading above them, so a priced line does not replace it.
         if not priced:
             heading = line if len(line) <= 160 else ""
@@ -260,12 +272,25 @@ def _verdict(high, low, minimum, target):
     return "below" if ceiling < minimum else "target" if ceiling >= target else "middle"
 
 
+_PER_YEAR = {"monthly": 12, "hourly": 2080}
+
+
 def choose(statements, description, minimum, target):
     """(low, high, evidence, basis, problem) for the annual US range that applies, or a reason there is none."""
-    annual = [item for item in statements if item.unit == "annual" and item.currency == "USD"
-              and item.kind in {"base", "salary"} and (item.high or item.low or 0) >= 30_000]
-    if any(item.unit == "hourly" and re.search(r"\bcontract\b", item.evidence, re.I) for item in statements):
+    def usable(item, unit):
+        return item.unit == unit and item.currency == "USD" and item.kind in {"base", "salary"}
+
+    contract_hourly = any(item.unit == "hourly" and re.search(r"\bcontract\b", item.evidence, re.I)
+                          for item in statements)
+    annual = [item for item in statements if usable(item, "annual") and (item.high or item.low or 0) >= 30_000]
+    if contract_hourly and annual:
         return None, None, "", "", "Both a contract hourly rate and an annual figure are posted; confirm the terms."
+    converted = ""
+    for unit, factor in _PER_YEAR.items():
+        if not annual and (rates := [item for item in statements if usable(item, unit)]):
+            annual = [item._replace(low=item.low and item.low * factor, high=item.high and item.high * factor,
+                                    unit="annual") for item in rates]
+            converted = unit
     others = sorted({item.region for item in annual if item.scope == "other"})
     applicable = [item for item in annual if item.scope in {"home", "general"}]
     home = [item for item in applicable if item.scope == "home"]
@@ -294,4 +319,5 @@ def choose(statements, description, minimum, target):
     if high is None and low is not None and low < target:
         return None, None, "", "", "Only a starting salary is posted; confirm the top of the range."
     chosen = next(item for item in applicable if (item.low, item.high) in ranges)
-    return low, high, chosen.evidence, "base" if base else "published_salary", ""
+    basis = converted or ("base" if base else "published_salary")
+    return low, high, chosen.evidence, basis, ""
