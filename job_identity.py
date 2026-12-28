@@ -307,6 +307,13 @@ class _Groups:
         self.members[low].extend(self.members.pop(high))
 
 
+def _requisitions_conflict(jobs, groups, first, second):
+    """A shared page URL never merges postings that name different requisitions."""
+    left, right = ({requisition_key(jobs[i].get("requisition_id")) for i in groups.members[groups.find(item)]} - {""}
+                   for item in (first, second))
+    return bool(left and right and not left & right)
+
+
 def _anchored(indexes, jobs):
     """True for a group that is one specific posting: it has a requisition id or is an employer posting."""
     return any(requisition_key(jobs[i].get("requisition_id")) or is_employer_posting(jobs[i]) for i in indexes)
@@ -388,10 +395,10 @@ def deduplicate(jobs):
     owner = {}
     for index, job in enumerate(jobs):
         for key in strong_keys(job):
-            if key in owner:
-                groups.union(owner[key], index)
-            else:
+            if key not in owner:
                 owner[key] = index
+            elif not (key.startswith("url|") and _requisitions_conflict(jobs, groups, owner[key], index)):
+                groups.union(owner[key], index)
     _merge_soft(jobs, groups)
     _merge_unknown_location(jobs, groups)
 

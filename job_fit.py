@@ -16,7 +16,9 @@ import re
 import zipfile
 from xml.etree import ElementTree
 
+import applied_jobs
 import candidate_profile
+import job_identity
 import job_search_agent
 import job_validation
 
@@ -1179,20 +1181,16 @@ def _norm_company(name):
     return SPACE.sub(" ", _ORG_SUFFIX.sub(" ", _slug(name))).strip()
 
 
-def _norm_title(title):
-    words = []
-    for word in _slug(re.sub(r"[(\[][^)\]]*[)\]]", " ", str(title or ""))).split():
-        word = {"sr": "senior", "jr": "junior"}.get(word, word)
-        words.append(word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word)
-    return " ".join(words)
+def _title_words(title):
+    return [word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+            for word in job_identity.title_tokens(title)]
 
 
 def _norm_location(location):
     text = str(location or "")
-    if _REMOTE_WORD.search(text):
-        return "remote"
     words = [{"texas": "tx"}.get(word, word) for word in _slug(text).split()]
-    return " ".join(word for word in words if word not in {"united", "states", "usa", "us", "hybrid", "onsite"})
+    rest = [word for word in words if word not in {"united", "states", "usa", "us", "hybrid", "onsite", "remote"}]
+    return " ".join((["remote"] if _REMOTE_WORD.search(text) else []) + rest)
 
 
 def _key(job):
@@ -1207,15 +1205,29 @@ def _duplicate_kind(job, other, semantic):
     company = _norm_company(job.get("company"))
     if not company or company != _norm_company(other.get("company")):
         return None
-    requisition = str(job.get("requisition_id") or "").strip().casefold()
-    if requisition and requisition == str(other.get("requisition_id") or "").strip().casefold():
+    requisition, other_requisition = (re.sub(r"[^a-z0-9]", "", str(item.get("requisition_id") or "").casefold())
+                                      for item in (job, other))
+    if requisition and requisition == other_requisition:
         return "same_requisition"
+    posting, other_posting = (applied_jobs.job_key(str(item.get("url") or "")) for item in (job, other))
+    number, other_number = (applied_jobs.greenhouse_number(key) for key in (posting, other_posting))
+    if posting and (posting == other_posting or number and number == other_number):
+        return "same_requisition"
+    # Two employer identifiers that differ name two different openings, however alike the text is.
+    if requisition and other_requisition:
+        return None
+    if posting and other_posting and (number and other_number
+                                      or posting.split(":")[0] == other_posting.split(":")[0]):
+        return None
     place, other_place = _norm_location(job.get("location")), _norm_location(other.get("location"))
-    title = _norm_title(job.get("title"))
-    if title and title == _norm_title(other.get("title")) and place and place == other_place:
+    words, other_words = _title_words(job.get("title")), _title_words(other.get("title"))
+    if words and words == other_words and place and place == other_place:
         return "same_posting"
     text, other_text = str(job.get("description") or ""), str(other.get("description") or "")
-    if (min(len(text), len(other_text)) >= MIN_SIMILAR_CHARS and (not place or not other_place or place == other_place)
+    related = bool(words and other_words) and (set(words) <= set(other_words) or set(other_words) <= set(words)) \
+        and job_identity.title_levels(job.get("title")) == job_identity.title_levels(other.get("title"))
+    if (related and min(len(text), len(other_text)) >= MIN_SIMILAR_CHARS
+            and (not place or not other_place or place == other_place)
             and semantic.similarity(text, other_text) >= SIMILAR_DESCRIPTION):
         return "similar_description"
     return None

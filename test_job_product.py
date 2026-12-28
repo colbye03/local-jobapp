@@ -475,12 +475,18 @@ class FitIntegrationTests(unittest.TestCase):
 
     def test_cross_source_duplicates_are_not_both_recommended(self):
         original, copy = self.posting(1), self.posting(2)
-        copy["source"] = "Greenhouse: databricks (mirror)"
-        reviews = {f"greenhouse:databricks:{n}": {"application": "user_not_applied"} for n in (1, 2)}
+        copy.update(url="https://mirror.example.test/jobs/1", source="Aggregator mirror", employer_posting=False)
+        reviews = {key: {"application": "user_not_applied"}
+                   for key in ("greenhouse:databricks:1", copy["url"])}
         report = self.report([original, copy], reviews=reviews)
         recommendations = sorted(item["recommendation"] for item in report["jobs"])
         self.assertEqual(recommendations.count("APPLY"), 1)
         self.assertTrue(all(item["fit"]["duplicates"] for item in report["jobs"]))
+
+    def test_different_requisitions_with_the_same_title_are_both_recommended(self):
+        reviews = {f"greenhouse:databricks:{n}": {"application": "user_not_applied"} for n in (1, 2)}
+        report = self.report([self.posting(1), self.posting(2)], reviews=reviews)
+        self.assertEqual([item["recommendation"] for item in report["jobs"]], ["APPLY", "APPLY"])
 
     def test_sort_keeps_lanes_and_orders_within_a_lane_by_fit(self):
         def stub(lane, total, company):
