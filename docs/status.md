@@ -6,7 +6,10 @@ This page is meant for a reviewer. It states what exists, how it was checked, an
 commute, drive-time or distance conditions now require geographic review rather than assuming a candidate's commute or
 rejecting an unmeasured distance. Unrecognized places in explicit residency requirements and exclusion-from-consideration
 wording also require review. The evidence includes the posting statement. Optional proximity, conditional requirements
-and occasional work travel are not themselves a mandatory commute. Saved validation and fit versions are invalidated;
+and occasional work travel are not themselves a mandatory commute. Explicit residency, relocation and home-address
+requirements do not depend on place-name capitalization. An ambiguous "work in X" requires independent geographic
+evidence rather than treating a capitalized technology or discipline as a place; "work remotely from home" does not
+add an unknown-place restriction. Saved validation and fit versions are invalidated;
 application preparation and approval independently re-screen geographic evidence. These are deterministic textual
 rules, not geocoding or proof of candidate eligibility: unfamiliar wording, conditional scope and ambiguous places can
 still require human review. The synthetic holdout is development evidence, not a population accuracy estimate. Nothing

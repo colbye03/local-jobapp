@@ -4,6 +4,40 @@ from test_job_fit import description, evaluate, make_job
 
 
 class GeographicProximityTests(unittest.TestCase):
+    def test_spatial_requirements_do_not_depend_on_place_capitalization(self):
+        for place in ("qwerton", "Qwerton", "QWERTON", "blargford", "lower brenshire"):
+            for statement in (
+                f"This role requires residency in {place}.",
+                f"Applicants must relocate to {place}.",
+                f"You must have your permanent home address in {place}.",
+                f"The employee must work remotely from {place}.",
+            ):
+                with self.subTest(statement=statement):
+                    job = make_job(location="Remote - Texas", description=description(extra=statement))
+                    self.assertEqual(job["validation"]["location"]["eligibility"], "eligibility_unknown")
+                    self.assertIn(statement.rstrip("."), job["validation"]["location"]["evidence"])
+                    self.assertIn(evaluate(job)["recommendation"], ("NEEDS VERIFICATION", "SKIP"))
+
+    def test_work_in_a_technology_is_not_a_location_requirement(self):
+        for technology in ("Python", "python", "Rust", "C++", "a distributed system"):
+            for action in ("work in", "work remotely in"):
+                statement = f"Candidates must {action} {technology}."
+                with self.subTest(statement=statement):
+                    job = make_job(location="Remote - Texas", description=description(extra=statement))
+                    self.assertEqual(job["validation"]["location"]["eligibility"], "verified_eligible")
+                    self.assertNotIn("location_unverified", {item["code"] for item in evaluate(job)["blockers"]})
+
+        for statement in (
+            "The employee must work remotely from home.",
+            "Our customers must reside in qwerton.",
+            "Applicants do not need to relocate to blargford.",
+            "This role prefers residency in qwerton.",
+            "Relocation to blargford is optional.",
+        ):
+            with self.subTest(statement=statement):
+                job = make_job(location="Remote - Texas", description=description(extra=statement))
+                self.assertEqual(job["validation"]["location"]["eligibility"], "verified_eligible")
+
     def test_mandatory_proximity_and_unknown_residency_require_review(self):
         statements = (
             "Candidates must be within a two-hour commute of Boston.",

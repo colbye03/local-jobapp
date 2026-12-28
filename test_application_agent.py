@@ -750,7 +750,9 @@ class ApplicationAgentRouteTests(unittest.TestCase):
                           "Residing outside Tessmark Territory disqualifies applicants.",
                           "Current residence must be within easy reach of our San Francisco headquarters.",
                           "Individuals living outside Orlund Canton are not eligible.",
-                          "You must have your permanent home address in Tessmark Territory."):
+                          "You must have your permanent home address in Tessmark Territory.",
+                          "This role requires residency in qwerton.",
+                          "Applicants must relocate to blargford."):
             edited = copy.deepcopy(self.f.job)
             edited["description"] += "\n" + statement
             legacy = copy.deepcopy(edited)
@@ -806,6 +808,8 @@ class ApplicationAgentRouteTests(unittest.TestCase):
             "Current residence must be within easy reach of our San Francisco headquarters.",
             "Individuals living outside Orlund Canton are not eligible.",
             "You must have your permanent home address in Tessmark Territory.",
+            "This role requires residency in qwerton.",
+            "Applicants must relocate to blargford.",
         ):
             with self.subTest(statement=statement):
                 job = copy.deepcopy(self.f.job)
@@ -821,6 +825,12 @@ class ApplicationAgentRouteTests(unittest.TestCase):
         optional["description"] += "\nOccasional travel to Boston is required."
         optional["validation"] = job_validation.screen(optional, profile=self.f.profile)
         self.assertEqual(agent.eligibility(optional, self.f.profile), [])
+        technical = copy.deepcopy(self.f.job)
+        technical["description"] += "\nCandidates must work in Python."
+        technical["validation"] = job_validation.screen(technical, profile=self.f.profile)
+        self.assertEqual(agent.eligibility(technical, self.f.profile), [])
+        technical_draft = self.f.prepare(technical)
+        self.assertEqual(self.f.approve([technical_draft], {technical["job_key"]: technical})[0]["state"], "approved")
         optional["description"] += "\nCandidates who live near Boston are welcome but proximity is not required."
         optional["validation"] = job_validation.screen(optional, profile=self.f.profile)
         self.assertEqual(agent.eligibility(optional, self.f.profile), [])

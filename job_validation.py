@@ -996,7 +996,7 @@ _UNRESOLVED_CUE = re.compile(
     rf"\b{_NOT_NEGATED}(?:(?:must|should|shall|need\s+to|needs\s+to|required\s+to|have\s+to|has\s+to|will\s+need\s+to|['\u2019]ll\s+need\s+to)\s+"
     r"(?:(?:currently|permanently|legally|physically|primarily)\s+)*(?:live|reside|relocate|"
     r"be\s+(?:(?:currently|permanently|physically|primarily)\s+)?(?:based|located|resident|domiciled|living|residing|present)|"
-    r"work\s+(?:remotely\s+)?(?:from|in|within))(?:\s+(?:in|within|inside|near|around|to))?|"
+    r"(?P<work>work\s+(?P<remote>remotely\s+)?(?P<work_preposition>from|in|within)))(?:\s+(?:in|within|inside|near|around|to))?|"
     r"(?:only|solely|exclusively)\s+(?:open|available)\s+to\s+(?:[\w-]+\s+){0,3}?(?:residents?|citizens?|candidates?|applicants?)"
     r"\s+(?:of|in|from|living\s+in|residing\s+in|based\s+in)|work\s+location\s+(?:must\s+be|is)(?:\s+(?:in|within))?)"
     r"\s+(?P<rest>[^.;\n]{1,90})", re.I)
@@ -1007,7 +1007,8 @@ _NON_GEO = re.compile(r"\b(?:internet|wi-?fi|connectivity|bandwidth|workspace|qu
                       r"equipment|noise)\b", re.I)
 _ANAPHORA = re.compile(r"\W*(?:(?:one|any|either|each|all)\s+of\s+)?(?:these|those|the\s+(?:above|listed|following|"
                        r"aforementioned)|such)\b", re.I)
-_COMMON_CAPITALS = frozenset("The A An Our Your One Any This That These Those We You It If When Where Each Every".split())
+_GENERIC_LOCATION = re.compile(
+    r"\W*(?:(?:your|their|the|a|an)\s+)?(?:home|anywhere|any\s+(?:location|place))\W*", re.I)
 
 _MANDATORY_LOCATION = re.compile(
     rf"\b{_NOT_NEGATED}(?P<cue>must|shall|need\s+to|needs\s+to|have\s+to|has\s+to|"
@@ -1113,9 +1114,9 @@ def _unresolved_proximity(clause):
 
 
 def _geographic_place_evidence(place):
-    names = [word for word in re.findall(r"\b[A-Z][a-z]{2,}\b", place) if word not in _COMMON_CAPITALS]
-    return bool((names or _GEO_NOUN.search(place) or _place_mentions(place))
-                and not _NON_GEO.search(place) and not _ANAPHORA.match(place))
+    # Callers have already established a spatial requirement. Unfamiliar place names need not be title-cased.
+    return bool(re.search(r"[^\W\d_]", place) and not _NON_GEO.search(place)
+                and not _ANAPHORA.match(place) and not _GENERIC_LOCATION.fullmatch(place))
 
 
 def _unknown_geographic_place(place):
@@ -1162,18 +1163,19 @@ def unresolved_location_requirement(description):
             rest = clause[required.end():]
             if re.match(r"\s+(?:live|reside|relocate|be\s+(?:based|located))\s+"
                         r"(?:in|within|inside|near|around|to)\b", rest, re.I) \
-                    and not _place_mentions(rest) and not _NON_GEO.search(rest) and not _ANAPHORA.search(rest):
-                names = [word for word in re.findall(r"\b[A-Z][a-z]{2,}\b", rest) if word not in _COMMON_CAPITALS]
-                if names or _GEO_NOUN.search(rest):
-                    return " ".join(clause.split())[:240]
+                    and _unknown_geographic_place(rest):
+                return " ".join(clause.split())[:240]
         for match in _UNRESOLVED_CUE.finditer(clause):
             if not _geo_bound(clause[:match.start()]):
                 continue
             rest = match.group("rest")
-            if _place_mentions(rest) or _NON_GEO.search(rest) or _ANAPHORA.match(rest):
+            # "Work in X" can describe a technology or discipline, not a location. Its destination needs
+            # independent geographic evidence; explicit remote-from, residency and relocation do not.
+            remote_from = match.group("remote") and match.group("work_preposition").casefold() == "from"
+            if match.group("work") and not remote_from and not (
+                    _place_mentions(rest) or _GEO_NOUN.search(rest)):
                 continue
-            names = [word for word in re.findall(r"\b[A-Z][a-z]{2,}\b", rest) if word not in _COMMON_CAPITALS]
-            if names or _GEO_NOUN.search(rest):
+            if _unknown_geographic_place(rest):
                 return " ".join(clause.split())[:240]
     return None
 

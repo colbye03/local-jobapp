@@ -1,7 +1,8 @@
 """Playwright helpers for exercising the real Northstar UI at phone, tablet and desktop sizes.
 
 Playwright and a Chromium-family browser are optional developer tooling (they are not in requirements-gmail.txt).
-Everything importing this module must handle ``BrowserUnavailable`` and skip, so CI without a browser still passes.
+Local test consumers handle ``BrowserUnavailable`` and skip when that tooling is absent. Official CI installs pinned
+Playwright and Chromium and requires a successful launch before running the suite; missing tooling fails its preflight.
 """
 
 from contextlib import contextmanager
