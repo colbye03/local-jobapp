@@ -22,6 +22,7 @@
 /local-llm-benchmark/
 /deploy_minipc.py
 /northstar-backups/
+/eval/
 /*.tar.gz
 /.partial-*
 

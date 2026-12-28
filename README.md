@@ -101,6 +101,15 @@ The dashboard is an installable Progressive Web App with a phone layout (bottom 
 
 `backup_northstar.py` captures code, both SQLite databases (consistent snapshots), JSON state, résumés, the installed systemd units and the model identity into one hash-verified, owner-only archive, daily at 03:30 Central. See [`docs/backup-and-recovery.md`](docs/backup-and-recovery.md) for restoring a complete installation.
 
+## Measure recommendation accuracy
+
+`python eval_labels.py sample` draws 120 saved postings, spread across APPLY, MAYBE, needs-review and SKIP, into the
+private `eval/labels.csv`. Northstar's verdict is hidden. Label each row APPLY, MAYBE or SKIP (for a SKIP, optionally
+`location`, `clearance`, `travel`, `pay`, `role`, `level` or `other`), then run `python eval_labels.py score`. It
+re-screens the same postings with the current rules and reports weighted APPLY precision, recall, hard-requirement
+errors and every disagreement. It exits 0 only at 90% precision, 75% recall and no hard errors. The labels and postings
+stay on your machine; CI tests only the harness.
+
 ## Optional Gmail integration
 
 Create your own Google OAuth desktop client for the Gmail API. Keep its configuration at `gmail-personal-client.json` in the app folder, owner-readable only. Run `.gmail-venv/bin/python gmail_reader.py --authorize` to approve read access. Gmail alert links are not direct LinkedIn or Indeed job-board results, and alert coverage is never presented as comprehensive coverage of either site.
