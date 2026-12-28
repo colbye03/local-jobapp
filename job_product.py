@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 import applied_jobs
 import candidate_profile
 import discovery_metrics
+import discovery_recovery
 import employer_registry
 import gmail_reader
 import job_alerts
@@ -410,7 +411,7 @@ def discovery_block(details, coverage):
     details = details or {}
     records = [record for record in details.get("duplicates") or [] if isinstance(record, dict)]
     names = [name for name, item in coverage.items() if item.get("kind") != "family"]
-    return {
+    result = {
         "plan": details.get("plan") or {},
         "registry": details.get("registry") or {},
         "validation": details.get("validation") or {},
@@ -418,6 +419,9 @@ def discovery_block(details, coverage):
                        "examples": records[:DUPLICATE_EXAMPLES]},
         "employer_discovery": details.get("employer_discovery") or {},
     }
+    if "execution" in details:
+        result["execution"] = details["execution"]
+    return result
 
 
 def add_alert_coverage(coverage, source, store, cycle_data):
@@ -645,7 +649,8 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         details = {}
         windows = source_watermarks.guarded(scan_windows, started, marks, default={})
         job_search_agent.progress("phase:scan")
-        jobs, coverage = job_search_agent.scan(remotive_deferred, details=details, windows=windows)
+        jobs, coverage = job_search_agent.scan(
+            remotive_deferred, details=details, windows=windows, checkpoint_database=marks)
         # Persist incomplete outcomes immediately; successful windows wait until the results and report are durable.
         unsuccessful_coverage = {
             name: item for name, item in coverage.items() if item.get("status") != "searched"
@@ -686,6 +691,34 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             review_jobs = queue[:MAX_MODEL_REVIEWS_PER_CYCLE]
             failures = []
             completed = 0
+            final_status = report["status"]
+            report["status"] = "partial"
+            report["model_agent"] = {
+                "model": "Qwen2.5-3B-Instruct Q4_K_M",
+                "requested": len(review_jobs), "completed": 0, "reused": reused,
+                "remaining": len(queue), "failures": [],
+                "notice": "Search results were saved before model review; review is not yet complete.",
+            }
+            for job in report["jobs"]:
+                if job.get("carried_forward"):
+                    continue
+                connection.execute(
+                    "INSERT INTO jobs(job_key, first_seen, last_seen) VALUES(?, ?, ?) "
+                    "ON CONFLICT(job_key) DO UPDATE SET last_seen=excluded.last_seen",
+                    (job["job_key"], started, report["completed_at"]),
+                )
+            job_results.observe_report(report, lifecycle_sync.database_path(database))
+            cursor = connection.execute(
+                "INSERT INTO runs(started_at, completed_at, status, report) VALUES(?, ?, ?, ?)",
+                (started, report["completed_at"], report["status"],
+                 json.dumps(report, ensure_ascii=False)),
+            )
+            report["run_id"] = cursor.lastrowid
+            connection.execute("UPDATE runs SET report=? WHERE id=?",
+                               (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
+            connection.commit()
+            gmail_reader.write_private_json(latest, report)
+            write_markdown(latest.with_suffix(".md"), report)
             job_search_agent.progress("phase:model_review")
             for _, job, fingerprint in review_jobs:
                 try:
@@ -712,23 +745,9 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
                 "failures": failures,
                 "notice": "Model-selected quotes are checked against source text and never change job dispositions.",
             }
-            for job in report["jobs"]:
-                if job.get("carried_forward"):
-                    continue
-                connection.execute(
-                    "INSERT INTO jobs(job_key, first_seen, last_seen) VALUES(?, ?, ?) "
-                    "ON CONFLICT(job_key) DO UPDATE SET last_seen=excluded.last_seen",
-                    (job["job_key"], started, report["completed_at"]),
-                )
-            job_results.observe_report(report, lifecycle_sync.database_path(database))
-            cursor = connection.execute(
-                "INSERT INTO runs(started_at, completed_at, status, report) VALUES(?, ?, ?, ?)",
-                (started, report["completed_at"], report["status"],
-                 json.dumps(report, ensure_ascii=False)),
-            )
-            report["run_id"] = cursor.lastrowid
-            connection.execute("UPDATE runs SET report=? WHERE id=?",
-                               (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
+            report["status"] = final_status
+            connection.execute("UPDATE runs SET status=?,report=? WHERE id=?",
+                               (report["status"], json.dumps(report, ensure_ascii=False), report["run_id"]))
         job_search_agent.progress("phase:save")
         gmail_reader.write_private_json(latest, report)
         write_markdown(latest.with_suffix(".md"), report)
@@ -748,6 +767,8 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         source_watermarks.guarded(discovery_metrics.record, report["discovery"]["metrics"], started,
                                   report["completed_at"], db=marks)
         save_report_update(report, latest, database)
+        if details.get("recovery_checkpoint"):
+            discovery_recovery.finish(marks, details["recovery_checkpoint"])
         job_search_agent.progress("phase:finalize")
         record_registry_health(coverage)
         sync_lifecycle(report, ledger, reviews, database)
@@ -777,7 +798,7 @@ def main():
     print(f"Saved screening run {report['run_id']}: {counts['shortlist']} shortlisted, "
           f"{counts['needs_review']} need verification, {counts['excluded']} screened out.")
     print("Coverage is incomplete. No applications were submitted.")
-    return 0
+    return 2 if args.run and report.get("discovery", {}).get("execution", {}).get("partial") else 0
 
 
 if __name__ == "__main__":

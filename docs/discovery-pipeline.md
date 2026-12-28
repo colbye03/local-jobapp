@@ -91,6 +91,39 @@ Coverage entries carry `retrieved`, `evaluated`, `capped`, `rejected`, `filtered
 `Lever: <board>`, `Ashby: <board>`, `Amazon Jobs: AWS`, `Snowflake careers`, `Apple careers`,
 `Microsoft careers`, `Remotive` and `Gmail: LinkedIn and Indeed alert emails`.
 
+#### Time budgets and recovery
+
+Scheduled screening runs isolate source retrieval in subprocesses: a source gets at most 90 seconds, the shared
+employer-board group at most 540 seconds, and all retrieval together at most 1,050 seconds. Employer validation and
+additional employer discovery each get at most 120 seconds. A completed board is checkpointed immediately even
+when another board in the group is still running. A deadline stops the worker, reports unfinished sources as failed,
+and lets other sources continue; previous postings from failed or partial sources are carried forward by the
+existing watermark rules. Each attempt rotates the first source and the first employer board, including when a
+checkpoint is resumed; completed parts keep their original identities. Output remains in the original source order.
+This prevents a fixed set of slow early
+sources from always taking the budget first, but does not guarantee complete coverage in any one run.
+
+The existing private `northstar.sqlite3` stores a temporary, component-versioned discovery checkpoint. If a cycle is
+interrupted, a subsequent scan can reuse completed results and continue remaining work. Recovered sources are marked
+partial, not freshly searched, so their successful watermarks do not advance. Saved failed or partial parts are
+retried, rather than treated as completed searches. If the source configuration or
+candidate search plan changes, the old checkpoint is archived in the private database for operator review rather
+than mixed with a new scan; that scan is explicitly partial. This can occur when employer discovery adds registry
+sources before an interruption. Routine registry health observations do not themselves invalidate the checkpoint.
+Archived parts are retained in `discovery_checkpoint_archived_parts` under the ID recorded in the report; they are
+not automatically displayed or deleted. Once a partial or complete report is durable, its active checkpoint is
+removed. A later cycle starts a fresh scan rather than incrementally resuming failed sources from that report; its
+carry-forward rules retain previously reported jobs when their source fails. A worker lock and a parent-liveness watchdog prevent an
+orphaned worker from continuing indefinitely or overlapping a replacement scan.
+
+The employer-discovery worker writes the registry overlay and its cache as separate atomic file replacements. A
+forced stop can occur between them or leave a private temporary file; the pair is not a single transaction.
+
+The application saves an explicitly partial report before optional local-model reviews begin. If review is interrupted,
+the completed screening remains available and source-success watermarks are not advanced. A run with incomplete
+sources or interrupted hooks is recorded as a partial cycle, not a fully successful one. Local scoring and final
+report writing are not themselves bounded by these per-source limits; the cycle's outer timeout still applies.
+
 `amazon_jobs.search` takes a `terms` parameter (default `None`, the previous terms). `job_search_agent.amazon_terms`
 passes the shared plan's queries, so AWS is searched with the same method as every other source.
 

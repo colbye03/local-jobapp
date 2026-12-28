@@ -96,6 +96,19 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(job_cycle.discovery_progress(text), "1798466400 phase:validate")
         self.assertEqual(job_cycle.discovery_progress(None), "")
 
+    def test_recovered_discovery_is_a_partial_cycle_not_a_failure(self):
+        completed = subprocess.CompletedProcess([], 2, stdout="Saved partial screening run.", stderr="notice")
+        with patch.object(job_cycle.subprocess, "run", return_value=completed):
+            result = job_cycle.stage("job_discovery", ["job_product.py", "--run"], 2400)
+        self.assertEqual((result["status"], result["detail"]), ("partial", "Saved partial screening run."))
+
+        def partial(name, args, timeout):
+            return result if name == "job_discovery" else succeeded(name, args, timeout)
+
+        code, _ = self.run_cycle(partial)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(job_cycle.STATUS.read_text())["status"], "partial")
+
     def test_real_discovery_child_timeout_preserves_only_its_progress_marker(self):
         script = self.root / "job_product.py"
         script.write_text(

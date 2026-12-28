@@ -76,10 +76,12 @@ def stage(name, arguments, timeout):
         return {
             "name": name, "started_at": started, "finished_at": timestamp(),
             "status": ("succeeded" if result.returncode == 0 else
+                       "partial" if name == "job_discovery" and result.returncode == 2 else
                        "deferred" if name in {"recent_applications", "market_intel"} and result.returncode == 2
                        else "failed"),
             "exit_code": result.returncode,
-            "detail": (result.stderr if result.returncode else result.stdout).strip()[-2000:],
+            "detail": (result.stdout if result.returncode == 0 or
+                       name == "job_discovery" and result.returncode == 2 else result.stderr).strip()[-2000:],
         }
     except subprocess.TimeoutExpired as exc:
         if name == "job_discovery":
@@ -213,7 +215,7 @@ def main():
             cycle["stages"].append(stage("job_discovery", ["job_product.py", "--run"], DISCOVERY_TIMEOUT))
             cycle["finished_at"] = timestamp()
             cycle["status"] = ("failed" if any(item["status"] == "failed" for item in cycle["stages"])
-                               else "partial" if any(item["status"] == "deferred" for item in cycle["stages"])
+                               else "partial" if any(item["status"] in {"deferred", "partial"} for item in cycle["stages"])
                                else "succeeded")
             gmail_reader.write_private_json(STATUS, cycle)
             source_watermarks.guarded(source_watermarks.finish_cycle, cycle_id, cycle["status"], cycle["stages"],

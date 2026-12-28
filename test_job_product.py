@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from contextlib import closing, nullcontext
 from pathlib import Path
 import sqlite3
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import candidate_profile
 import application_lifecycle
 import discovery_metrics
+import discovery_recovery
 import job_alerts
 import job_fit
 import job_product
@@ -28,6 +30,92 @@ def job(url="https://boards.greenhouse.io/example/jobs/123"):
 
 
 class ProductTests(unittest.TestCase):
+    def test_partial_discovery_has_a_distinct_cli_status(self):
+        report = {"run_id": 1, "counts": {"shortlist": 0, "needs_review": 1, "excluded": 0},
+                  "discovery": {"execution": {"partial": True}}}
+        with patch.object(sys, "argv", ["job_product.py", "--run"]), \
+             patch.object(job_product, "run", return_value=report):
+            self.assertEqual(job_product.main(), 2)
+
+    def test_interrupted_model_review_keeps_the_partial_report_and_does_not_advance_watermarks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db, latest, marks = root / "history.sqlite3", root / "latest.json", root / "northstar.sqlite3"
+            def scan(*args, details, checkpoint_database, **kwargs):
+                discovery_recovery.start(checkpoint_database, "test-plan")
+                parts = discovery_recovery.parts(checkpoint_database, "test-plan", 0)
+                recovered = bool(parts)
+                if not recovered:
+                    discovery_recovery.save(checkpoint_database, "test-plan", 0, "complete", [job()],
+                                            {"Test": {"status": "searched", "matches": 1}})
+                details.update(recovery_checkpoint="test-plan", execution={"partial": recovered})
+                return [job()], {"Test": {"status": "partial" if recovered else "searched", "matches": 1}}
+
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.job_search_agent, "scan", side_effect=scan), \
+                 patch.object(job_product.applied_jobs, "read_json", side_effect=lambda path, default: default):
+                with patch.object(job_product.model_review, "review", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        job_product.run(db, latest, root / "lock", watermarks=marks)
+                saved = json.loads(latest.read_text(encoding="utf-8"))
+                self.assertEqual(saved["status"], "partial")
+                self.assertEqual(saved["jobs"][0]["job_key"], "greenhouse:example:123")
+                self.assertIn("not yet complete", saved["model_agent"]["notice"])
+                self.assertTrue(latest.with_suffix(".md").exists())
+                with closing(sqlite3.connect(db)) as connection:
+                    status, stored = connection.execute("SELECT status,report FROM runs").fetchone()
+                self.assertEqual(status, "partial")
+                self.assertEqual(json.loads(stored)["run_id"], saved["run_id"])
+                self.assertIsNone(source_watermarks.get("Test", db=marks))
+                self.assertEqual(len(discovery_recovery.parts(marks, "test-plan", 0)), 1)
+                with patch.object(job_product.model_review, "review",
+                                  return_value={"job_quotes": [], "resume_quotes": []}):
+                    resumed = job_product.run(db, latest, root / "lock", watermarks=marks)
+            self.assertTrue(resumed["discovery"]["execution"]["partial"])
+            self.assertEqual(resumed["jobs"][0]["job_key"], "greenhouse:example:123")
+            self.assertIsNone(source_watermarks.get("Test", db=marks)["last_success_at"])
+            with closing(discovery_recovery.connection(marks)) as connection:
+                self.assertIsNone(connection.execute("SELECT * FROM discovery_checkpoint").fetchone())
+
+    def test_partial_report_keeps_results_when_next_cycle_retries_failed_source(self):
+        alpha = job("https://boards.greenhouse.io/example/jobs/1")
+        beta = job("https://boards.greenhouse.io/example/jobs/2")
+        alpha["source"], beta["source"] = "Alpha careers", "Beta careers"
+        data = [{"candidates": []}, {"confirmed": []}, {"messages": {}}, {"stages": []}, {}, {}] * 2
+        scans = iter(((alpha, "Alpha careers", "Beta careers"),
+                      (beta, "Beta careers", "Alpha careers")))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db, latest, marks = root / "history.sqlite3", root / "latest.json", root / "northstar.sqlite3"
+
+            def scan(*args, details, checkpoint_database, **kwargs):
+                found, succeeded, failed = next(scans)
+                fingerprint = "test-plan"
+                discovery_recovery.start(checkpoint_database, fingerprint)
+                discovery_recovery.save(checkpoint_database, fingerprint, 0, "complete", [found],
+                                        {succeeded: {"status": "searched", "matches": 1}})
+                details.update(recovery_checkpoint=fingerprint, execution={"partial": True})
+                return [found], {succeeded: {"status": "searched", "matches": 1},
+                                 failed: {"status": "failed", "error": "timeout"}}
+
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.applied_jobs, "read_json", side_effect=data), \
+                 patch.object(job_product.model_review, "review",
+                              return_value={"job_quotes": [], "resume_quotes": []}), \
+                 patch.object(job_product.job_search_agent, "scan", side_effect=scan):
+                first = job_product.run(db, latest, root / "lock", watermarks=marks)
+                before = source_watermarks.get("Alpha careers", db=marks)["window_end"]
+                with closing(discovery_recovery.connection(marks)) as connection:
+                    self.assertIsNone(connection.execute("SELECT * FROM discovery_checkpoint").fetchone())
+                self.assertIn(alpha["url"], [item["url"] for item in first["jobs"]])
+                second = job_product.run(db, latest, root / "lock", watermarks=marks)
+
+            by_url = {item["url"]: item for item in second["jobs"]}
+            self.assertEqual(set(by_url), {alpha["url"], beta["url"]})
+            self.assertEqual(by_url[alpha["url"]]["carried_forward"]["source"], "Alpha careers")
+            self.assertEqual(source_watermarks.get("Alpha careers", db=marks)["window_end"], before)
+            self.assertEqual(source_watermarks.get("Beta careers", db=marks)["last_status"], "success")
+
     def test_alert_coverage_is_never_misreported_as_direct_platform_search(self):
         coverage = {}
         job_product.add_alert_coverage(coverage, job_alerts.SOURCE, {"messages": {}}, {})
@@ -230,7 +318,7 @@ class ProductTests(unittest.TestCase):
             with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
                  patch.object(job_product.applied_jobs, "read_json", side_effect=reads), \
                  patch.object(job_product.job_search_agent, "scan", return_value=scan), \
-                 patch.object(job_product, "write_markdown", side_effect=[OSError("disk full"), None, None]), \
+                 patch.object(job_product, "write_markdown", side_effect=[OSError("disk full"), None, None, None]), \
                  patch.object(job_product.model_review, "review",
                               return_value={"job_quotes": [], "resume_quotes": []}):
                 with self.assertRaisesRegex(OSError, "disk full"):
@@ -486,7 +574,7 @@ class DiscoveryIntegrationTests(unittest.TestCase):
         data = [{"candidates": []}, {"confirmed": []}, {"messages": {}}, {"stages": []}, {}]
         seen = []
 
-        def scan(deferred, fetch=None, *, details=None, windows=None):
+        def scan(deferred, fetch=None, *, details=None, windows=None, checkpoint_database=None):
             seen.append(dict(windows or {}))
             details.update(self.DETAILS)
             return [dict(alpha)], {"Alpha careers": {"status": "searched", "matches": 1, "retrieved": 4,

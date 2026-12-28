@@ -20,6 +20,8 @@ import apple_jobs
 import ashby_jobs
 import candidate_search_plan
 import ats_adapters
+import discovery_execution
+import discovery_recovery
 import microsoft_jobs
 import snowflake_jobs
 import job_validation
@@ -707,7 +709,7 @@ def progress(event):
     print(PROGRESS_PREFIX + f"{int(time.time())} {event}", file=sys.stderr, flush=True)
 
 
-def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
+def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkpoint_database=None):
     """Discover postings from every source.
 
     ``details``, when given, receives the run's plan, duplicates and hooks. ``windows`` maps a source name to its own
@@ -721,12 +723,45 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
     sources = adapters(remotive_deferred, entries)
     built_in = len(sources)
     sources += registry_sources(sources, entries)
+    bounded = checkpoint_database is not None
+    if bounded and fetch is not None:
+        raise ValueError("A custom fetcher cannot be used with isolated discovery workers.")
+    if bounded:
+        with discovery_execution.worker_lock(checkpoint_database):
+            pass
+        roster = discovery_recovery.describe_sources(sources)
+        checkpoint_id = discovery_recovery.fingerprint(roster, context.plan)
+        archived, rotation = discovery_recovery.start(checkpoint_database, checkpoint_id)
+        existing = {
+            index: discovery_recovery.parts(checkpoint_database, checkpoint_id, index)
+            for index in range(len(sources))
+        }
+        deadline = time.monotonic() + discovery_execution.RETRIEVAL_BUDGET
+        worker_args = {
+            "database": str(Path(checkpoint_database).resolve()), "fingerprint": checkpoint_id,
+            "windows": context.windows, "remotive_deferred": remotive_deferred, "rotation": rotation,
+        }
+        interruptions = ([{"phase": "recovery", "archive_id": archived,
+                           "reason": "An earlier checkpoint used a different search plan or source list; "
+                                     "its results were preserved for operator review."}] if archived else [])
+        if archived:
+            LOGGER.warning("An earlier discovery checkpoint was preserved as archive %s for review.", archived)
+        reused_count = 0
     jobs = []
     coverage = {}
-    for index, adapter in enumerate(sources, 1):
-        if remotive_deferred and adapter.name == "Remotive":
-            coverage["Remotive"] = {"status": "deferred", "matches": 0, "issues": [remotive_deferred],
-                                    "source_type": source_adapters.AGGREGATOR}
+    source_results = {}
+    source_order = list(range(len(sources)))
+    if bounded and source_order:
+        offset = rotation % len(source_order)
+        source_order = source_order[offset:] + source_order[:offset]
+    for source_index in source_order:
+        adapter = sources[source_index]
+        index = source_index + 1
+        saved = existing[index - 1] if bounded else []
+        if remotive_deferred and adapter.name == "Remotive" and not saved:
+            source_results[source_index] = ([], {
+                "Remotive": {"status": "deferred", "matches": 0, "issues": [remotive_deferred],
+                             "source_type": source_adapters.AGGREGATOR}})
             continue
         category = {"Amazon Jobs: AWS": "AmazonJobs", "Snowflake careers": "SnowflakeJobs",
                     "Apple careers": "AppleJobs"}.get(adapter.name, type(adapter).__name__)
@@ -734,8 +769,51 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
             category = "OtherAdapter"
         marker = f"source:{index}/{len(sources)}:{category}"
         progress(marker + ":start")
-        found, source_coverage = run_source(adapter, context)
+        if not bounded:
+            found, source_coverage = run_source(adapter, context)
+        else:
+            group = isinstance(adapter, ats_adapters.RegistryGroup)
+            finished = {part for part, _, part_coverage in saved if part_coverage and
+                        all(item.get("status") in {"searched", "not connected"}
+                            for item in part_coverage.values())}
+            reused_count += len(finished)
+            already_complete = ("complete" in finished if not group else
+                                len(finished) == len(adapter.adapters))
+            remaining = max(0, deadline - time.monotonic())
+            error = None
+            if not already_complete and remaining > 0 and not (remotive_deferred and adapter.name == "Remotive"):
+                limit = min(remaining, discovery_execution.REGISTRY_TIMEOUT if group
+                            else discovery_execution.SOURCE_TIMEOUT)
+                _, error = discovery_execution.call(
+                    {**worker_args, "mode": "source", "index": source_index, "skip": sorted(finished)}, limit)
+            elif not already_complete:
+                error = "retrieval time budget exhausted or source deferred"
+            parts = discovery_recovery.parts(checkpoint_database, checkpoint_id, source_index)
+            recovered = finished
+            found, source_coverage = [], {}
+            for part, part_jobs, part_coverage in parts:
+                found.extend(part_jobs)
+                for name, item in part_coverage.items():
+                    item = dict(item)
+                    if part in recovered and item.get("status") == "searched":
+                        item["status"] = "partial"
+                        item["issues"] = list(item.get("issues") or []) + [
+                            "Recovered from an interrupted discovery scan; this is not a fresh complete search."]
+                    source_coverage[name] = item
+            missing = [name for name in names_of(adapter) if name not in source_coverage]
+            if missing:
+                reason = error or "worker did not produce source coverage"
+                interruptions.append({"sources": missing, "reason": reason})
+                for name in missing:
+                    source_coverage[name] = {
+                        "status": "failed", "matches": 0, "source_type": getattr(
+                            adapter, "source_type", source_adapters.DIRECT_EMPLOYER),
+                        "issues": [], "error": reason,
+                    }
         progress(marker + ":done")
+        source_results[source_index] = (found, source_coverage)
+    for source_index in sorted(source_results):
+        found, source_coverage = source_results[source_index]
         jobs.extend(found)
         coverage.update(source_coverage)
     for source, reason in NOT_CONNECTED.items():
@@ -745,9 +823,34 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
     progress("phase:deduplicate")
     unique, duplicates = deduplicate(jobs)
     progress("phase:validate")
-    validated, validation = validate_jobs([job for job in unique if job.get("url")], entries, context, jobs)
+    candidates = [job for job in unique if job.get("url")]
+    if bounded:
+        result, error = discovery_execution.call(
+            {**worker_args, "mode": "validate", "jobs": candidates, "scanned": jobs},
+            discovery_execution.VALIDATION_TIMEOUT)
+        if error or not isinstance(result, dict) or not isinstance(result.get("jobs"), list) \
+                or not isinstance(result.get("stats"), dict) \
+                or len(result["jobs"]) != len(candidates):
+            validated, validation = candidates, {"available": True, "error": error or "invalid worker output"}
+            interruptions.append({"phase": "validation", "reason": validation["error"]})
+        else:
+            validated, validation = result["jobs"], result["stats"]
+            if validation.get("error"):
+                interruptions.append({"phase": "validation", "reason": validation["error"]})
+    else:
+        validated, validation = validate_jobs(candidates, entries, context, jobs)
     progress("phase:employer_discovery")
-    employer_discovery = discover_employers(validated) if details is not None else {"available": False}
+    if bounded and details is not None:
+        employer_discovery, error = discovery_execution.call(
+            {**worker_args, "mode": "employers", "jobs": validated},
+            discovery_execution.EMPLOYER_DISCOVERY_TIMEOUT)
+        if error or not isinstance(employer_discovery, dict):
+            employer_discovery = {"available": True, "error": error or "invalid worker output"}
+            interruptions.append({"phase": "employer discovery", "reason": employer_discovery["error"]})
+        elif employer_discovery.get("error"):
+            interruptions.append({"phase": "employer discovery", "reason": employer_discovery["error"]})
+    else:
+        employer_discovery = discover_employers(validated) if details is not None else {"available": False}
     progress("phase:annotation")
     results = []
     for job in validated:
@@ -777,6 +880,16 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None):
                        registry={"entries": len(entries), "enabled": sum(bool(e.get("enabled")) for e in entries),
                                  "extra_sources": len(sources) - built_in},
                        employer_discovery=employer_discovery)
+        if bounded:
+            incomplete = [name for name, item in coverage.items()
+                          if item.get("kind") != "family" and item.get("status") in {"partial", "failed", "deferred"}]
+            details["recovery_checkpoint"] = checkpoint_id
+            details["execution"] = {
+                "partial": bool(interruptions or incomplete or reused_count),
+                "recovered_sources": reused_count,
+                "incomplete_sources": incomplete,
+                "interruptions": interruptions,
+            }
     return results, coverage
 
 

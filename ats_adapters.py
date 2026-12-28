@@ -9,7 +9,7 @@ family with dozens of boards stays polite and the wall-clock stays inside the di
 import re
 import time
 import urllib.error
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urlsplit
 
 import ats_common
@@ -418,15 +418,18 @@ class RegistryGroup:
         except Exception as exc:  # one broken adapter must never take the other boards down
             return self.failed(adapter, context.clock() - started, f"{type(exc).__name__}: {exc}", 1)
 
-    def search(self, context):
+    def search(self, context, on_result=None):
         deadline = context.clock() + self.budget
         results = [None] * len(self.adapters)
         if self.adapters:
             with ThreadPoolExecutor(max_workers=min(self.workers, len(self.adapters))) as pool:
-                futures = {index: pool.submit(self.run_one, self.adapters[index], context, deadline)
+                futures = {pool.submit(self.run_one, self.adapters[index], context, deadline): index
                            for index in interleave(self.adapters)}
-                for index, future in futures.items():
+                for future in as_completed(futures):
+                    index = futures[future]
                     results[index] = future.result()
+                    if on_result is not None:
+                        on_result(index, *results[index])
         jobs, coverage = [], {}
         for found, entry in results:
             jobs.extend(found)
