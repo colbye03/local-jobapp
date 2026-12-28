@@ -2,7 +2,7 @@
 
 Northstar is a single-user, local-first job-search workspace for a mini PC running Ubuntu (WSL on Windows is supported). It screens public employer listings, keeps the evidence for location and annual base pay, scores each posting against your own résumé evidence, drafts tailored two-page Word résumés from approved masters, and tracks every application in an auditable history. It **never submits an application** and never sends email without a fresh, explicit approval.
 
-Everything private stays on your machine: résumés, Gmail data, chat history, databases and the language model. See [`docs/status.md`](docs/status.md) for an honest account of what is built, what was verified, and what is still missing.
+Private data stays on your machine unless you explicitly share it yourself: résumés, Gmail data, chat history, databases and the language model. See [`docs/status.md`](docs/status.md) for an honest account of what is built, what was verified, and what is still missing.
 
 ## What it does
 
@@ -64,6 +64,16 @@ Use a compatible CPU build of [llama.cpp](https://github.com/ggml-org/llama.cpp)
 - Bundled libraries, if needed: `~/local-llm-benchmark/deps/usr/lib/x86_64-linux-gnu/`
 
 The runtime and weights are not included in this source release. Chat and model-assisted excerpt review use local inference, not a paid model API. `benchmark_inference.py` compares the persistent server with one-shot processes on your own saved prompts without printing job text. A larger model is not assumed to be better: benchmark it on your workload first.
+
+### Optional manual external review
+
+`managed_review.py` is an opt-in, manual comparison for a saved `HOLD` that already has a local model review. It shows the exact posting and résumé excerpts before requiring a provider-specific handoff confirmation. Only then may you copy that text to your separately authorized Codex or Copilot interface, paste back its JSON, and separately acknowledge the source-checked comparison:
+
+```sh
+python3 managed_review.py --report latest-search.json --job-key 'exact-job-key' --provider copilot
+```
+
+This tool has **no provider transport**, does not authenticate or send data, cannot verify which provider produced a pasted response or measure its usage, and is never run by the scheduler. Check provider terms, privacy, usage limits and costs before sharing; do not share candidate data without specific authorization for that provider and data. It does not change any records, recommendations, vetoes or application decisions. The report is a saved snapshot, not a fresh eligibility check; the tool checks saved local excerpts against that snapshot but cannot independently establish their origin or that local inference generated them. Source-matched excerpts are not proof of qualifications. Unsupported claims and attestations remain unresolved.
 
 ## Start and schedule Northstar
 
