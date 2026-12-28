@@ -8,6 +8,9 @@ import unittest
 from unittest.mock import patch
 
 import candidate_profile
+import application_lifecycle
+import discovery_metrics
+import job_alerts
 import job_fit
 import job_product
 import source_watermarks
@@ -25,6 +28,48 @@ def job(url="https://boards.greenhouse.io/example/jobs/123"):
 
 
 class ProductTests(unittest.TestCase):
+    def test_alert_coverage_is_never_misreported_as_direct_platform_search(self):
+        coverage = {}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, {"messages": {}}, {})
+        self.assertEqual(coverage[job_alerts.SOURCE]["status"], "not connected")
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "unavailable")
+        self.assertEqual(coverage[job_alerts.SOURCE]["source_type"], "email alert")
+
+        store = {"messages": {}, "last_scan": {"at": "2026-12-24T12:00:00+00:00",
+                                                "lookback": "14 days",
+                                                "truncated_queries": []}}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, store, {})
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "indirect")
+
+        failed = {"stages": [{"name": "gmail_alerts", "status": "failed", "detail": "offline"}]}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, store, failed)
+        self.assertEqual(coverage[job_alerts.SOURCE]["status"], "partial")
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "partial")
+        retried = {"stages": [{"name": "gmail_alerts", "status": "failed"},
+                              {"name": "gmail_alerts", "status": "succeeded"}]}
+        job_product.add_alert_coverage(coverage, job_alerts.SOURCE, store, retried)
+        self.assertEqual(coverage[job_alerts.SOURCE]["status"], "searched")
+        self.assertEqual(coverage[job_alerts.SOURCE]["access"], "indirect")
+
+    def test_platform_rows_are_included_in_the_saved_report_shape(self):
+        report = {"jobs": [], "discovery": {"duplicates": {"examples": []}}}
+        with patch.object(job_product.platform_sources, "alert_watermarks", return_value={}), \
+             patch.object(job_product.platform_sources, "report", return_value=[{"id": "linkedin"}]) as make_report:
+            job_product.add_platform_coverage(report, {}, {}, [], Path("watermarks.sqlite3"))
+        self.assertEqual(report["platform_sources"], [{"id": "linkedin"}])
+        self.assertEqual(make_report.call_args.kwargs["alert_stores"][0]["_source_name"], job_alerts.SOURCE)
+
+    def test_platform_markdown_states_access_without_claiming_alerts_are_direct_search(self):
+        text = "\n".join(job_product.platform_lines([{
+            "name": "LinkedIn", "label": "Searched indirectly", "alerts_seen": 2, "jobs_seen": 1,
+            "direct": {"access": "unavailable", "detail": ""},
+            "direct_reason": "No permitted direct search is configured.",
+        }]))
+        self.assertIn("Searched indirectly", text)
+        self.assertIn("Direct access: unavailable", text)
+        self.assertIn("No permitted direct search is configured.", text)
+        self.assertNotIn("Searched directly", text)
+
     def test_only_confirmed_exact_requisition_is_skipped(self):
         jobs = [job(), job("https://boards.greenhouse.io/example/jobs/456")]
         candidates = {"candidates": [{"job_keys": ["greenhouse:example:456"]}],
@@ -174,6 +219,27 @@ class ProductTests(unittest.TestCase):
             self.assertEqual(final["Alpha careers"]["window_end"], after["Alpha careers"]["window_end"])
             self.assertEqual(json.loads(latest.read_text(encoding="utf-8"))["run_id"], second["run_id"])
 
+    def test_successful_source_checkpoint_waits_for_durable_report(self):
+        item = job()
+        item["source"] = "Alpha careers"
+        reads = [{"candidates": []}, {"confirmed": []}, {"messages": {}}, {"stages": []}, {}, {}] * 2
+        scan = ([item], {"Alpha careers": {"status": "searched", "matches": 1}})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database, latest, marks = root / "history.sqlite3", root / "latest.json", root / "northstar.sqlite3"
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.applied_jobs, "read_json", side_effect=reads), \
+                 patch.object(job_product.job_search_agent, "scan", return_value=scan), \
+                 patch.object(job_product, "write_markdown", side_effect=[OSError("disk full"), None, None]), \
+                 patch.object(job_product.model_review, "review",
+                              return_value={"job_quotes": [], "resume_quotes": []}):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    job_product.run(database, latest, root / "lock", watermarks=marks)
+                self.assertIsNone(source_watermarks.get("Alpha careers", db=marks))
+                report = job_product.run(database, latest, root / "lock", watermarks=marks)
+            self.assertEqual(report["source_watermarks"]["Alpha careers"]["last_status"], "success")
+            self.assertEqual(source_watermarks.get("Alpha careers", db=marks)["last_status"], "success")
+
 
 class FitIntegrationTests(unittest.TestCase):
     @staticmethod
@@ -212,6 +278,66 @@ class FitIntegrationTests(unittest.TestCase):
         self.assertEqual((applied["disposition"], applied["recommendation"]), ("SKIP", "ALREADY APPLIED"))
         self.assertEqual(report["counts"]["fit"]["already_applied"], 1)
 
+    def test_negative_review_cannot_override_confirmed_application_evidence(self):
+        key = "greenhouse:databricks:1"
+        for ledger, review in (
+            ({"confirmed": [{"job_key": key}]}, {"application": "user_not_applied"}),
+            ({"confirmed": []}, {"application": "user_not_applied",
+                                  "history": [{"action": "applied", "at": "2026-01-01"}]}),
+        ):
+            with self.subTest(ledger=ledger, review=review):
+                result = self.report([self.posting(1)], ledger=ledger, reviews={key: review})["jobs"][0]
+                self.assertEqual(result["application_status"], "confirmed")
+                self.assertEqual((result["disposition"], result["recommendation"]), ("SKIP", "ALREADY APPLIED"))
+
+    def test_new_possible_application_evidence_invalidates_prior_negative_review(self):
+        posting = self.posting(1)
+        key = "greenhouse:databricks:1"
+        context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+        for candidates, ledger in (
+            ({"candidates": [{"job_keys": [key]}]}, {"confirmed": []}),
+            ({"candidates": []}, {"confirmed": [], "role_evidence": [
+                {"company": posting["company"], "title": posting["title"]}]}),
+        ):
+            with self.subTest(candidates=candidates, ledger=ledger):
+                result = dict(posting, job_key=key)
+                job_product.apply_screening(result, candidates, ledger,
+                                            {"application": "user_not_applied"}, "now", context)
+                self.assertEqual(result["application_status"], "possible")
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+                self.assertIn("history_unverified", {item["code"] for item in result["fit"]["blockers"]})
+
+    def test_saved_rescreen_uses_lifecycle_application_events_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database = root / "latest.json", root / "history.sqlite3"
+            lifecycle_db = root / "northstar.sqlite3"
+            posting = self.posting(1)
+            key = "greenhouse:databricks:1"
+            report = self.report([posting], reviews={key: {"application": "user_not_applied"}})
+            self.assertEqual(report["jobs"][0]["recommendation"], "APPLY")
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            application_lifecycle.track_job(lifecycle_db, {**posting, "job_key": key})
+            application_lifecycle.set_status(lifecycle_db, key, "Rejected", actor="user",
+                                             source="dashboard", reason="Explicit confirmation", force=True)
+            context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product, "fit_context", return_value=context), \
+                 patch.object(job_product.applied_jobs, "read_json",
+                              side_effect=[{"candidates": []}, {"confirmed": []},
+                                           {key: {"application": "user_not_applied"}}]):
+                result = job_product.rescreen_saved(latest, database, root / "lock")
+            self.assertEqual((result["jobs"][0]["application_status"], result["jobs"][0]["recommendation"]),
+                             ("confirmed", "ALREADY APPLIED"))
+            original = latest.read_bytes()
+            lifecycle_db.write_bytes(b"not a sqlite database")
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.applied_jobs, "read_json",
+                              side_effect=[{"candidates": []}, {"confirmed": []}, {}]):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    job_product.rescreen_saved(latest, database, root / "lock")
+            self.assertEqual(latest.read_bytes(), original)
+
     def test_missing_corpus_degrades_to_needs_verification_without_crashing(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(job_product, "ROOT", Path(directory)):
             report = job_product.prepare_report(
@@ -247,6 +373,152 @@ class FitIntegrationTests(unittest.TestCase):
                 stub("shortlist", None, "D")]
         jobs.sort(key=job_product.fit_sort_key)
         self.assertEqual([item["company"] for item in jobs], ["C", "B", "D", "A"])
+
+    def test_sort_order_does_not_depend_on_the_employer_name(self):
+        def stub(identity, company, total, arrangement="remote", low=190_000):
+            return {"id": identity, "company": company, "title": "Data Architect",
+                    "validation": {"lane": "shortlist", "location": {"arrangement": arrangement},
+                                   "pay": {"low": low, "high": low}},
+                    "fit": {"total": total}}
+
+        rows = [(1, 80, "remote", 190_000), (2, 80, "remote", 190_000), (3, 92, "onsite", 170_000),
+                (4, 80, "remote", 210_000), (5, 75, "hybrid", 190_000)]
+
+        def ordered(companies):
+            jobs = [stub(identity, companies[identity % len(companies)], total, arrangement, low)
+                    for identity, total, arrangement, low in rows]
+            jobs.sort(key=job_product.fit_sort_key)
+            return [item["id"] for item in jobs]
+
+        reference = ordered(["Amazon", "Microsoft", "Databricks", "Snowflake", "Zed"])
+        self.assertEqual(reference, [3, 4, 1, 2, 5])
+        for names in (["Zed", "Snowflake", "Databricks", "Microsoft", "Amazon"], ["Acme"], ["Amazon Web Services"] * 3):
+            self.assertEqual(ordered(names), reference)
+
+
+class DiscoveryIntegrationTests(unittest.TestCase):
+    DUPLICATE = {"key": "k", "kept_source": "Greenhouse: example", "dropped_source": "Remotive",
+                 "reason": "same posting URL", "company": "Example", "title": "Data Engineer",
+                 "families": ["Data engineering"]}
+    DETAILS = {"plan": {"families": ["Data engineering"]}, "registry": {"entries": 2, "enabled": 1},
+               "validation": {"checked": 0}, "duplicates": [DUPLICATE]}
+
+    @staticmethod
+    def posting(number):
+        item = test_job_fit.make_job(url=f"https://job-boards.greenhouse.io/databricks/jobs/{number}")
+        for key in ("validation", "application_status", "job_key"):
+            item.pop(key)
+        item["source"] = "Greenhouse: databricks"
+        return item
+
+    def report(self, discovery, coverage=None, jobs=None):
+        context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+        coverage = coverage or {
+            "Greenhouse: databricks": {"status": "searched", "matches": 2, "retrieved": 5,
+                                       "rejected": {"non-target title": 3}, "filtered_title": 3},
+            "Remotive": {"status": "searched", "matches": 0, "retrieved": 1}}
+        with patch.object(job_product, "fit_context", return_value=context):
+            return job_product.prepare_report(
+                jobs or [self.posting(1), self.posting(2)], coverage, {"candidates": []}, {"confirmed": []},
+                "2026-01-13T14:00:00+00:00", "2026-01-13T14:20:00+00:00", set(), discovery=discovery)
+
+    def test_a_report_carries_the_discovery_block_and_a_markdown_section(self):
+        report = self.report(self.DETAILS)
+        discovery = report["discovery"]
+        self.assertEqual(discovery["plan"], self.DETAILS["plan"])
+        self.assertEqual(discovery["duplicates"]["total"], 1)
+        self.assertEqual(discovery["duplicates"]["by_source"], {"Remotive": 1})
+        self.assertEqual(discovery["duplicates"]["examples"], [self.DUPLICATE])
+        totals = discovery["metrics"]["totals"]
+        self.assertEqual((totals["retrieved"], totals["rejected"], totals["evaluated"], totals["duplicate"]),
+                         (6, 3, 2, 1))
+        self.assertEqual(discovery["metrics"]["min_fit"], 70)
+        json.dumps(report)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "latest.md"
+            job_product.write_markdown(path, report)
+            text = path.read_text(encoding="utf-8")
+        self.assertIn("## Discovery", text)
+        self.assertIn("non-target title 3", text)
+        self.assertIn("Greenhouse: databricks (Searched directly)", text)
+
+    def test_a_report_without_discovery_details_is_unchanged(self):
+        report = self.report(None)
+        self.assertNotIn("discovery", report)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "latest.md"
+            job_product.write_markdown(path, report)
+            self.assertNotIn("## Discovery", path.read_text(encoding="utf-8"))
+
+    def test_run_passes_per_source_windows_and_stores_the_metrics(self):
+        alpha = job("https://boards.greenhouse.io/example/jobs/1")
+        alpha["source"] = "Alpha careers"
+        data = [{"candidates": []}, {"confirmed": []}, {"messages": {}}, {"stages": []}, {}]
+        seen = []
+
+        def scan(deferred, fetch=None, *, details=None, windows=None):
+            seen.append(dict(windows or {}))
+            details.update(self.DETAILS)
+            return [dict(alpha)], {"Alpha careers": {"status": "searched", "matches": 1, "retrieved": 4,
+                                                     "rejected": {"non-target title": 3}, "filtered_title": 3}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db, latest, lock, marks = root / "history.sqlite3", root / "latest.json", root / "lock", root / "northstar.sqlite3"
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product.applied_jobs, "read_json", side_effect=data * 3), \
+                 patch.object(job_product.model_review, "review",
+                              return_value={"job_quotes": ["SQL experience"], "resume_quotes": []}), \
+                 patch.object(job_product.job_search_agent, "scan", side_effect=scan):
+                first = job_product.run(db, latest, lock)
+                second = job_product.run(db, latest, lock)
+            self.assertEqual(seen[0], {})
+            self.assertEqual(set(seen[1]), {"Alpha careers"})
+            self.assertLess(seen[1]["Alpha careers"]["start"], seen[1]["Alpha careers"]["end"])
+            self.assertEqual(first["discovery"]["metrics"]["sources"]["Alpha careers"]["rejected_reasons"],
+                             {"non-target title": 3})
+            stored = discovery_metrics.history(db=marks)
+            self.assertEqual(len(stored), 2)
+            latest_metrics = discovery_metrics.summary(db=marks)
+            self.assertEqual(latest_metrics["totals"], second["discovery"]["metrics"]["totals"])
+            self.assertEqual(latest_metrics["sources"]["Alpha careers"]["rejected_reasons"], {"non-target title": 3})
+            self.assertEqual(json.loads(latest.read_text(encoding="utf-8"))["discovery"]["plan"],
+                             self.DETAILS["plan"])
+
+    def test_rescreening_a_saved_report_refreshes_its_stored_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database = root / "latest.json", root / "history.sqlite3"
+            report = self.report(self.DETAILS)
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+            ledger = {"confirmed": [{"job_key": "greenhouse:databricks:1"}]}
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product, "fit_context", return_value=context), \
+                 patch.object(job_product.applied_jobs, "read_json",
+                              side_effect=[{"candidates": []}, ledger, {}]):
+                rescreened = job_product.rescreen_saved(latest, database, root / "lock")
+            totals = rescreened["discovery"]["metrics"]["totals"]
+            self.assertEqual(totals["previously_applied"], 1)
+            self.assertEqual(totals["retrieved"], 6)
+            stored = discovery_metrics.summary(db=root / "northstar.sqlite3")
+            self.assertEqual(stored["totals"], totals)
+
+    def test_rescreening_an_older_report_without_discovery_leaves_it_that_way(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, database = root / "latest.json", root / "history.sqlite3"
+            latest.write_text(json.dumps(self.report(None)), encoding="utf-8")
+            context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+            with patch.object(job_product, "exclusive_run", return_value=nullcontext()), \
+                 patch.object(job_product, "fit_context", return_value=context), \
+                 patch.object(job_product.applied_jobs, "read_json",
+                              side_effect=[{"candidates": []}, {"confirmed": []}, {}]):
+                rescreened = job_product.rescreen_saved(latest, database, root / "lock")
+            self.assertNotIn("discovery", rescreened)
+            with closing(sqlite3.connect(root / "northstar.sqlite3")) as connection:
+                self.assertIsNone(connection.execute(
+                    "SELECT name FROM sqlite_master WHERE name='discovery_runs'").fetchone())
 
 
 if __name__ == "__main__":

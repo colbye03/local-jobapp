@@ -46,6 +46,9 @@ SECRETS = frozenset({"gmail-client.json", "gmail-personal-client.json", "gmail-t
 # Session logins and runtime markers are meaningless after a restore; restoring them could resurrect old logins.
 EPHEMERAL = frozenset({"dashboard-sessions.sqlite3", "dashboard-keepalive.lock", "inference-interactive.marker",
                        "inference-server-status.json"})
+# Subdirectories the code loads at run time (the employer seed and benchmark cases, and the installable-app icons).
+# Without them a restored installation loses its seed registry and its home-screen icons.
+RUNTIME_DIRECTORIES = ("data", "pwa_assets")
 
 
 class BackupError(Exception):
@@ -97,6 +100,17 @@ def collect(root, include_secrets=False, unit_dir=None):
                 if path.is_symlink() or name.startswith(".") or name.endswith(".tmp"):
                     continue
                 selected.append(("app/" + path.relative_to(root).as_posix(), "documents", path))
+    for directory in RUNTIME_DIRECTORIES:
+        folder = root / directory
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for current, directories, files in os.walk(folder):
+            directories[:] = sorted(d for d in directories if not d.startswith(".") and not (Path(current) / d).is_symlink())
+            for name in sorted(files):
+                path = Path(current) / name
+                if path.is_symlink() or name.startswith(".") or name.endswith(".tmp"):
+                    continue
+                selected.append(("app/" + path.relative_to(root).as_posix(), "runtime", path))
     units = Path(unit_dir) if unit_dir else None
     if units and units.is_dir():
         for path in sorted([*units.glob("ed-*.service"), *units.glob("ed-*.timer")]):

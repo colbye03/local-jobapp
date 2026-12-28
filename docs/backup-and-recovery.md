@@ -12,6 +12,7 @@ all of it in one verifiable archive and can restore it.
 | `northstar.sqlite3`, `search-history.sqlite3` | Consistent snapshots taken with SQLite's backup API, so rows still in the write-ahead log are included; each snapshot is integrity-checked |
 | JSON and Markdown state | Application ledger, candidates, Gmail job index, job reviews, watchlist, candidate profile, chat history, search checkpoints, latest report, inference profiles |
 | `resumes/` | Master résumés, source résumés, `masters-manifest.json`, `format-standard.json`, every generated résumé and PDF |
+| `data/`, `pwa_assets/` | The employer seed registry and benchmark cases the code loads at run time, and the home-screen icons the installable app serves. They are public project files, but a restored installation is degraded without them (no seed employers, no app icons). Dot-files, temp files and symlinks inside them are skipped |
 | Installed user systemd units (`ed-*.service`, `ed-*.timer`) | Plus a record of which were symlinks and which targets had them enabled |
 | Model identity | File names, sizes, the recorded model checksum and the llama.cpp build. **Not the model weights.** |
 | `manifest.json` | SHA-256 and size of every file, creation time, what was left out and why |

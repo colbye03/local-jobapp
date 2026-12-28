@@ -371,6 +371,144 @@ def render_analytics(data, proposal=None):
         f'<h3>Skills in high-fit postings</h3>{skill_rows}{render_calibration(proposal)}</section>')
 
 
+# --- Discovery -------------------------------------------------------------------------------------------
+ACCESS_CLASS = {"direct": "succeeded", "indirect": "deferred", "partial": "deferred", "unavailable": "failed",
+                "failed": "failed"}
+DISCOVERY_ROWS = 25
+FUNNEL = (("retrieved", "Retrieved"), ("rejected", "Rejected"), ("duplicate", "Duplicates"),
+          ("evaluated", "Evaluated"), ("previously_applied", "Previously applied"), ("qualified", "Qualified"),
+          ("recommended", "Recommended"))
+
+
+def _count(value):
+    return "—" if isinstance(value, bool) or not isinstance(value, (int, float)) else f"{value:,.0f}"
+
+
+def _delta(now, before):
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in (now, before)):
+        return ""
+    change = now - before
+    return f"{'+' if change > 0 else '−' if change < 0 else '±'}{abs(change):,.0f} vs previous run"
+
+
+def _discovery_funnel(metrics, previous):
+    totals = metrics.get("totals") or {}
+    before = (previous or {}).get("totals") or {}
+    chips = "".join(
+        f'<span class="stage-chip"><span>{esc(label)}</span><strong>{esc(_count(totals.get(key)))}</strong>'
+        + (f'<small class="muted">{esc(_delta(totals.get(key), before.get(key)))}</small>' if before else "")
+        + '</span>' for key, label in FUNNEL)
+    carried = totals.get("carried_forward")
+    return (f'<div class="stage-chips" aria-label="Discovery funnel">{chips}</div>'
+            f'<p class="muted">Recommended means a qualified posting with a fit score of {esc(metrics.get("min_fit"))} '
+            'or higher.'
+            + (f' {esc(_count(carried))} posting(s) were carried forward from an earlier run and are not counted '
+               'as retrieved now.' if carried else '') + '</p>')
+
+
+def _reason_note(reasons):
+    items = sorted((reasons or {}).items(), key=lambda item: (-item[1], item[0]))
+    return ('<br><small class="muted">' + esc(" · ".join(f"{name} {count}" for name, count in items)) + '</small>'
+            if items else "")
+
+
+def _discovery_sources(sources):
+    rows = []
+    ranked = sorted(sources.items(), key=lambda item: (-(item[1].get("retrieved") or 0), item[0].casefold()))
+    for name, row in ranked:
+        access = row.get("access")
+        label = row.get("access_label") or "Not reported"
+        pill = f'<span class="pill {ACCESS_CLASS.get(access, "deferred")}">{esc(label.upper())}</span>'
+        capped = row.get("capped") or 0
+        rows.append([
+            f'<strong>{esc(name)}</strong>',
+            pill + (f'<br><small class="muted">{esc(_count(capped))} not read in full</small>' if capped else ""),
+            esc(_count(row.get("retrieved"))),
+            esc(_count(row.get("rejected"))) + _reason_note(row.get("rejected_reasons")),
+            esc(_count(row.get("duplicate"))), esc(_count(row.get("evaluated"))),
+            esc(_count(row.get("previously_applied"))), esc(_count(row.get("qualified"))),
+            esc(_count(row.get("recommended")))])
+    return _table(["Source", "Access", "Retrieved", "Rejected", "Duplicates", "Evaluated", "Previously applied",
+                   "Qualified", "Recommended"], rows)
+
+
+def _discovery_dimension(title, rows, label):
+    ranked = sorted(rows.items(), key=lambda item: (-(item[1].get("retrieved") or 0),
+                                                    -(item[1].get("recommended") or 0), item[0].casefold()))
+    shown = [[f'<strong>{esc(name)}</strong>', esc(_count(row.get("retrieved"))), esc(_count(row.get("rejected"))),
+              esc(_count(row.get("duplicate"))), esc(_count(row.get("evaluated"))),
+              esc(_count(row.get("previously_applied"))), esc(_count(row.get("qualified"))),
+              esc(_count(row.get("recommended")))] for name, row in ranked[:DISCOVERY_ROWS]]
+    more = len(ranked) - DISCOVERY_ROWS
+    return (f'<h3>{esc(title)}</h3>'
+            + _table([label, "Retrieved", "Rejected", "Duplicates", "Evaluated", "Previously applied", "Qualified",
+                      "Recommended"], shown)
+            + (f'<p class="muted">{esc(more)} more row(s) are in the stored metrics.</p>' if more > 0 else ""))
+
+
+def _discovery_imbalance(imbalance):
+    rows = [[f'<strong>{esc(item.get("employer"))}</strong>', esc(_count(item.get("retrieved"))),
+             esc(f'{item.get("retrieved_share", 0)}%'), esc(_count(item.get("recommended"))),
+             esc(f'{item.get("recommended_share", 0)}%'), esc(item.get("gap", 0)),
+             (f'<span class="pill deferred">{esc(item["flag"].upper())}</span>' if item.get("flag") else "")]
+            for item in imbalance.get("rows", [])]
+    return ('<h3>Employer balance</h3>'
+            f'<p class="muted">{esc(imbalance.get("notice"))}</p>'
+            + _table(["Employer", "Retrieved", "Share of retrieved", "Recommended", "Share of recommended",
+                      "Gap (points)", "Flag"], rows))
+
+
+def _discovery_runs(runs):
+    rows = []
+    for run in runs or []:
+        totals = run.get("totals") or {}
+        rows.append([esc(local_time(run.get("started_at"))),
+                     *(esc(_count(totals.get(key))) for key in
+                       ("retrieved", "rejected", "duplicate", "evaluated", "qualified", "recommended"))])
+    return ('<h3>Recent runs</h3>'
+            + _table(["Run", "Retrieved", "Rejected", "Duplicates", "Evaluated", "Qualified", "Recommended"], rows))
+
+
+def render_discovery(metrics, previous=None, runs=None):
+    """The Discovery panel: the funnel, then per source, employer and job family, then the employer balance."""
+    head = ('<div class="panel" id="discovery-panel"><h3>Discovery</h3>'
+            '<p class="lead">How many postings each source returned, why postings were set aside before '
+            'qualification, and what survived. Discovery is not a recommendation: only postings that pass the '
+            'evidence screen and reach the fit threshold are recommended.</p>')
+    if not isinstance(metrics, dict) or not isinstance(metrics.get("totals"), dict):
+        return (head + '<p class="muted">Discovery metrics are not available in this saved run. They appear after '
+                'the next search cycle.</p>' + (_discovery_runs(runs) if runs else "") + '</div>')
+    return (head + _discovery_funnel(metrics, previous)
+            + '<h3>By source</h3>' + _discovery_sources(metrics.get("sources") or {})
+            + _discovery_dimension("By employer", metrics.get("employers") or {}, "Employer")
+            + _discovery_dimension("By job family", metrics.get("families") or {}, "Job family")
+            + _discovery_imbalance(metrics.get("imbalance") or {})
+            + (_discovery_runs(runs) if runs else "")
+            + '<p class="muted">A posting found by several sources is credited to each source; the totals count it '
+              'once. Rejected counts only postings set aside with a recorded reason; employer and job-family '
+              'rows show — where a count is not known.</p></div>')
+
+
+def render_employer_discovery(summary):
+    """Show bounded registry expansion separately from postings retrieved in the current cycle."""
+    summary = summary if isinstance(summary, dict) else {}
+    if not summary:
+        return ""
+    if not summary.get("available"):
+        return ('<div class="panel" id="employer-discovery"><h3>Employer registry discovery</h3>'
+                '<p class="muted">Additional employer discovery is unavailable in this installation.</p></div>')
+    if summary.get("error"):
+        return (f'<div class="panel" id="employer-discovery"><h3>Employer registry discovery</h3>'
+                f'<p class="notice attention">Discovery failed ({esc(summary["error"])}); no coverage is claimed.</p></div>')
+    found = summary.get("found") or []
+    notice = summary.get("aborted") or ""
+    return ('<div class="panel" id="employer-discovery"><h3>Employer registry discovery</h3>'
+            f'<p>{esc(summary.get("probed", 0))}/{esc(summary.get("budget", 0))} bounded board probes; '
+            f'{esc(len(found))} new board(s) found, saved as unverified.</p>'
+            + (f'<p class="muted">{esc(notice)}</p>' if notice else "")
+            + '</div>')
+
+
 # --- Profile ---------------------------------------------------------------------------------------------
 def profile_section():
     return ('<section id="profile" class="section"><h2>Candidate profile</h2>'
@@ -463,6 +601,11 @@ SCRIPT = r"""
   });
   function renderLifecycle(holder, key, data, message, isError) {
     const app = data.application, labels = data.labels;
+    const row = holder.closest('.job-row');
+    if (row && data.history.some(event => event.to_status === 'Applied')) {
+      row.dataset.applied = 'true';
+      filterJobs();
+    }
     const nodes = [];
     if (message) nodes.push(el('p', {class: isError ? 'error' : 'success', role: 'status', text: message}));
     nodes.push(el('p', {}, el('span', {class: 'pill ' + pillClass(app.status), text: app.status.toUpperCase()}),

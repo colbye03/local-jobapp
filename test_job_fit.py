@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 import candidate_profile
@@ -70,6 +71,31 @@ def codes(items):
 
 
 class SemanticTests(unittest.TestCase):
+    def test_generic_orchestration_is_not_an_airflow_product_alias(self):
+        for text in ("Experience with agentic workflow orchestration.",
+                     "Built workflow orchestration for a synthetic customer.",
+                     "Designed orchestration for deployment automation."):
+            with self.subTest(text=text):
+                self.assertNotIn("airflow", job_fit.skills_of(text))
+        for text in ("Built Apache Airflow workflows.", "Operated Airflow orchestration."):
+            with self.subTest(text=text):
+                self.assertIn("airflow", job_fit.skills_of(text))
+
+    def test_generic_workflow_evidence_does_not_verify_an_explicit_airflow_requirement(self):
+        job = make_job(description="About the role\nWe help synthetic customers automate reliable deployments "
+                                   "and maintain documented workflows for their services. Our delivery teams "
+                                   "work with customers to review deployment plans and operational readiness.\nRequirements:\n"
+                                   "Experience with Apache Airflow.\nCompensation\n" + BAND)
+        generic = [{"text": "Built orchestration for deployment automation.",
+                    "source": "fictional-workflows.docx", "kind": "resume"}]
+        actual = [{"text": "Built Apache Airflow workflows for deployment automation.",
+                   "source": "fictional-workflows.docx", "kind": "resume"}]
+        generic_result = job_fit.evaluate(job, None, generic)["categories"]["technical"]
+        actual_result = job_fit.evaluate(job, None, actual)["categories"]["technical"]
+        self.assertFalse(any(entry["text"].startswith("airflow:") for entry in generic_result["verified"]))
+        self.assertTrue(any(entry["text"].startswith("airflow:") for entry in actual_result["verified"]))
+        self.assertGreater(actual_result["score"], generic_result["score"])
+
     def test_ontology_aliases_relations_and_case_rules(self):
         self.assertEqual(job_fit.canonical("ADF"), "azure data factory")
         self.assertIn("azure data factory", job_fit.skills_of("Built ADF pipelines"))
@@ -161,6 +187,229 @@ class CorpusTests(unittest.TestCase):
         second = job_fit.cached_corpus(self.root)
         self.assertIsNot(second, first)
         self.assertIn("Designed Snowflake models for a different synthetic client.", [i["text"] for i in second])
+
+
+class QualificationAlignmentTests(unittest.TestCase):
+    def test_footer_headings_end_qualification_sections_and_later_explicit_requirements_resume(self):
+        requirement = "Experience with Python plus SQL."
+        authorization = "Must be legally authorized to work in the United States."
+        legal = "Security clearance is required for customer deployments."
+        body = (
+            "What you’ll need to be successful\n" + requirement + "\n"
+            "Compensation and Benefits\n"
+            "The employer offers paid time off and a stock program.\n"
+            "What are you waiting for!\n"
+            "Learn more about working here on our LinkedIn page.\n"
+            "Protect yourself from fraudulent recruitment activity\n"
+            "Example will never ask you for payment during the hiring process.\n"
+            "Required Qualifications\n" + authorization + "\n" + legal
+        )
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": requirement, "kind": "required"},
+            {"text": authorization, "kind": "required"},
+            {"text": legal, "kind": "required"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         [requirement, authorization, legal])
+
+    def test_fraud_footer_heading_without_compensation_does_not_consume_role_requirements(self):
+        body = ("Qualifications\n"
+                "Experience evaluating compensation and benefits platforms is required.\n"
+                "Protect yourself from fraudulent recruitment activity\n"
+                "Example will never ask you for payment during the hiring process.\n"
+                "Preferred Qualifications\n"
+                "Familiarity with privacy and security programs is preferred.\n"
+                "Required Qualifications\n"
+                "Must maintain a security clearance for customer deployments.")
+        lines = job_fit.extract_lines(body)
+        self.assertEqual(lines, [
+            {"text": "Experience evaluating compensation and benefits platforms is required.", "kind": "required"},
+            {"text": "Familiarity with privacy and security programs is preferred.", "kind": "preferred"},
+            {"text": "Must maintain a security clearance for customer deployments.", "kind": "required"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"], [
+            "Experience evaluating compensation and benefits platforms is required.",
+            "Must maintain a security clearance for customer deployments.",
+        ])
+
+    def test_explicit_recruiting_and_company_footer_headings_are_section_boundaries(self):
+        requirement = "Experience investigating recruitment fraud is required."
+        later = "Must be legally authorized to work in the United States."
+        for heading in ("Recruitment fraud", "About working here:", "Follow us on LinkedIn"):
+            with self.subTest(heading=heading):
+                body = (f"Qualifications\n{requirement}\n{heading}\n"
+                        "Explore the employer's careers and social media pages.\n"
+                        f"Required Qualifications\n{later}")
+                self.assertEqual(job_fit.extract_lines(body), [
+                    {"text": requirement, "kind": "required"}, {"text": later, "kind": "required"}])
+                self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                                 [requirement, later])
+
+    def test_foreign_only_role_is_excluded_without_clearing_history(self):
+        body = ("Available Locations\nSwitzerland\nResponsibilities\n"
+                "Design architecture workshops for enterprise clients.\nRequirements\n"
+                "Experience with Azure data pipelines.\n" + BAND)
+        for status in ("unknown", "possible"):
+            with self.subTest(status=status):
+                job = make_job(location="Distributed", description=body, application_status=status)
+                result = evaluate(job)
+                self.assertEqual(result["recommendation"], "SKIP")
+                self.assertIn("location_excluded", codes(result["exclusions"]))
+                self.assertIn("history_unverified", codes(result["blockers"]))
+                self.assertEqual(result["application_status"], status)
+
+    def test_soft_items_keep_nested_preferences_and_variable_leveling_soft(self):
+        optional = ("Experience in technical consulting, preferably in a high-growth environment "
+                    "in the data market preferred but not required")
+        variable = ("Experience: Experience in a customer-facing technical role "
+                    "(years of experience required will vary based on leveling).")
+        self.assertEqual(job_fit.extract_lines("Required Qualifications\n" + optional),
+                         [{"text": optional, "kind": "preferred"}])
+        self.assertEqual(job_fit.extract_lines(
+            "Desirable Skills, Knowledge, and Experience\n" + variable),
+            [{"text": variable, "kind": "preferred"}])
+        extra = [f"Experience with fictional technology number {n}." for n in range(10)]
+        lines = job_fit.extract_lines(
+            "Desirable Skills, Knowledge, and Experience\n" + variable + "\n" + "\n".join(extra))
+        self.assertEqual([line["text"] for line in lines], [variable] + extra)
+        self.assertTrue(all(line["kind"] == "preferred" for line in lines))
+
+    def test_preferred_trailing_clause_is_not_a_required_technical_gap(self):
+        body = ("What You Need\n"
+                "Experience with SQL, ideally with Apache Airflow.\n"
+                "Benefits\n" + BAND)
+        lines = job_fit.extract_lines(body)
+        self.assertIn({"text": "Experience with SQL", "kind": "required"}, lines)
+        self.assertIn({"text": "ideally with Apache Airflow.", "kind": "preferred"}, lines)
+        required = [line["text"] for line in lines if line["kind"] == "required"]
+        self.assertTrue(all("Airflow" not in text for text in required))
+        technical = evaluate(make_job(description=body))["categories"]["technical"]
+        self.assertFalse(any(gap["text"].startswith("Requirement not matched") and
+                             "Airflow" in gap.get("excerpt", "") for gap in technical["gaps"]))
+        still_required = "Experience with SQL, ideally with Apache Airflow, but Python is required."
+        self.assertEqual(job_fit.extract_lines("What You Need\n" + still_required),
+                         [{"text": still_required, "kind": "required"}])
+        body = "What You Need\nExpert coding in Python and SQL, and ideally Apache Airflow."
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Expert coding in Python and SQL", "kind": "required"},
+            {"text": "and ideally Apache Airflow.", "kind": "preferred"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         ["Expert coding in Python and SQL, and ideally Apache Airflow."])
+        body = ("What You Need\nExpert coding in Python and SQL, and ideally Apache Airflow. "
+                "You will complete a live assessment.")
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Expert coding in Python and SQL", "kind": "required"},
+            {"text": "and ideally Apache Airflow.", "kind": "preferred"},
+            {"text": "You will complete a live assessment.", "kind": "required"},
+        ])
+        technical = evaluate(make_job(description=body))["categories"]["technical"]
+        self.assertFalse(any(gap["text"].startswith("Requirement not matched") and
+                             "Airflow" in gap.get("excerpt", "") for gap in technical["gaps"]))
+        body = ("What You Need\nExpert coding in Python and SQL, and ideally Apache Airflow. "
+                "You must complete a live assessment.")
+        self.assertEqual(job_fit.extract_lines(body)[-1],
+                         {"text": "You must complete a live assessment.", "kind": "required"})
+        still_required = "Experience with SQL, and ideally Airflow, but Python is required."
+        self.assertEqual(job_fit.extract_lines("What You Need\n" + still_required),
+                         [{"text": still_required, "kind": "required"}])
+
+    def test_optional_source_items_are_preferred_and_not_required_technical_gaps(self):
+        for source, text in (
+            ("Lever: egen", "Experience with Classic Machine Learning (neural nets, training, tuning) "
+             "is a strong plus"),
+            ("Ashby: perplexity", "Bonus: background in browser security, endpoint management, "
+             "or data loss prevention."),
+        ):
+            with self.subTest(source=source):
+                heading = "Minimum Qualifications" if source == "Lever: egen" else "QUALIFICATIONS"
+                body = (heading + "\nExperience with Azure Data Factory pipelines.\n"
+                        + text + "\nCompensation\n" + BAND + "\nAbout us:\n"
+                        + "This fictional employer builds data platforms for enterprise customers. " * 5)
+                job = make_job(source=source, description=body)
+                lines = job_fit.extract_lines(body)
+                self.assertEqual(next(line["kind"] for line in lines if line["text"] == text), "preferred")
+                self.assertNotIn(text, job["validation"]["requirements"]["required"])
+                technical = evaluate(job)["categories"]["technical"]
+                self.assertFalse(technical["neutral"])
+                self.assertFalse(any(gap["text"].startswith("Requirement not matched") and
+                                     gap["excerpt"] == text for gap in technical["gaps"]))
+                if source == "Lever: egen":
+                    required = evaluate(make_job(description=body.replace(
+                        "is a strong plus", "is required")))["categories"]["technical"]
+                    self.assertGreater(technical["score"], required["score"])
+                    self.assertTrue(any(gap["text"].startswith("Requirement not matched")
+                                        for gap in required["gaps"]))
+
+    def test_mixed_and_negated_clauses_keep_the_same_requirement_kind_as_validation(self):
+        items = [
+            ("Python is required; Java is preferred but not required.", "required"),
+            ("Professional fluency in English is mandatory; Arabic is a bonus.", "required"),
+            ("5+ years of technical pre-sales experience, ideally with Open Source technologies.", "required"),
+            ("Experience with Python plus SQL.", "required"),
+            ("Technical pre-sales experience is preferred but not required.", "preferred"),
+            ("Cloud experience is not required.", "preferred"),
+            ("Bonus: background in browser security.", "preferred"),
+        ]
+        body = "Required Qualifications\n" + "\n".join(text for text, _ in items)
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Python is required", "kind": "required"},
+            {"text": "Java is preferred but not required.", "kind": "preferred"},
+            {"text": "Professional fluency in English is mandatory", "kind": "required"},
+            {"text": "Arabic is a bonus.", "kind": "preferred"},
+            {"text": "5+ years of technical pre-sales experience", "kind": "required"},
+            {"text": "ideally with Open Source technologies.", "kind": "preferred"},
+            *[{"text": text, "kind": kind} for text, kind in items[3:]],
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         [text for text, kind in items if kind == "required"])
+
+    def test_soft_headings_keep_explicit_minimums_without_hardening_unmarked_preferences(self):
+        mixed = ("Ideally, 12+ years of related experience in a customer facing role, minimum 7 years "
+                 "of pre-sales experience while navigating complex enterprise software sales cycles "
+                 "with multiple stakeholders")
+        items = [
+            (mixed, "required"),
+            ("Must have: Professional fluency in English", "required"),
+            ("Preferred: Professional fluency in Arabic", "preferred"),
+            ("Comfortable working with AI coding tools, and building AI agents", "preferred"),
+        ]
+        for heading in ("As an ideal candidate, you will have:",
+                        "YOU MIGHT BE A GOOD FIT IF YOU",
+                        "This might be for you if you have some of the following:",
+                        "Some of the things we look for"):
+            with self.subTest(heading=heading):
+                body = heading + "\n" + "\n".join(text for text, _ in items)
+                self.assertEqual(job_fit.extract_lines(body),
+                                 [{"text": text, "kind": kind} for text, kind in items])
+                self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                                 [text for text, kind in items if kind == "required"])
+        optional = "Experience supporting an infrastructure partner is a plus for the role."
+        body = "Some of the things we look for\n" + optional + "\nMust have: Professional fluency in English"
+        self.assertIn({"text": optional, "kind": "preferred"}, job_fit.extract_lines(body))
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         ["Must have: Professional fluency in English"])
+        body = "Required Qualifications\n" + mixed + "\nYou may also have:\nA MongoDB Certification"
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": mixed, "kind": "required"}, {"text": "A MongoDB Certification", "kind": "preferred"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"], [mixed])
+        body = "Desirable Skills, Knowledge, and Experience\nBusiness Fluency in German\nBonus Points"
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": "Business Fluency in German", "kind": "preferred"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required_count"], 0)
+        for heading in ("Bonus compensation:", "Preferred benefits:"):
+            with self.subTest(heading=heading):
+                body = "Required Qualifications\n" + mixed + "\n" + heading + "\nAnnual stock awards."
+                self.assertEqual(job_fit.extract_lines(body), [{"text": mixed, "kind": "required"}])
+
+    def test_optional_lines_use_their_own_cap_without_hiding_later_requirements(self):
+        optional = [f"Experience with cloud platform {number} is a strong plus." for number in range(26)]
+        required = "Experience with Python plus SQL."
+        lines = job_fit.extract_lines("Minimum Qualifications\n" + "\n".join(optional + [required]))
+        self.assertEqual(lines, [{"text": text, "kind": "preferred"} for text in optional[:10]] +
+                         [{"text": required, "kind": "required"}])
 
 
 class ExplanationTests(unittest.TestCase):
@@ -482,12 +731,59 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(evaluate(make_job(application_status="user_not_applied"))["recommendation"], "APPLY")
         self.assertEqual(evaluate(make_job(), application_status="possible")["recommendation"], "NEEDS VERIFICATION")
 
+    def test_explicit_clearance_prerequisite_survives_resolved_history_and_is_not_a_score_clamp(self):
+        statement = "Please note: this role requires eligibility to obtain an active Secret clearance."
+        clear = make_job(description=description(extra=statement))
+        optional = make_job(description=description(extra="Active Secret clearance is a plus."))
+        self.assertEqual(clear["validation"]["lane"], "needs_review")
+        self.assertEqual(optional["validation"]["lane"], "shortlist")
+        baseline = evaluate(optional)
+        self.assertEqual(baseline["recommendation"], "APPLY")
+        self.assertNotIn("clearance_unresolved", codes(baseline["blockers"]))
+        for status in ("user_not_applied", "unknown"):
+            with self.subTest(status=status):
+                result = evaluate(clear, application_status=status)
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+                self.assertEqual(result["provisional"], "APPLY")
+                self.assertFalse(result["priority"])
+                self.assertEqual(result["total"], baseline["total"])
+                self.assertEqual("history_unverified" in codes(result["blockers"]), status == "unknown")
+                self.assertIn("clearance_unresolved", codes(result["blockers"]))
+        blocker = next(item for item in evaluate(clear)["blockers"] if item["code"] == "clearance_unresolved")
+        self.assertIn("not necessarily holding one", blocker["text"])
+        self.assertIn(statement, blocker["text"])
+        self.assertEqual(evaluate(clear, application_status="confirmed")["recommendation"], "ALREADY APPLIED")
+
     def test_unverified_location_or_posting_needs_verification(self):
         aggregator = make_job(source="LinkedIn", employer_posting=False, location="Dallas, TX")
         result = evaluate(aggregator)
         self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
         self.assertTrue({"location_unverified", "posting_unverified"} <= codes(result["blockers"]))
         self.assertEqual(result["provisional"], "MAYBE")  # aggregator pay is unverified, which also caps at MAYBE
+
+    def test_carried_forward_posting_requires_freshness_verification(self):
+        job = make_job(carried_forward={"source": "Example careers", "reason": "timeout"})
+        result = evaluate(job)
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertIn("posting_stale", codes(result["blockers"]))
+
+    def test_conflicting_location_and_below_target_pay_cannot_receive_apply(self):
+        conflict = make_job(
+            location="Remote - Texas",
+            description=description(BAND, "Remote positions only available in Florida."),
+        )
+        result = evaluate(conflict)
+        self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        self.assertIn("location_unverified", codes(result["blockers"]))
+
+        below_target = make_job(description=description("Annual base salary is $175,000 to $185,000 USD."))
+        result = evaluate(below_target)
+        self.assertGreaterEqual(result["total"], 70)
+        self.assertEqual(result["recommendation"], "MAYBE")
+        self.assertIn("pay_below_target", codes(result["cautions"]))
+
+        approved = profile_with(compensation={"below_target_recommendation": "APPLY"})
+        self.assertEqual(evaluate(below_target, approved)["recommendation"], "APPLY")
 
     def test_short_description_cannot_be_scored_into_apply(self):
         result = evaluate(make_job(description=BAND + " Senior architect needed."))
@@ -715,6 +1011,225 @@ class CalibrationTests(unittest.TestCase):
         self.assertGreater(proposal["proposed_weights"]["seniority"], proposal["current_weights"]["seniority"])
         self.assertEqual(job_fit.calibrate([])["changes"], [])
         self.assertEqual(job_fit.calibrate(None)["changes"], [])
+
+
+def posting(requirement, title="Principal Solutions Architect"):
+    return make_job(title=title, description=(
+        "About the role\nWe are hiring a Principal Solutions Architect for customer data platform work.\n\n"
+        f"Requirements:\n- Hands-on experience with {requirement}.\n- 8+ years of experience in data architecture.\n"
+        f"- Excellent communication with customers.\n\nCompensation\n{BAND}\n"
+        + "Our teams design reliable data solutions for customers. " * 4))
+
+
+def corpus_with(*sentences):
+    base = [{"text": "Led customer-facing architecture workshops for large data programs.",
+             "source": "synthetic-base.docx", "kind": "resume"}]
+    return base + [{"text": text, "source": "synthetic-extra.docx", "kind": "resume"} for text in sentences]
+
+
+def technical(job, corpus, profile=None):
+    if profile is None:  # no declared skills, so only corpus evidence counts
+        profile = candidate_profile.defaults()
+        profile["technical_strengths"] = {}
+    return job_fit.evaluate(job, profile, corpus)["categories"]["technical"]
+
+
+def assumed(category):
+    return {entry["text"].split(":")[0]: entry["text"] for entry in category["assumptions"]}
+
+
+class TransferableSkillTests(unittest.TestCase):
+    PAIRS = (  # (the posting asks for, the corpus evidences) with sentences that add no other related skill
+        ("fabric", "Synapse Analytics", "Built Synapse Analytics workloads for retail clients."),
+        ("snowflake", "redshift", "Administered Amazon Redshift clusters for retail clients."),
+        ("databricks", "bigquery", "Modelled reporting in Google BigQuery for retail clients."),
+        ("fabric", "azure data factory", "Orchestrated Data Factory loads for retail clients."),
+        ("fabric", "aws glue", "Maintained AWS Glue jobs for retail clients."),
+        ("kafka", "event hubs", "Ingested telemetry through Azure Event Hubs for retail clients."),
+        ("terraform", "bicep", "Wrote Bicep templates for retail clients."),
+        ("kubernetes", "aks", "Operated AKS clusters for retail clients."),
+        ("mlflow", "azure machine learning", "Operated Azure ML workspaces for retail clients."),
+    )
+
+    def test_the_brief_examples_earn_labelled_transferable_evidence_and_never_verified(self):
+        for wanted, via, sentence in self.PAIRS:
+            with self.subTest(wanted=wanted, via=via):
+                category = technical(posting(wanted), corpus_with(sentence))
+                label = assumed(category).get(wanted, "")
+                self.assertIn("transferable via " + job_fit.canonical(via), label)
+                self.assertIn("not a direct match", label)
+                self.assertNotIn(wanted, {entry["text"].split(":")[0] for entry in category["verified"]})
+                entry = next(item for item in category["data"]["transferable"] if item["skill"] == wanted)
+                self.assertEqual(entry["via"], job_fit.canonical(via))
+                self.assertLess(entry["strength"], 0.6)
+
+    def test_transferable_evidence_ranks_between_a_gap_and_direct_evidence(self):
+        job = posting("Snowflake")
+        gap = technical(job, corpus_with("Organised the annual customer conference."))
+        moved = technical(job, corpus_with("Administered Amazon Redshift clusters for retail clients."))
+        direct = technical(job, corpus_with("Built Snowflake models for retail clients."))
+        self.assertLess(gap["score"], moved["score"])
+        self.assertLess(moved["score"], direct["score"])
+        self.assertEqual(gap["data"]["transferable"], [])
+        self.assertEqual(direct["data"]["transferable"], [])
+        self.assertIn("snowflake", {entry["text"].split(":")[0] for entry in direct["verified"]})
+        self.assertTrue(any(entry["text"].startswith("snowflake") for entry in gap["gaps"]))
+
+    def test_edges_are_directional_and_discounted_below_related_skills(self):
+        self.assertEqual(job_fit.TRANSFERABLE["fabric"]["synapse"], job_fit.CLOSE)
+        self.assertEqual(job_fit.TRANSFERABLE["synapse"]["fabric"], job_fit.ADJACENT)
+        self.assertNotIn("event hubs", job_fit.TRANSFERABLE.get("fabric", {}))
+        for wanted, sources in job_fit.TRANSFERABLE.items():
+            for have, strength in sources.items():
+                self.assertIn(wanted, job_fit.SKILL_KIND)
+                self.assertIn(have, job_fit.SKILL_KIND)
+                self.assertNotIn(have, job_fit.RELATED[wanted], "a related skill would always outrank the edge")
+                self.assertTrue(0 < strength < 0.6, (wanted, have))
+        moved = technical(posting("Synapse"), corpus_with("Built Fabric lakehouse pipelines for retail clients."))
+        self.assertEqual(moved["data"]["transferable"][0]["strength"], job_fit.ADJACENT)
+
+    def test_direct_evidence_is_never_downgraded_and_does_not_report_a_transfer(self):
+        category = technical(posting("Terraform"), corpus_with("Wrote Terraform modules and Bicep templates."))
+        self.assertIn("terraform", {entry["text"].split(":")[0] for entry in category["verified"]})
+        self.assertEqual(category["data"]["transferable"], [])
+        self.assertNotIn("terraform", assumed(category))
+
+    def test_a_stronger_declared_skill_wins_but_a_weaker_one_does_not(self):
+        job, corpus = posting("Terraform"), corpus_with("Wrote Bicep templates for retail clients.")
+        for level, label in (("hands_on", "no corpus excerpt"), ("conceptual", "transferable via bicep")):
+            profile = candidate_profile.defaults()
+            profile["technical_strengths"]["terraform"] = level
+            self.assertIn(label, assumed(technical(job, corpus, profile))["terraform"], level)
+
+    def test_an_unrelated_corpus_gives_no_transfer(self):
+        category = technical(posting("Kafka"), corpus_with("Wrote Bicep templates for retail clients."))
+        self.assertEqual(category["data"]["transferable"], [])
+        self.assertNotIn("kafka", assumed(category))
+
+
+class RecommendationThresholdTests(unittest.TestCase):
+    thresholds = candidate_profile.defaults()["thresholds"]
+
+    def test_the_minimum_is_a_named_constant_of_70_that_a_profile_may_override(self):
+        self.assertEqual(job_fit.MIN_RECOMMEND_FIT, 70)
+        self.assertEqual(job_fit.MIN_RECOMMEND_FIT, candidate_profile.DEFAULT_MIN_FIT)
+        self.assertEqual(self.thresholds["min_fit"], job_fit.MIN_RECOMMEND_FIT)
+        self.assertEqual(evaluate()["thresholds"]["min_fit"], 70)
+        unset = {key: value for key, value in self.thresholds.items() if key != "min_fit"}
+        self.assertEqual(job_fit.classify(69, unset)[0], "SKIP")
+        self.assertEqual(job_fit.classify(70, unset)[0], "APPLY")
+        self.assertEqual(evaluate(profile=profile_with(thresholds={"min_fit": 65}))["thresholds"]["min_fit"], 65)
+
+    def test_old_classes_map_onto_the_threshold_for_every_score(self):
+        blocker = [{"code": "history_unverified"}]
+        for total in range(101):
+            below = total < 70
+            self.assertEqual(job_fit.classify(total, self.thresholds)[0] == "SKIP", below, total)
+            self.assertIn(job_fit.classify(total, self.thresholds, capped=True)[0], {"SKIP"} if below else {"MAYBE"})
+            held = job_fit.classify(total, self.thresholds, blockers=blocker)
+            self.assertEqual(held, ("SKIP", None) if below else ("NEEDS VERIFICATION", "APPLY"), total)
+            self.assertEqual(job_fit.classify(total, self.thresholds, status="confirmed")[0], "ALREADY APPLIED")
+
+    def test_a_shortlisted_posting_is_not_an_apply_without_the_score(self):
+        text = ("Responsibilities:\n- Operate forklifts and manage warehouse inventory daily.\n"
+                "- Maintain shipping manifests and loading dock schedules.\nRequirements:\n"
+                "- Experience with warehouse logistics and inventory control.\n- Forklift certification.\n"
+                + BAND + "\n" + "Our retail logistics teams work in shifts. " * 6)
+        job = make_job(title="Warehouse Operations Associate", description=text)
+        self.assertEqual(job["validation"]["lane"], "shortlist")
+        result = evaluate(job)
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertLess(result["total"], job_fit.MIN_RECOMMEND_FIT)
+
+    def test_generic_remote_is_not_proof_of_texas_eligibility(self):
+        result = evaluate(make_job(location="Remote"))
+        self.assertNotEqual(result["recommendation"], "APPLY")
+        self.assertIn("location_unverified", codes(result["blockers"]))
+
+    def test_the_pay_floor_still_excludes_even_a_high_scoring_posting(self):
+        result = evaluate(make_job(description=description("Annual base salary is $150,000 to $165,000 USD.")))
+        self.assertEqual(result["recommendation"], "SKIP")
+        self.assertIn("pay_below_minimum", codes(result["exclusions"]))
+
+    def test_the_fit_score_does_not_depend_on_the_employer(self):
+        names = ("Databricks", "Zed Analytics", "Amazon Web Services", "Meta")
+        results = [evaluate(make_job(company=name)) for name in names]
+        self.assertEqual(len({result["total"] for result in results}), 1)
+        self.assertEqual(len({result["categories"]["growth"]["score"] for result in results}), 1)
+        self.assertFalse(any("preferred-employer" in " ".join(result["why"]) for result in results))
+        plain = profile_with(companies={"preferred": []})
+        self.assertEqual(evaluate(profile=plain)["total"], evaluate()["total"])
+
+
+class GeographicRestrictionDecisionTests(unittest.TestCase):
+    STATEMENTS = (
+        "This role is only available to residents of Florida.",
+        "This role is only open to candidates residing in Florida.",
+        "Applicants must be residents of Florida.",
+        "We are unable to hire candidates in Texas.",
+        "We cannot consider applications from Texas residents.",
+        "This is a remote role based in Germany.",
+        "Remote within Germany only.",
+        "Work location must be within Ireland.",
+    )
+
+    def job(self, statement="", location="Remote - Texas"):
+        return make_job(location=location, description=description(extra=statement))
+
+    def test_an_explicit_geographic_restriction_never_becomes_an_apply_recommendation(self):
+        self.assertEqual(evaluate(self.job())["recommendation"], "APPLY")
+        for statement in self.STATEMENTS:
+            with self.subTest(statement):
+                result = evaluate(self.job(statement))
+                self.assertNotEqual(result["recommendation"], "APPLY")
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+                self.assertIn("conflicting Texas location evidence", " ".join(codes_and_text(result)))
+
+    def test_a_modifying_party_word_does_not_hide_a_restriction_and_a_party_subject_does_not_create_one(self):
+        for statement in ("Our account managers must reside in Brelmont Province.",
+                          "Partner engineers must live in Tessmark Territory.",
+                          "Partner engineers must live in Germany."):
+            with self.subTest(statement):
+                self.assertEqual(evaluate(self.job(statement))["recommendation"], "NEEDS VERIFICATION")
+        for statement in ("Our customers must live in Florida to be eligible for the service.",
+                          "Members of our loyalty programme must reside in Tessmark Territory to redeem rewards."):
+            with self.subTest(statement):
+                self.assertEqual(evaluate(self.job(statement))["recommendation"], "APPLY")
+
+    def test_a_saved_validation_from_older_rules_cannot_carry_positive_geography_into_a_new_decision(self):
+        job = self.job("Applicants must be residents of Florida.")
+        stale = dict(make_job(location="Remote - Texas")["validation"])
+        self.assertEqual(stale["location"]["eligibility"], "verified_eligible")
+        for version in (None, "validation-1.7"):
+            with self.subTest(version=version):
+                saved = {key: value for key, value in stale.items() if key != "rules_version"}
+                if version:
+                    saved["rules_version"] = version
+                result = evaluate({**job, "validation": saved})
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+        current = make_job(location="Remote - Texas")
+        with mock.patch.object(job_validation, "screen", wraps=job_validation.screen) as screen:
+            evaluate(current)
+        screen.assert_not_called()
+        self.assertEqual(current["validation"]["rules_version"], job_validation.RULES_VERSION)
+
+    def test_a_current_version_validation_cannot_outlive_an_edit_to_the_posting(self):
+        for statement in self.STATEMENTS:
+            with self.subTest(statement):
+                job = make_job(location="Remote - Texas")
+                self.assertEqual(evaluate(job)["recommendation"], "APPLY")
+                job["description"] += "\n" + statement
+                self.assertEqual(job["validation"]["location"]["eligibility"], "verified_eligible")
+                self.assertEqual(evaluate(job)["recommendation"], "NEEDS VERIFICATION")
+        unchanged = make_job(location="Remote - Texas")
+        unchanged["fit"] = {"engine_version": "ignored"}
+        with mock.patch.object(job_validation, "screen", wraps=job_validation.screen) as screen:
+            evaluate(unchanged)
+        screen.assert_not_called()
+
+
+def codes_and_text(result):
+    return [str(item) for key in ("why", "blockers", "exclusions", "cautions") for item in (result.get(key) or [])]
 
 
 if __name__ == "__main__":

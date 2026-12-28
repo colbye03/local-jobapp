@@ -20,7 +20,8 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.0"
+ENGINE_VERSION = "fit-1.11"
+MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
 LABELS = candidate_profile.CATEGORY_LABELS
@@ -54,16 +55,18 @@ data lake: datalake ~ lakehouse, adls
 medallion: medallion architecture, bronze silver gold ~ lakehouse, delta lake
 unity catalog: ~ data governance, databricks
 fabric: microsoft fabric, onelake, fabric data agents ~ azure, power bi, lakehouse
-snowflake: snowpark ~ data warehouse, bigquery, redshift
-bigquery: google bigquery ~ data warehouse, snowflake
-redshift: amazon redshift ~ data warehouse, snowflake
+snowflake: snowpark ~ data warehouse
+bigquery: google bigquery ~ data warehouse
+redshift: amazon redshift ~ data warehouse
 synapse: azure synapse, synapse analytics ~ data warehouse, azure
 data warehouse: data warehousing, edw, enterprise data warehouse ~ sql, data modeling
 azure data factory: ADF, data factory ~ etl, data pipeline, azure
 aws glue: glue ~ etl, aws
 dbt: data build tool ~ sql, data modeling, etl
-airflow: apache airflow, workflow orchestration, orchestration ~ data pipeline
-kafka: apache kafka, event hubs, kinesis ~ streaming
+airflow: apache airflow ~ data pipeline
+kafka: apache kafka ~ streaming
+event hubs: azure event hubs ~ streaming
+kinesis: amazon kinesis, kinesis data streams ~ streaming
 streaming: real-time streaming, stream processing, structured streaming ~ kafka, spark
 adls: azure data lake storage, azure data lake, ADLS ~ data lake, azure
 sql: t-sql, tsql, sql server, postgresql, postgres, mysql ~ data warehouse
@@ -82,9 +85,14 @@ data governance: data stewardship, data catalog, metadata management, master dat
 data modeling: data modelling, dimensional modeling, star schema, kimball ~ data warehouse, sql
 data platform: modern data platform, data estate, analytics platform ~ lakehouse, data architecture
 data architecture: data architect, enterprise data architecture ~ data platform, data modeling
-kubernetes: k8s, aks, eks, gke ~ docker
+kubernetes: k8s ~ docker
+aks: azure kubernetes service
+eks: amazon eks, elastic kubernetes service
+gke: google kubernetes engine
 docker: containers, containerization, containerisation ~ kubernetes
-terraform: infrastructure as code, iac, bicep, arm templates, cloudformation ~ ci/cd
+terraform: infrastructure as code, iac ~ ci/cd
+bicep: arm templates, azure resource manager ~ ci/cd
+cloudformation: aws cloudformation ~ ci/cd
 ci/cd: continuous integration, continuous delivery, devops, github actions, azure devops ~ terraform
 networking: virtual networks, vnet, vpn, expressroute, private link, dns ~ security
 identity: entra, entra id, azure ad, active directory, IAM, SSO, oauth ~ security
@@ -98,7 +106,9 @@ vector search: vector database, embeddings, ai search, azure ai search, cognitiv
 llm: large language model, language model ~ generative ai, rag
 generative ai: genai, gen ai, openai, azure openai, copilot ~ llm, ai agents
 ai agents: agentic, agentic ai, multi-agent, autogen, langchain, semantic kernel ~ generative ai, llm
-azure ai foundry: ai foundry, azure ai studio, azure machine learning ~ generative ai, machine learning
+azure ai foundry: ai foundry, azure ai studio ~ generative ai, machine learning
+azure machine learning: azure ml ~ machine learning
+mlflow: ml flow ~ machine learning
 machine learning: ML, mlops, model training, data science ~ artificial intelligence
 artificial intelligence: AI ~ machine learning, generative ai
 apis: api, rest api, restful ~ integration
@@ -143,6 +153,57 @@ def _build_ontology():
 
 
 SKILL_KIND, RELATED, ALIASES, _CASE_SENSITIVE = _build_ontology()
+
+# --- Transferable skills ---------------------------------------------------------------------------------
+# A posting skill the corpus never mentions can still be partly supported by an adjacent skill it does evidence.
+# Edges are directional ("the posting asks for X; your corpus shows Y") and discounted below a related skill
+# (0.6), so transferable evidence can never read as a direct match. It is labelled "transferable via Y" and is
+# only ever listed as an assumption, never as verified. CLOSE edges are near substitutes or successors; ADJACENT
+# edges are comparable platforms from another vendor.
+CLOSE, ADJACENT = 0.5, 0.4
+
+
+def _build_transferable():
+    edges = {}
+
+    def add(wanted, have, strength):
+        if wanted not in SKILL_KIND or have not in SKILL_KIND or wanted == have:
+            raise ValueError(f"invalid transferable skill edge: {wanted} <- {have}")
+        if not 0 < strength < 0.6 or have in edges.get(wanted, {}):
+            raise ValueError(f"invalid transferable skill edge: {wanted} <- {have}")
+        edges.setdefault(wanted, {})[have] = strength
+
+    def peers(strength, *names):
+        for wanted in names:
+            for have in names:
+                if wanted != have and have not in edges.get(wanted, {}):
+                    add(wanted, have, strength)
+
+    peers(ADJACENT, "snowflake", "databricks", "bigquery", "redshift", "synapse")  # analytics platforms
+    add("fabric", "synapse", CLOSE)
+    add("synapse", "fabric", ADJACENT)
+    add("fabric", "azure data factory", CLOSE)  # Data Factory pipelines carry over to Fabric pipelines
+    add("azure data factory", "fabric", ADJACENT)
+    add("fabric", "aws glue", ADJACENT)
+    add("azure data factory", "aws glue", ADJACENT)
+    add("aws glue", "azure data factory", ADJACENT)
+    add("kafka", "event hubs", CLOSE)  # Event Hubs speaks the Kafka protocol
+    add("event hubs", "kafka", CLOSE)
+    peers(ADJACENT, "kafka", "event hubs", "kinesis")  # streaming ingestion services
+    peers(ADJACENT, "terraform", "bicep", "cloudformation")  # infrastructure as code
+    for service in ("aks", "eks", "gke"):  # managed Kubernetes is Kubernetes plus a cloud's specifics
+        add("kubernetes", service, CLOSE)
+        add(service, "kubernetes", CLOSE)
+    peers(ADJACENT, "aks", "eks", "gke")
+    add("mlflow", "azure machine learning", CLOSE)
+    add("azure machine learning", "mlflow", CLOSE)
+    add("mlflow", "databricks", ADJACENT)  # Databricks ships managed MLflow
+    add("azure machine learning", "azure ai foundry", CLOSE)
+    add("azure ai foundry", "azure machine learning", CLOSE)
+    return edges
+
+
+TRANSFERABLE = _build_transferable()
 
 
 def _alternation(words):
@@ -448,7 +509,6 @@ def _snippet(text, focus=None, limit=320):
 _HEADINGS = (
     ("ignore", re.compile(r"\b(?:benefits?|perks|compensation|salary|pay|about us|who we are|equal|eeo|culture|"
                           r"values|why join|accommodations?|privacy)\b", re.I)),
-    ("preferred", re.compile(r"\b(?:preferred|nice to have|bonus|desired|a plus)\b", re.I)),
     ("responsibility", re.compile(r"\b(?:responsibilit\w+|what you(?:'|’)?ll do|what you will do|the role|your "
                                   r"impact|duties|day[- ]to[- ]day|in this role|accountabilit\w+|you will)\b", re.I)),
     ("required", re.compile(r"\b(?:required|requirements?|qualifications?|must have|what you(?:'|’)?ll need|what "
@@ -466,14 +526,26 @@ SKILL_LINE_WEIGHT = {"required": 2.0, "preferred": 1.5, "responsibility": 1.0, "
 
 def _heading_kind(line):
     stripped = line.rstrip().rstrip(":").strip()
+    if job_validation.NON_QUALIFICATION_SECTION_HEADING.fullmatch(stripped):
+        return "ignore"
+    qualification = job_validation.qualification_heading_kind(stripped)
+    if qualification:
+        return qualification
     words = stripped.split()
     colon = line.rstrip().endswith(":")
     if (not 1 <= len(words) <= 7 or len(stripped) > 60 or stripped.endswith(".")
             or any(char.isdigit() for char in stripped)):
         return None
-    if not colon and not all(word[0].isupper() for word in words if word[0].isalpha()):
+    preferred = job_validation.PREFERRED_QUALIFICATION_HEADING.search(stripped)
+    if not colon and not preferred and not all(word[0].isupper() for word in words if word[0].isalpha()):
         return None
-    return next((kind for kind, pattern in _HEADINGS if pattern.search(stripped)), "general" if colon else None)
+    heading = next((kind for kind, pattern in _HEADINGS if pattern.search(stripped)),
+                   "general" if colon else None)
+    if heading == "ignore":
+        return heading
+    if preferred or job_validation.OPTIONAL_QUALIFICATION.search(stripped):
+        return "preferred"
+    return heading
 
 
 def extract_lines(description):
@@ -487,14 +559,33 @@ def extract_lines(description):
         if heading:
             section = heading
             continue
-        if section == "ignore" or _BOILERPLATE.search(line) or _PAY_LINE.search(line):
+        if (section == "ignore" or _BOILERPLATE.search(line) or _PAY_LINE.search(line)
+                or job_validation.QUALIFICATION_BOILERPLATE.search(line)):
             continue
         for piece in re.split(r"(?<=[.;!?])\s+(?=[A-Z])", line) if len(line) > 300 else [line]:
             piece = piece.strip()
-            if len(piece) >= 20 and piece not in seen and counts[section] < LINE_CAPS[section]:
-                seen.add(piece)
-                counts[section] += 1
-                lines.append({"text": piece, "kind": section})
+            split = re.match(r"^(.{12,}?)(?:,\s*(?=(?:(?:and|or)\s+)?(?:ideally|preferably)\b)|;\s*)(.{12,})$", piece, re.I)
+            parts = [piece]
+            tail = re.split(r"(?<=[.!?])\s+(?=[A-Z])", split.group(2)) if split else []
+            if (section == "required" and split
+                    and job_validation.qualification_is_required(piece, True)
+                    and job_validation.qualification_is_required(split.group(1), True)
+                    and job_validation.OPTIONAL_QUALIFICATION.search(tail[0])
+                    and not job_validation.qualification_is_required(tail[0])):
+                parts = [split.group(1).strip(), *[part.strip() for part in tail]]
+            for part in parts:
+                kind = section
+                if section in {"required", "preferred"}:
+                    kind = ("required" if job_validation.qualification_is_required(part, section == "required")
+                            else "preferred")
+                # Do not let a reclassified variable-leveling line displace an existing preferred item.
+                bucket = ("variable_preferred" if section == "preferred" and kind == "preferred"
+                          and job_validation.VARIABLE_EXPERIENCE_REQUIREMENT.search(part) else kind)
+                if (len(part) >= (12 if len(parts) > 1 else 20) and part not in seen
+                        and counts[bucket] < LINE_CAPS[kind]):
+                    seen.add(part)
+                    counts[bucket] += 1
+                    lines.append({"text": part, "kind": kind})
     return lines
 
 
@@ -635,18 +726,29 @@ class _Context:
         return min(positions, key=lambda p: (-len(self.index.passage_skills[p] & self.skill_names),
                                              0 if len(self.index.passages[p]) >= 60 else 1, p))
 
+    def transfer(self, name):
+        """(strength, skill) of the strongest adjacent skill the corpus evidences for `name`, or None."""
+        options = [(strength, have) for have, strength in TRANSFERABLE.get(name, {}).items()
+                   if have in self.index.skills]
+        return min(options, key=lambda item: (-item[0], item[1])) if options else None
+
     def support(self, name):
-        """(strength 0-1, "direct"|"related"|"declared"|"gap", passage position, skill the evidence is for)."""
+        """(strength 0-1, "direct"|"related"|"transferable"|"declared"|"gap", passage position, skill the evidence
+        is for)."""
         if name not in self._support:
             level = self.strengths.get(name)
             factor = LEVEL_FACTOR[level] if level else None
             related = [other for other in sorted(RELATED[name]) if other in self.index.skills]
+            moved = self.transfer(name)
+            declared = 0.5 * factor if factor is not None else 0.0
             if name in self.index.skills:
                 result = (1.0 if factor is None else factor, "direct", self.best_passage(self.index.skills[name]), name)
             elif related:
                 result = (0.6, "related", self.best_passage(self.index.skills[related[0]]), related[0])
+            elif moved and moved[0] > declared:
+                result = (moved[0], "transferable", self.best_passage(self.index.skills[moved[1]]), moved[1])
             elif factor is not None:
-                result = (0.5 * factor, "declared", None, None)
+                result = (declared, "declared", None, None)
             else:
                 result = (0.0, "gap", None, None)
             self._support[name] = result
@@ -684,6 +786,7 @@ def _score_technical(ctx):
     parts = [value for value in (skill_cov, line_cov) if value is not None]
     cat.score = 100 * sum(parts) / len(parts)
     counts = Counter(ctx.support(name)[1] for name, _ in tech)
+    transferable = []
     for name, _ in tech:
         strength, kind, position, via = ctx.support(name)
         if kind == "direct":
@@ -692,6 +795,11 @@ def _score_technical(ctx):
         elif kind == "related":
             text, source = ctx.passage(position, via)
             cat.assume(f"{name}: not stated directly; related experience with {via} may transfer", text, source)
+        elif kind == "transferable":
+            text, source = ctx.passage(position, via)
+            cat.assume(f"{name}: transferable via {via}, which is adjacent experience and not a direct match",
+                       text, source)
+            transferable.append({"skill": name, "via": via, "strength": strength})
         elif kind == "declared":
             cat.assume(f"{name}: declared in your profile but no corpus excerpt supports it")
         elif len(cat.gaps) < 4:
@@ -703,8 +811,10 @@ def _score_technical(ctx):
     for _, a, line in scored:
         if line["kind"] == "required" and a["support"] < 0.25 and len(cat.gaps) < 8:
             cat.gap("Requirement not matched in the corpus (not proof of absence)", _clip(line["text"], 160))
+    cat.data["transferable"] = transferable
     cat.detail = (f"{counts['direct']} of {len(tech)} key skills evidenced in your corpus, {counts['related']} "
-                  f"related, {counts['gap'] + counts['declared']} without a corpus excerpt"
+                  f"related, {counts['transferable']} transferable from adjacent skills, "
+                  f"{counts['gap'] + counts['declared']} without a corpus excerpt"
                   + (f"; requirement coverage {line_cov:.0%}" if line_cov is not None else "") + ".")
     return cat
 
@@ -867,6 +977,14 @@ def _score_compensation(ctx):
     if pay["status"] == "overlaps":
         ctx.caution("pay_overlaps", f"The posted band {band} crosses your {_money(minimum)} minimum; "
                                     "confirm what they can offer.")
+    if low < target:
+        ceiling = settings["below_target_recommendation"]
+        text = (f"The published band starts below your {_money(target)} base target; the maximum is not "
+                "guaranteed. Confirm the offerable base.")
+        if ceiling == "NEEDS VERIFICATION":
+            ctx.block("pay_below_target", text)
+        else:
+            ctx.caution("pay_below_target", text, caps=ceiling == "MAYBE")
     return cat
 
 
@@ -994,16 +1112,10 @@ _STRATEGIC = re.compile(r"\b(?:generative ai|genai|llms?|rag|agentic|ai agents?|
 
 
 def _score_growth(ctx):
+    """Growth signals come from the role and its themes only; the employer's identity never moves the score."""
     cat = _Cat()
     score = 50.0
     notes = []
-    company = ctx.company.casefold()
-    employer = next((name for name in ctx.profile["companies"]["preferred"]
-                     if re.search(r"\b" + re.escape(name.casefold()) + r"\b", company)), None)
-    if employer:
-        score += 30
-        cat.assume(f"{ctx.company} is on your preferred-employer list.", ctx.company, "job posting", "job")
-        notes.append("preferred employer")
     if title_level(ctx.title) in {"staff", "principal"}:
         score += 10
         cat.assume("Staff/principal scope offers growth.", ctx.title, "job title", "job")
@@ -1104,7 +1216,7 @@ def classify(total, thresholds, *, status="user_not_applied", exclusions=(), blo
     codes = _codes(blockers)
     if "description_too_short" in codes:
         return "NEEDS VERIFICATION", None
-    if total < thresholds["min_fit"]:
+    if total < thresholds.get("min_fit", MIN_RECOMMEND_FIT):
         return "SKIP", None
     provisional = ("MAYBE" if capped or technical < thresholds["apply_min_technical"]
                    or role < thresholds["apply_min_role"] else "APPLY")
@@ -1127,9 +1239,14 @@ def _employment_types(job, validation):
     return found
 
 
-def _validation(job):
+def _validation(job, profile):
     validation = job.get("validation")
-    validation = dict(validation) if isinstance(validation, dict) else dict(job_validation.screen(job))
+    fingerprint = candidate_profile.fingerprint(profile)
+    if (not isinstance(validation, dict) or validation.get("profile_fingerprint") != fingerprint
+            or validation.get("rules_version") != job_validation.RULES_VERSION
+            or validation.get("posting_digest") != job_validation.posting_digest(job)):
+        validation = job_validation.screen(job, job.get("user_review"), profile)
+    validation = dict(validation)
     for key in ("pay", "location", "requirements"):
         if not isinstance(validation.get(key), dict):
             validation[key] = {}
@@ -1150,6 +1267,8 @@ def _apply_gates(ctx, status, style, short):
         ctx.exclude("posting_closed", "The posting is closed.")
     elif v.get("posting") != "listed":
         ctx.block("posting_unverified", "The posting is not verified as currently open on an employer site.")
+    if isinstance(job.get("carried_forward"), dict):
+        ctx.block("posting_stale", "Posting was carried forward after a source failure; revalidate it on the employer site.")
     low, high = pay.get("low"), pay.get("high")
     ceiling = high if high is not None else low
     if pay.get("status") in {"meets", "overlaps", "below"} and ceiling is not None:
@@ -1182,6 +1301,8 @@ def _apply_gates(ctx, status, style, short):
         ctx.exclude("validation_exclusion", v.get("exclusion") or "The posting failed validation.")
     if status not in {"confirmed", "user_not_applied"}:
         ctx.block("history_unverified", _history_text(status))
+    for item in v["requirements"].get("clearance_prerequisites") or []:
+        ctx.block("clearance_unresolved", job_validation.clearance_blocker(item))
     flag = (job.get("user_review") or {}).get("flag") if isinstance(job.get("user_review"), dict) else None
     if flag:
         ctx.block("user_flagged", f"Your '{_clip(str(flag), 40)}' correction needs review.")
@@ -1294,7 +1415,7 @@ def evaluate(job, profile, corpus, application_status=None, other_jobs=(), *, se
     if index is None or not index.passages:
         return unavailable("No verified career corpus is available, so qualifications cannot be checked.",
                            status, profile)
-    ctx = _Context(job, profile, index, semantic, _validation(job))
+    ctx = _Context(job, profile, index, semantic, _validation(job, profile))
     reported_status = status
     thresholds = profile["thresholds"]
     style = role_style(ctx.title, ctx.description, profile)

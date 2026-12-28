@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -65,6 +66,49 @@ class CycleTests(unittest.TestCase):
         marks.record_run(source, "success", end, end, window_start=end - timedelta(days=7), window_end=end,
                          db=self.database)
         return end
+
+    def test_discovery_timeout_reports_only_the_last_safe_progress_marker(self):
+        stderr = (b"private posting details must not be copied\n"
+                  b"northstar-progress 1798466400 phase:scan\n"
+                  b"northstar-progress 1798466410 source:3/12:MicrosoftAdapter:start\n"
+                  b"northstar-progress 1798466411 source:3/12:MicrosoftAdapter:start private data\n"
+                  b"northstar-progress 1798466412 phase:privatesecret\n"
+                  b"northstar-progress 1798466413 source:3/12:PrivateSecret:start\n")
+        timeout = subprocess.TimeoutExpired(["job_product.py"], 2400, stderr=stderr)
+        with patch.object(job_cycle.subprocess, "run", side_effect=timeout):
+            result = job_cycle.stage("job_discovery", ["job_product.py", "--run"], 2400)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Last progress: 1798466410 source:3/12:MicrosoftAdapter:start.", result["detail"])
+        self.assertNotIn("private", result["detail"])
+        self.assertNotIn("checkpoint", result["detail"])
+
+    def test_discovery_timeout_without_a_marker_makes_no_resume_claim(self):
+        timeout = subprocess.TimeoutExpired(["job_product.py"], 2400, stderr=b"private diagnostics")
+        with patch.object(job_cycle.subprocess, "run", side_effect=timeout):
+            result = job_cycle.stage("job_discovery", ["job_product.py", "--run"], 2400)
+        self.assertIn("No phase progress was captured.", result["detail"])
+        self.assertNotIn("checkpoint", result["detail"])
+        self.assertNotIn("private diagnostics", result["detail"])
+
+    def test_discovery_timeout_handles_text_and_oversized_markers(self):
+        text = ("northstar-progress 1798466400 phase:validate\n"
+                "northstar-progress 1798466410 phase:" + "a" * 170 + "\n")
+        self.assertEqual(job_cycle.discovery_progress(text), "1798466400 phase:validate")
+        self.assertEqual(job_cycle.discovery_progress(None), "")
+
+    def test_real_discovery_child_timeout_preserves_only_its_progress_marker(self):
+        script = self.root / "job_product.py"
+        script.write_text(
+            "import sys, time\n"
+            "print('private diagnostic', file=sys.stderr, flush=True)\n"
+            "print('northstar-progress 1798466400 source:2/5:MicrosoftAdapter:start', file=sys.stderr, flush=True)\n"
+            "time.sleep(10)\n", encoding="utf-8")
+        with patch.object(job_cycle, "ROOT", self.root):
+            result = job_cycle.stage("job_discovery", ["job_product.py", "--run"], 2)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Last progress: 1798466400 source:2/5:MicrosoftAdapter:start.", result["detail"])
+        self.assertNotIn("private diagnostic", result["detail"])
+        self.assertNotIn("checkpoint", result["detail"])
 
     @unittest.skipIf(os.name == "nt", "The production lock uses Linux flock.")
     def test_defers_alerts_when_history_scan_is_active(self):

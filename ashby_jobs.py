@@ -65,5 +65,8 @@ class AshbyAdapter(source_adapters.SourceAdapter):
     def raw_workplace(self, raw):
         return WORKPLACE.get(str(raw.get("workplaceType") or "").lower(), "")
 
+    def raw_company(self, raw):
+        return BOARDS.get(self.board, "")
+
     def normalize(self, raw, context):
         return posting(raw, self.board, context.plain)

@@ -33,10 +33,8 @@ def refresh(service, limit=100):
         if SCAN_CHECKPOINT.exists():
             SCAN_CHECKPOINT.unlink()
     collected = applied_jobs.collect_candidates(service, index, COLLECT_CHECKPOINT, request_delay=0.25)
-    merged = {item["message_id"]: item for item in existing.get("candidates", [])}
-    for item in collected["candidates"]:
-        merged[item["message_id"]] = item
-    existing["candidates"] = list(merged.values())
+    existing["candidates"] = applied_jobs.merge_candidates(existing.get("candidates", []),
+                                                            collected["candidates"])
     existing["messages_with_skipped_parts"] = sum(
         bool(item.get("incomplete_body")) for item in existing["candidates"]
     )

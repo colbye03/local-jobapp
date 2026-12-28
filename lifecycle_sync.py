@@ -2,10 +2,12 @@
 and the résumé engine. Only the user can record an application; nothing here applies to a job."""
 
 from pathlib import Path
+from contextlib import closing
 import hashlib
 import sqlite3
 import sys
 
+import applied_jobs
 import application_lifecycle as lifecycle
 import northstar_db
 
@@ -39,7 +41,7 @@ def confirmed_entries(ledger, reviews):
     """(ledger entries, review-confirmed keys), both of which the user has explicitly confirmed."""
     entries = [item for item in (ledger or {}).get("confirmed", []) if isinstance(item, dict)]
     review_keys = [key for key, review in (reviews or {}).items()
-                   if isinstance(review, dict) and review.get("application") == "confirmed"]
+                   if applied_jobs.review_confirms_application(review)]
     return entries, review_keys
 
 
@@ -118,3 +120,25 @@ def record_applied(job_key, *, reason, occurred_at=None, db=None, confirmed_keys
 def database_path(database):
     """The lifecycle database that sits beside a search database."""
     return Path(database).with_name(northstar_db.DATABASE.name)
+
+
+def applied_keys(database):
+    """Read positive application events without creating or migrating the lifecycle database."""
+    path = Path(database)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return set()
+    states = sorted(lifecycle.APPLIED_STATES)
+    placeholders = ",".join("?" for _ in states)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        has_events = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_events'").fetchone()
+        if not has_events:
+            migrated = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE component=?", (lifecycle.COMPONENT,)).fetchone()
+            if not migrated:
+                return set()
+            raise sqlite3.DatabaseError("Lifecycle migration exists but lifecycle events are missing.")
+        return {row[0] for row in connection.execute(
+            f"SELECT DISTINCT job_key FROM lifecycle_events WHERE to_status IN ({placeholders})", states)}

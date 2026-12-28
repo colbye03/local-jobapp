@@ -19,14 +19,17 @@ from xml.etree import ElementTree
 
 import applied_jobs
 import candidate_profile
+import discovery_metrics
 import gmail_reader
 import job_alerts
 import job_fit
+import job_results
 import job_search_agent
 import job_validation
 import lifecycle_sync
 import local_inference
 import model_review
+import platform_sources
 import source_watermarks
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +38,8 @@ LATEST = ROOT / "latest-search.json"
 LOCK = ROOT / "search.lock"
 REVIEWS = ROOT / "job-reviews.json"
 MAX_MODEL_REVIEWS_PER_CYCLE = 5
+DUPLICATE_EXAMPLES = 20
+DISCOVERY_MARKDOWN_ROWS = 30
 
 
 def now():
@@ -136,6 +141,55 @@ def markdown_url(value):
         return ""
 
 
+def discovery_lines(metrics):
+    totals = metrics["totals"]
+    lines = ["", "## Discovery", "",
+             f"{totals['retrieved']} posting(s) retrieved from {len(metrics['sources'])} source(s): "
+             f"{totals['rejected']} rejected with a recorded reason, {totals['duplicate']} duplicate(s), "
+             f"{totals['evaluated']} evaluated, {totals['previously_applied']} previously applied, "
+             f"{totals['qualified']} qualified, {totals['recommended']} recommended (fit {metrics['min_fit']} or higher).",
+             ""]
+    reasons = {}
+    for row in metrics["sources"].values():
+        for reason, count in (row.get("rejected_reasons") or {}).items():
+            reasons[reason] = reasons.get(reason, 0) + count
+    if reasons:
+        lines.append("Rejections: " + "; ".join(
+            f"{markdown_text(reason)} {count}" for reason, count in sorted(reasons.items(), key=lambda i: -i[1])) + ".")
+        lines.append("")
+    ranked = sorted(metrics["sources"].items(), key=lambda item: (-item[1]["retrieved"], item[0]))
+    for name, row in ranked[:DISCOVERY_MARKDOWN_ROWS]:
+        lines.append(f"- {markdown_text(name)} ({markdown_text(row.get('access_label') or 'Not reported')}): "
+                     f"{row['retrieved']} retrieved, {row['evaluated']} evaluated, {row['qualified']} qualified, "
+                     f"{row['recommended']} recommended")
+    if len(ranked) > DISCOVERY_MARKDOWN_ROWS:
+        lines.append(f"- {len(ranked) - DISCOVERY_MARKDOWN_ROWS} more source(s) are in the dashboard.")
+    flagged = [row for row in metrics["imbalance"]["rows"] if row["flag"]]
+    if flagged:
+        lines.extend(["", "Employers whose share of recommendations differs from their share of retrieved postings:"])
+        for row in flagged[:DISCOVERY_MARKDOWN_ROWS]:
+            lines.append(f"- {markdown_text(row['employer'])}: {row['retrieved_share']}% of retrieved, "
+                         f"{row['recommended_share']}% of recommended ({markdown_text(row['flag'])})")
+    return lines
+
+
+def platform_lines(rows):
+    lines = ["", "## LinkedIn, Indeed, Google and Meta coverage", ""]
+    if not rows:
+        lines.append("Platform access has not been assessed in this saved run.")
+        return lines
+    for row in rows:
+        direct = row.get("direct") or {}
+        lines.append(f"- {markdown_text(row.get('name'))}: {markdown_text(row.get('label'))}; "
+                     f"{row.get('alerts_seen', 0)} alert email(s), {row.get('jobs_seen', 0)} role(s) in this report.")
+        detail = (direct.get("detail") or row.get("direct_reason") or "").strip()
+        lines.append(f"  - Direct access: {markdown_text(direct.get('access', 'unavailable'))}"
+                     + (f" — {markdown_text(detail)}" if detail else ""))
+        for issue in row.get("issues") or []:
+            lines.append(f"  - {markdown_text(issue)}")
+    return lines
+
+
 def write_markdown(path, report):
     counts = report["counts"]
     lines = [
@@ -171,6 +225,23 @@ def write_markdown(path, report):
     for family, info in report.get("job_family_coverage", {}).items():
         lines.append(f"- {markdown_text(family)}: {info['matches']} discovered lead(s). "
                      "This is not proof of comprehensive source coverage.")
+    discovery = (report.get("discovery") or {}).get("metrics")
+    if discovery:
+        lines.extend(discovery_lines(discovery))
+    employer_discovery = (report.get("discovery") or {}).get("employer_discovery") or {}
+    if employer_discovery:
+        lines.extend(["", "## Employer registry discovery", ""])
+        if employer_discovery.get("error"):
+            lines.append(f"- Additional employer discovery failed: {markdown_text(employer_discovery['error'])}.")
+        elif employer_discovery.get("available"):
+            lines.append(f"- {employer_discovery.get('probed', 0)}/{employer_discovery.get('budget', 0)} "
+                         f"bounded board probes; {len(employer_discovery.get('found') or [])} new board(s) found "
+                         "and saved as unverified.")
+            if employer_discovery.get("aborted"):
+                lines.append(f"- {markdown_text(employer_discovery['aborted'])}")
+        else:
+            lines.append("- Additional employer discovery is unavailable.")
+    lines.extend(platform_lines(report.get("platform_sources", [])))
     lines.extend(["", "## Screening leads", ""])
     for job in report["jobs"]:
         lines.extend([
@@ -260,15 +331,26 @@ def score_fit(job, context):
     job["fit"], job["recommendation"] = fit, fit["recommendation"]
 
 
+def ledger_with_lifecycle(ledger, database):
+    """Include lifecycle positives in this screening snapshot without rewriting either store."""
+    keys = lifecycle_sync.applied_keys(lifecycle_sync.database_path(database))
+    missing = keys - applied_jobs.recorded_keys(ledger)
+    return {**ledger, "confirmed": [*ledger.get("confirmed", []),
+                                     *({"job_key": key} for key in sorted(missing))]}
+
+
 def apply_screening(job, candidate_data, ledger, review, checked_at, context=None):
+    context = context or fit_context()
     application = job_search_agent.application_status(
         job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
         ledger.get("role_evidence", []),
     )
-    if review.get("application") in {"confirmed", "user_not_applied"}:
+    if applied_jobs.review_confirms_application(review):
+        application = "confirmed"
+    elif application == "unknown" and review.get("application") == "user_not_applied":
         application = review["application"]
     job["application_status"] = application
-    job["validation"] = job_validation.screen(job, review)
+    job["validation"] = job_validation.screen(job, review, context[0])
     pay = job["validation"]["pay"]
     pay_range = f"${pay['low']:,}–${pay['high']:,} annual base. " if "low" in pay else ""
     job["salary_status"] = pay_range + pay["detail"]
@@ -277,14 +359,14 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
     job["screened_at"] = checked_at
     if review:
         job["user_review"] = {key: review[key] for key in ("flag", "note", "updated_at") if key in review}
-    score_fit(job, context or fit_context())
+    score_fit(job, context)
 
 
 def fit_sort_key(job):
     """Lane first (never reordered), then higher fit, then the existing arrangement/pay ordering."""
-    lane, *rest = job_validation.priority(job)
+    priority = job_validation.priority(job)
     total = (job.get("fit") or {}).get("total")
-    return lane, -(total if isinstance(total, int) else -1), *rest
+    return priority[0], -(total if isinstance(total, int) else -1), *priority[1:-2]
 
 
 def update_screening_summary(report, context=None):
@@ -303,10 +385,80 @@ def update_screening_summary(report, context=None):
            for lane in ("shortlist", "needs_review", "excluded")},
         "fit": job_fit.summarize(jobs),
     })
+    discovery = report.get("discovery")
+    if isinstance(discovery, dict):
+        discovery["metrics"] = discovery_metrics.compute(jobs, report.get("source_coverage"),
+                                                         discovery.get("duplicates"))
+
+
+def discovery_block(details, coverage):
+    """The additive ``report["discovery"]`` block from what ``scan`` reported about the run."""
+    details = details or {}
+    records = [record for record in details.get("duplicates") or [] if isinstance(record, dict)]
+    names = [name for name, item in coverage.items() if item.get("kind") != "family"]
+    return {
+        "plan": details.get("plan") or {},
+        "registry": details.get("registry") or {},
+        "validation": details.get("validation") or {},
+        "duplicates": {**discovery_metrics.duplicate_summary(records, names),
+                       "examples": records[:DUPLICATE_EXAMPLES]},
+        "employer_discovery": details.get("employer_discovery") or {},
+    }
+
+
+def add_alert_coverage(coverage, source, store, cycle_data):
+    """Represent alert email coverage as indirect, and surface the latest scan failure explicitly."""
+    entry = job_alerts.coverage_entry(store, name=source)
+    stages = (cycle_data or {}).get("stages", [])
+    latest = next((stage for stage in reversed(stages) if stage.get("name") == "gmail_alerts"), None)
+    if latest and latest.get("status") in {"failed", "deferred"}:
+        has_saved_scan = bool((store or {}).get("last_scan"))
+        entry["status"] = "partial" if has_saved_scan else (
+            "failed" if latest.get("status") == "failed" else "deferred")
+        entry["access"] = "partial" if has_saved_scan else (
+            "failed" if latest.get("status") == "failed" else "unavailable")
+        entry.setdefault("issues", []).append(
+            f"Latest alert scan {latest['status']}: {latest.get('detail', 'No details')}")
+    elif not (store or {}).get("last_scan"):
+        entry["status"] = "not connected"
+        entry["access"] = "unavailable"
+    coverage[source] = entry
+
+
+def record_registry_health(coverage):
+    """Update board health only after the run's report files have been durably written."""
+    registry = job_search_agent.optional_module("employer_registry")
+    if registry is None or not callable(getattr(registry, "record_health", None)):
+        return
+    try:
+        changed = registry.record_health(coverage)
+    except Exception as exc:
+        print(f"Employer registry health update failed ({type(exc).__name__}).", file=sys.stderr)
+        return
+    if changed:
+        print(f"Employer registry health changed for {len(changed)} board(s).", file=sys.stderr)
+
+
+def add_platform_coverage(report, coverage, alert_data, alert_stores, marks):
+    """Attach the explicit platform-access assessment to the saved report."""
+    report["platform_sources"] = platform_sources.report(
+        coverage=coverage,
+        alert_stores=[{**(alert_data or {}), "_source_name": job_alerts.SOURCE}]
+        + [store for store in alert_stores if store.get("_source_name") != job_alerts.SOURCE],
+        jobs=report.get("jobs", []),
+        duplicates=(report.get("discovery") or {}).get("duplicates", {}).get("examples", []),
+        watermarks=platform_sources.alert_watermarks(db=marks),
+    )
+
+
+def scan_windows(started, database):
+    """Each known source's own recovery window, so one source's outage never changes another's search window."""
+    names = list(source_watermarks.snapshot(started, db=database))
+    return source_watermarks.recovery_windows(names, started, db=database)
 
 
 def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, known_keys, alert_data=None,
-                   cycle_data=None, reviews=None):
+                   cycle_data=None, reviews=None, discovery=None):
     candidates = candidate_data.get("candidates", [])
     confirmed = applied_jobs.recorded_keys(ledger)
     role_evidence = ledger.get("role_evidence", [])
@@ -361,6 +513,9 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
             "Remote eligibility, posting activity, compensation, travel, interview expectations and qualifications require review.",
             "The Gmail queries and application evidence are incomplete; an unmatched posting may still have been applied to.",
             "Remotive listings are delayed by 24 hours and must retain attribution and their Remotive link.",
+            "Discovery is candidate-driven: a retrieved posting is dropped before qualification only for a recorded "
+            "reason, and a source that could not be read in full is reported as partial, failed or unavailable, never as searched.",
+            "Employers that are neither configured sources nor in the employer registry are not searched.",
         ],
         "application_history": {
             "candidate_messages": len(candidates),
@@ -379,11 +534,14 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
         },
         "jobs": results,
     }
+    if discovery is not None:
+        report["discovery"] = discovery_block(discovery, coverage)
     update_screening_summary(report, context)
     return report
 
 
 def save_report_update(report, latest, database):
+    job_results.observe_report(report, lifecycle_sync.database_path(database))
     with closing(open_database(database)) as connection, connection:
         run_id = report.get("run_id")
         if run_id is not None:
@@ -416,7 +574,7 @@ def rescreen_saved(latest=LATEST, database=DATABASE, lock=LOCK):
         with latest.open(encoding="utf-8") as stream:
             report = json.load(stream)
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
-        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        ledger = ledger_with_lifecycle(applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
         reviews = applied_jobs.read_json(REVIEWS, {})
         checked_at = now()
         context = fit_context()
@@ -424,6 +582,10 @@ def rescreen_saved(latest=LATEST, database=DATABASE, lock=LOCK):
             apply_screening(job, candidate_data, ledger, reviews.get(job["job_key"], {}), checked_at, context)
         report["rescreened_at"] = checked_at
         update_screening_summary(report, context)
+        if isinstance(report.get("discovery"), dict) and report["discovery"].get("metrics"):
+            source_watermarks.guarded(
+                discovery_metrics.record, report["discovery"]["metrics"], report["started_at"],
+                report["completed_at"], db=Path(database).with_name(source_watermarks.DATABASE.name))
         save_report_update(report, latest, database)
         return report
 
@@ -464,9 +626,17 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             "Four recent Remotive requests; deferred to respect the published usage guidance."
             if remotive_attempts >= 4 else ""
         )
-        jobs, coverage = job_search_agent.scan(remotive_deferred)
-        # Record every source's outcome first so failures are kept even when the whole run is rejected below.
-        source_watermarks.guarded(source_watermarks.record_coverage, coverage, started, now(), db=marks)
+        details = {}
+        windows = source_watermarks.guarded(scan_windows, started, marks, default={})
+        job_search_agent.progress("phase:scan")
+        jobs, coverage = job_search_agent.scan(remotive_deferred, details=details, windows=windows)
+        # Persist incomplete outcomes immediately; successful windows wait until the results and report are durable.
+        unsuccessful_coverage = {
+            name: item for name, item in coverage.items() if item.get("status") != "searched"
+        }
+        source_watermarks.guarded(
+            source_watermarks.record_coverage, unsuccessful_coverage, started, now(),
+            windows={name: (plan["start"], plan["end"]) for name, plan in windows.items()}, db=marks)
         if not any(item.get("status") == "searched" or item.get("matches", 0) > 0
                    for item in coverage.values()):
             raise RuntimeError("No job source completed successfully; previous report preserved.")
@@ -476,48 +646,31 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             key=lambda item: applied_jobs.job_key(item["url"]) or item["url"])
         jobs = jobs + carried
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
-        ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
+        ledger = ledger_with_lifecycle(applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
         alert_data = applied_jobs.read_json(job_alerts.STORE, {"messages": {}})
         cycle_data = applied_jobs.read_json(ROOT / "cycle-status.json", {"stages": []})
         reviews = applied_jobs.read_json(REVIEWS, {})
-        alert_scan = alert_data.get("last_scan")
-        if alert_scan:
-            incomplete_bodies = sum(message.get("incomplete_body", False)
-                                    for message in alert_data.get("messages", {}).values())
-            coverage["Gmail: LinkedIn and Indeed alert emails"] = {
-                "status": "partial" if alert_scan["truncated_queries"] or incomplete_bodies else "searched",
-                "matches": sum(len(message.get("links", [])) for message in alert_data.get("messages", {}).values()),
-                "lookback": alert_scan["lookback"],
-                "last_scan": alert_scan["at"],
-                "issues": ([f"Incomplete alert queries: {', '.join(alert_scan['truncated_queries'])}"]
-                           if alert_scan["truncated_queries"] else [])
-                          + ([f"{incomplete_bodies} email bodies had skipped parts."] if incomplete_bodies else []),
-            }
-        for stage in cycle_data.get("stages", []):
-            if stage.get("name") == "gmail_alerts" and stage.get("status") in {"failed", "deferred"}:
-                status = coverage.setdefault("Gmail: LinkedIn and Indeed alert emails",
-                                             {"matches": 0, "issues": []})
-                status["status"] = "partial" if alert_scan else "failed"
-                status.setdefault("issues", []).append(
-                    f"Latest alert scan {stage['status']}: {stage.get('detail', 'No details')}"
-                )
+        add_alert_coverage(coverage, job_alerts.SOURCE, alert_data, cycle_data)
+        alert_stores = platform_sources.load_alert_stores()
+        employer_alert_data = next(
+            (store for store in alert_stores if store.get("_source_name") == job_alerts.EMPLOYER_SOURCE), None)
+        add_alert_coverage(coverage, job_alerts.EMPLOYER_SOURCE,
+                           employer_alert_data or {"messages": {}}, cycle_data)
+        job_search_agent.progress("phase:screening")
         with closing(open_database(database)) as connection, connection:
             known = {row[0] for row in connection.execute("SELECT job_key FROM jobs")}
             report = prepare_report(jobs, coverage, candidate_data, ledger, started, now(), known, alert_data,
-                                    cycle_data, reviews)
+                                    cycle_data, reviews, discovery=details)
             report["run_scope"] = "Employer-only refresh; saved Gmail evidence reused." if employers_only else "Scheduled workflow"
             report["carried_forward"] = {}
             for item in carried:
                 name = item["carried_forward"]["source"]
                 report["carried_forward"][name] = report["carried_forward"].get(name, 0) + 1
-            report["source_watermarks"] = source_watermarks.guarded(
-                source_watermarks.snapshot, report["completed_at"], db=marks, default={})
-            report["operations"] = source_watermarks.guarded(
-                source_watermarks.operations_summary, report["completed_at"], db=marks, default={"unavailable": True})
             queue, reused = review_queue(connection, report["jobs"])
             review_jobs = queue[:MAX_MODEL_REVIEWS_PER_CYCLE]
             failures = []
             completed = 0
+            job_search_agent.progress("phase:model_review")
             for _, job, fingerprint in review_jobs:
                 try:
                     quotes = model_review.review(job, ROOT)
@@ -551,6 +704,7 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
                     "ON CONFLICT(job_key) DO UPDATE SET last_seen=excluded.last_seen",
                     (job["job_key"], started, report["completed_at"]),
                 )
+            job_results.observe_report(report, lifecycle_sync.database_path(database))
             cursor = connection.execute(
                 "INSERT INTO runs(started_at, completed_at, status, report) VALUES(?, ?, ?, ?)",
                 (started, report["completed_at"], report["status"],
@@ -559,8 +713,27 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
             report["run_id"] = cursor.lastrowid
             connection.execute("UPDATE runs SET report=? WHERE id=?",
                                (json.dumps(report, ensure_ascii=False), cursor.lastrowid))
+        job_search_agent.progress("phase:save")
         gmail_reader.write_private_json(latest, report)
         write_markdown(latest.with_suffix(".md"), report)
+        successful_coverage = {
+            name: item for name, item in coverage.items() if item.get("status") == "searched"
+        }
+        successful_finished = now()
+        source_watermarks.guarded(
+            source_watermarks.record_coverage, successful_coverage, started, successful_finished,
+            windows={name: (plan["start"], plan["end"]) for name, plan in windows.items()}, db=marks)
+        watermark_at = now()
+        report["source_watermarks"] = source_watermarks.guarded(
+            source_watermarks.snapshot, watermark_at, db=marks, default={})
+        report["operations"] = source_watermarks.guarded(
+            source_watermarks.operations_summary, watermark_at, db=marks, default={"unavailable": True})
+        add_platform_coverage(report, coverage, alert_data, alert_stores, marks)
+        source_watermarks.guarded(discovery_metrics.record, report["discovery"]["metrics"], started,
+                                  report["completed_at"], db=marks)
+        save_report_update(report, latest, database)
+        job_search_agent.progress("phase:finalize")
+        record_registry_health(coverage)
         sync_lifecycle(report, ledger, reviews, database)
         try:
             local_inference.sweep_stale_prompt_files(ROOT)

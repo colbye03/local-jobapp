@@ -145,7 +145,7 @@ details>summary:hover{color:var(--accent)}
 .job-group>p,.alert-group>p{padding:16px;color:var(--muted)}
 .alert-group>.card{margin:12px 16px}
 .job-row{border-top:1px solid var(--line);background:var(--surface)}
-.job-row>summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) minmax(148px,29%) 20px;gap:16px;
+.job-row>summary{list-style:none;display:grid;grid-template-columns:22px minmax(0,1fr) minmax(148px,29%) 20px;gap:16px;
   align-items:center;padding:16px 17px;color:var(--ink);font-weight:500}
 .job-row>summary:hover,.job-row[open]>summary{background:var(--surface-2)}
 .job-row>summary::after{content:"›";justify-self:end;color:var(--subtle);font-size:1.6rem;font-weight:350;line-height:1}
@@ -166,6 +166,14 @@ details>summary:hover{color:var(--accent)}
 .evidence-grid small{font-size:.78rem}
 .description{white-space:pre-wrap;max-height:420px;overflow:auto;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:14px;font-size:.86rem;color:var(--muted)}
 input,textarea,select{width:100%;min-width:0;background:var(--page);color:var(--ink);border:1px solid var(--line-strong);border-radius:7px;padding:9px 10px}
+input[type="checkbox"]{width:17px;height:17px;accent-color:var(--accent);padding:0;flex:none}
+.result-selection{display:inline-flex;align-items:center;gap:8px;margin:0;cursor:pointer}
+.result-controls{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);padding:14px 16px;margin:12px 0}
+.result-controls>label{margin-top:0;margin-bottom:12px}
+.result-controls .toolbar{justify-content:flex-start;margin-bottom:10px}
+.result-controls select{max-width:240px;display:block;margin-top:6px}
+.result-state{font-weight:650;padding-top:12px}
+.result-actions{margin-top:10px!important}
 input::placeholder,textarea::placeholder{color:var(--subtle)}
 textarea{min-height:90px;resize:vertical}
 label{display:block;font-size:.83rem;font-weight:650;margin:12px 0 6px;color:var(--muted)}
@@ -207,11 +215,110 @@ input[type="file"]::file-selector-button{font:inherit;background:var(--surface-3
   .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.metric{padding:13px 11px}.hero{margin-bottom:23px}.hero-heading{margin-bottom:16px}.scope{white-space:normal}
   .topbar-context{width:100%}.button,button:not(.nav button),.toolbar>a{font-size:.78rem;padding:7px 9px}
   .chat-layout,.filters{grid-template-columns:1fr}.filters{gap:9px;padding:12px}
-  .job-row>summary{grid-template-columns:minmax(0,1fr) 18px;gap:6px 10px;padding:13px}
-  .row-pay{grid-row:2}.job-row>summary::after{grid-column:2;grid-row:1/3}
+  .job-row>summary{grid-template-columns:22px minmax(0,1fr) 18px;gap:6px 10px;padding:13px}
+  .row-pay{grid-column:2;grid-row:2}.job-row>summary::after{grid-column:3;grid-row:1/3}
+  .job-row>summary>.result-selection{grid-column:1;grid-row:1/3}
   .job-evidence{padding-inline:12px}.panel,.card,.agent,.resume-compare,.notice,.chat-message{padding:13px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
+"""
+
+RESULT_SCRIPT = """
+const resultRows = [...document.querySelectorAll('.job-row')];
+const resultControls = document.getElementById('result-controls');
+const selectAllResults = document.getElementById('select-all-results');
+const resultStatus = document.getElementById('result-action-status');
+const undoResults = document.getElementById('undo-results');
+let resultBusy = false, undoToken = '';
+try { undoToken = sessionStorage.getItem('northstar-result-undo') || ''; } catch {}
+undoResults.hidden = !undoToken;
+const visibleResults = () => resultRows.filter(row => !row.hidden);
+function updateResultSelection() {
+  const visible = visibleResults(), selected = visible.filter(row => row.querySelector('.select-result').checked);
+  document.getElementById('result-selection-count').textContent = selected.length + ' selected';
+  selectAllResults.checked = visible.length > 0 && selected.length === visible.length;
+  selectAllResults.indeterminate = selected.length > 0 && selected.length < visible.length;
+  selectAllResults.disabled = resultBusy || !visible.length;
+  for (const button of document.querySelectorAll('.bulk-result-action')) {
+    const target = {dismiss:'dismissed', archive:'archived', restore:'active'}[button.dataset.action];
+    button.disabled = resultBusy || !selected.length || selected.some(row => row.dataset.visibility === target);
+  }
+  document.getElementById('clear-results').disabled = resultBusy || !visible.length
+    || visible.some(row => row.dataset.visibility !== 'active');
+  undoResults.disabled = resultBusy;
+  for (const row of resultRows) {
+    row.querySelector('.select-result').disabled = resultBusy;
+    for (const button of row.querySelectorAll('.result-action')) {
+      const target = {dismiss:'dismissed', archive:'archived', restore:'active'}[button.dataset.action];
+      button.hidden = row.dataset.visibility === target || (target === 'active' && row.dataset.visibility === 'active');
+      button.disabled = resultBusy;
+    }
+  }
+}
+async function manageResults(action, chosen) {
+  if (resultBusy) return;
+  if (action !== 'undo' && !chosen.length) return;
+  if (chosen.length > 500) {
+    resultStatus.textContent = 'Select at most 500 results at a time.'; return;
+  }
+  const needsConfirmation = chosen.length > 1 || action === 'clear';
+  if (needsConfirmation && !window.confirm(action === 'clear'
+      ? 'Clear ' + chosen.length + ' visible active result(s)? Records are not deleted. You can undo or restore from Cleared results.'
+      : action + ' ' + chosen.length + ' selected result(s)? Application and discovery history will be preserved. You can undo this action.')) {
+    resultStatus.textContent = 'Not changed.'; return;
+  }
+  resultBusy = true; updateResultSelection();
+  resultStatus.textContent = 'Saving result visibility...'; resultStatus.className = '';
+  try {
+    const payload = action === 'undo' ? {action, undo_token:undoToken} : {
+      action, keys:chosen.map(row => row.dataset.resultKey), confirmed:needsConfirmation,
+      reason:action === 'dismiss' ? document.getElementById('dismissal-reason').value : ''
+    };
+    const data = await postJSON('/api/results', payload);
+    for (const state of data.results) {
+      const row = resultRows.find(item => item.dataset.resultKey === state.result_key);
+      if (!row) continue;
+      row.dataset.visibility = state.visibility;
+      row.querySelector('.result-state').textContent = state.visibility
+        + (state.reason ? ' · Dismissal reason: ' + state.reason : '');
+      row.querySelector('.result-reconsidered').textContent = state.reconsidered;
+      row.querySelector('.select-result').checked = false;
+    }
+    undoToken = data.undo_token || '';
+    try {
+      if (undoToken) sessionStorage.setItem('northstar-result-undo', undoToken);
+      else sessionStorage.removeItem('northstar-result-undo');
+    } catch {}
+    undoResults.hidden = !undoToken;
+    resultStatus.textContent = data.message; resultStatus.className = 'success';
+    filterJobs();
+  } catch (error) {
+    resultStatus.textContent = error.message; resultStatus.className = 'error';
+  } finally {
+    resultBusy = false; updateResultSelection();
+  }
+}
+for (const row of resultRows) {
+  row.querySelector('.result-selection').addEventListener('click', event => event.stopPropagation());
+  row.querySelector('.select-result').addEventListener('change', updateResultSelection);
+  for (const button of row.querySelectorAll('.result-action')) {
+    button.addEventListener('click', () => manageResults(button.dataset.action, [row]));
+  }
+}
+for (const button of document.querySelectorAll('.bulk-result-action')) {
+  button.addEventListener('click', () => manageResults(button.dataset.action,
+    visibleResults().filter(row => row.querySelector('.select-result').checked)));
+}
+selectAllResults.addEventListener('change', () => {
+  for (const row of visibleResults()) row.querySelector('.select-result').checked = selectAllResults.checked;
+  updateResultSelection();
+});
+resultView.addEventListener('change', filterJobs);
+document.addEventListener('result-filtered', updateResultSelection);
+document.getElementById('clear-results').addEventListener('click', () => manageResults('clear', visibleResults()));
+undoResults.addEventListener('click', () => manageResults('undo', []));
+resultControls.hidden = false;
+filterJobs();
 """
 
 # Navigation only changes the active view and theme. Existing forms and event
@@ -220,6 +327,7 @@ NAVIGATION_SCRIPT = """
 const viewNames = {
   jobs: 'Search desk', overview: 'Search desk', watchlist: 'Watchlist', pipeline: 'Application pipeline',
   chat: 'Chat & corrections', 'resume-lab': 'Résumé studio', profile: 'Candidate profile',
+  'application-agent': 'Application review',
   analytics: 'Career analytics',
   'market-ats': 'Market & ATS', agents: 'Agent operations', coverage: 'Search coverage'
 };

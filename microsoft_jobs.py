@@ -70,11 +70,29 @@ class MicrosoftAdapter(source_adapters.SourceAdapter):
     name = "Microsoft careers"
     min_interval = 4.0
     backoff_base = 20.0
+    needs_detail = True
 
-    def __init__(self, queries=QUERIES, max_pages=MAX_PAGES):
-        self.queries, self.max_pages = queries, max_pages
+    def __init__(self, queries=None, max_pages=MAX_PAGES):
+        """``queries`` fixes the searches; by default the built-in ones are extended from the candidate's plan."""
+        self.queries, self.max_pages = tuple(queries) if queries else None, max_pages
         self.seen = set()
         self.detail_failures = 0
+
+    def search_queries(self, context):
+        if self.queries:
+            return self.queries
+        merged = list(QUERIES)
+        plan = getattr(context, "plan", None)
+        if plan is not None:
+            known = {term.casefold() for term in merged}
+            budget = max(len(QUERIES), plan.budget_for(self.name))
+            for term in plan.query_terms(plan.budget + len(QUERIES)):
+                if len(merged) >= budget:
+                    break
+                if term.casefold() not in known:
+                    merged.append(term)
+                    known.add(term.casefold())
+        return tuple(merged)
 
     def pages(self, context, stats):
         self.seen = set()
@@ -82,7 +100,7 @@ class MicrosoftAdapter(source_adapters.SourceAdapter):
         horizon = datetime.now(timezone.utc).timestamp() - RECENCY_HORIZON_DAYS * 86400
         stats.complete = True
         failed_queries = 0
-        for query in self.queries:
+        for query in self.search_queries(context):
             for number in range(self.max_pages):
                 params = urlencode({"domain": "microsoft.com", "query": query, "location": "United States",
                                     "start": number * PAGE_SIZE, "sort_by": "timestamp"})
@@ -123,6 +141,9 @@ class MicrosoftAdapter(source_adapters.SourceAdapter):
 
     def raw_workplace(self, raw):
         return workplace_type(raw.get("workLocationOption"))
+
+    def raw_company(self, raw):
+        return "Microsoft"
 
     def normalize(self, raw, context):
         if self.detail_failures >= MAX_DETAIL_FAILURES:

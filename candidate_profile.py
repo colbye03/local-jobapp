@@ -38,6 +38,7 @@ CATEGORY_LABELS = {
     "growth": "Career growth & strategic value",
 }
 DEFAULT_WEIGHTS = dict(zip(CATEGORIES, (30, 25, 15, 10, 10, 5, 5)))
+DEFAULT_MIN_FIT = 70   # the recommendation threshold out of 100; a saved profile may override it (thresholds.min_fit)
 STRENGTH_LEVELS = ("hands_on", "poc", "customer_architecture", "conceptual")
 ARRANGEMENTS = ("remote", "hybrid", "onsite", "unspecified")
 EMPLOYMENT_TYPES = ("full-time", "contract-to-hire", "contract", "part-time", "temporary")
@@ -92,7 +93,7 @@ FIELDS = (
         keys=FAMILIES, value_kind="enum", choices=TRACKS),
     _field("companies.preferred", "list", [
         "Amazon Web Services", "AWS", "Google", "Google Cloud", "Meta", "Apple", "Databricks", "Snowflake",
-    ], "Preferred employers", "Employers that add career-growth value (case-insensitive name match).",
+    ], "Preferred employers", "Kept for reference only. Employer names never change discovery, ranking or the fit score.",
         item_kind="text", max_items=50, max_length=60),
     _field("compensation.minimum_base", "int", 170_000, "Minimum base salary (USD)",
            "Confirmed base ceilings below this are a hard exclusion.", min=0, max=2_000_000),
@@ -100,6 +101,10 @@ FIELDS = (
            "The base you would leave your current position for.", min=0, max=2_000_000),
     _field("compensation.priority_base", "int", 200_000, "Highest-priority base salary (USD)",
            "Bands at or above this earn the top compensation score.", min=0, max=2_000_000),
+    _field("compensation.below_target_recommendation", "enum", "MAYBE", "Recommendation below target",
+           "An annual base band that does not start at your target is capped at MAYBE unless you explicitly "
+           "authorize APPLY here. Unknown compensation is controlled separately.",
+           choices=RECOMMENDATION_CEILINGS),
     _field("compensation.band_anchor", "enum", "mid", "Salary-band anchor",
            "Which point of a published band is compared with your thresholds.",
            choices=("low", "mid", "high")),
@@ -157,7 +162,7 @@ FIELDS = (
     _field("weights", "map", DEFAULT_WEIGHTS, "Category weights (%)",
            "Relative importance of each scoring category; they must total 100 (see normalize_weights).",
            keys=CATEGORIES, value_kind="number", min=0, max=100),
-    _field("thresholds.min_fit", "int", 70, "Minimum fit for APPLY/MAYBE",
+    _field("thresholds.min_fit", "int", DEFAULT_MIN_FIT, "Minimum fit for APPLY/MAYBE",
            "Scores below this are SKIP (specification §11).", min=0, max=100),
     _field("thresholds.priority_fit", "int", 85, "Priority fit", "APPLY recommendations at or above this are "
            "marked priority.", min=0, max=100),

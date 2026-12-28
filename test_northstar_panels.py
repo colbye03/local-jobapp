@@ -14,11 +14,14 @@ import application_lifecycle as lifecycle
 import candidate_profile
 import career_analytics
 import dashboard_auth
+import discovery_metrics
 import feedback_loop
+import job_fit
 import job_dashboard
 import job_product
 import lifecycle_sync
 import northstar_panels
+from test_job_fit import CORPUS
 from test_job_product import job
 
 HEALTH = {"server": "ready", "model": {"file": "qwen-3b.gguf", "size": 2_000_000_000, "sha256": "ab" * 32,
@@ -76,6 +79,27 @@ class PanelTests(unittest.TestCase):
         self.assertNotIn("Verified from your résumé evidence", page)
         self.assertIn("Verified from your résumé evidence", northstar_panels.fit_breakdown(job))
 
+    def test_keyed_fit_panel_shows_computed_clearance_blocker_without_heavy_breakdown(self):
+        posting = sample_job(
+            2,
+            description=("Eligible to obtain an active Public Trust, Secret or Top Secret clearance is required.\n"
+                         "Required Qualifications\nExperience designing Azure data platforms is required."),
+            validation={"lane": "needs_review", "requirements": {
+                "required": ["Experience designing Azure data platforms is required."],
+                "clearance_prerequisites": [{"kind": "eligibility", "text":
+                    "Eligible to obtain an active Public Trust, Secret or Top Secret clearance is required."}],
+            }},
+            application_status="user_not_applied",
+        )
+        posting["fit"] = job_fit.evaluate(posting, candidate_profile.defaults(), CORPUS)
+        self.assertIn("clearance_unresolved", [item["code"] for item in posting["fit"]["blockers"]])
+        page = northstar_panels.render_fit(posting)
+        self.assertIn("posting states a clearance prerequisite", page)
+        self.assertIn("not necessarily holding one", page)
+        self.assertIn("confirm you meet it before applying", page)
+        self.assertNotIn("a plus", page)
+        self.assertNotIn("Verified from your résumé evidence", page)
+
     def test_unavailable_fit_says_so_instead_of_inventing_a_score(self):
         page = northstar_panels.render_fit({"fit": {"available": False, "recommendation": "NEEDS VERIFICATION",
                                                     "why": ["Fit could not be scored."]}})
@@ -114,6 +138,49 @@ class PanelTests(unittest.TestCase):
         self.assertIn("Application volume is not a quality signal", page)
         self.assertIn("Acme", page)
 
+    def discovery(self):
+        job = sample_job(1, validation={"lane": "shortlist"}, application_status="unknown",
+                         fit={"total": 82, "recommendation": "APPLY", "thresholds": {"min_fit": 70}})
+        coverage = {"Greenhouse: <acme>": {"status": "searched", "retrieved": 9, "matches": 1, "evaluated": 3,
+                                           "capped": 2, "rejected": {"non-target title": 5, "location not eligible": 1}},
+                    "Remotive": {"status": "searched", "retrieved": 2, "matches": 0},
+                    "Workday: northwind": {"status": "unavailable", "error": "no public API"}}
+        job["source"] = "Greenhouse: <acme>"
+        return discovery_metrics.compute([job], coverage, [])
+
+    def test_discovery_panel_shows_each_dimension_access_state_and_reasons_escaped(self):
+        metrics = self.discovery()
+        page = northstar_panels.render_discovery(
+            metrics, {"started_at": "x", "totals": {"retrieved": 8}},
+            [{"started_at": "2026-12-23T14:00:00+00:00", "totals": metrics["totals"]}])
+        for text in ("By source", "By employer", "By job family", "Employer balance", "Recent runs",
+                     "SEARCHED DIRECTLY", "UNAVAILABLE", "non-target title 5", "location not eligible 1",
+                     "2 not read in full", "fit score of 70 or higher", "+3 vs previous run", "Greenhouse: &lt;acme&gt;"):
+            self.assertIn(text, page)
+        self.assertNotIn("<acme>", page)
+        self.assertIn("is not a recommendation", page)
+
+    def test_discovery_panel_degrades_without_metrics_and_with_partial_data(self):
+        for missing in (None, {}, {"totals": None}, "text"):
+            page = northstar_panels.render_discovery(missing)
+            self.assertIn("not available in this saved run", page)
+            self.assertIn('id="discovery-panel"', page)
+        page = northstar_panels.render_discovery(None, None, [{"started_at": "bad", "totals": {}}])
+        self.assertIn("Recent runs", page)
+        sparse = northstar_panels.render_discovery({"totals": {"retrieved": 1}, "min_fit": 70})
+        self.assertIn("By source", sparse)
+        self.assertIn("Not enough data yet.", sparse)
+
+    def test_employer_discovery_panel_reports_probe_budget_and_unverified_boards(self):
+        panel = northstar_panels.render_employer_discovery({
+            "available": True, "probed": 7, "budget": 20, "found": ["greenhouse:example"],
+        })
+        self.assertIn("7/20 bounded board probes", panel)
+        self.assertIn("1 new board(s) found, saved as unverified", panel)
+        self.assertNotIn("greenhouse:example", panel)
+        failed = northstar_panels.render_employer_discovery({"available": True, "error": "RuntimeError"})
+        self.assertIn("Discovery failed (RuntimeError)", failed)
+
 
 class LifecycleSyncTests(unittest.TestCase):
     def setUp(self):
@@ -138,12 +205,15 @@ class LifecycleSyncTests(unittest.TestCase):
 
     def test_confirmed_applications_import_as_applied_and_are_never_advanced_or_re_applied(self):
         ledger = {"confirmed": [{"job_key": "greenhouse:acme:1", "title": "Role", "company": "Acme"}]}
-        reviews = {"greenhouse:acme:2": {"application": "confirmed"}, "greenhouse:acme:3": {"application": "user_not_applied"}}
-        report = {"jobs": [sample_job(n, fit={"total": 90, "recommendation": "APPLY"}) for n in (1, 2, 3)]}
+        reviews = {"greenhouse:acme:2": {"application": "confirmed"},
+                   "greenhouse:acme:3": {"application": "user_not_applied"},
+                   "greenhouse:acme:4": {"application": "user_not_applied", "history": [{"action": "applied"}]}}
+        report = {"jobs": [sample_job(n, fit={"total": 90, "recommendation": "APPLY"}) for n in (1, 2, 3, 4)]}
         result = lifecycle_sync.sync_report(report, ledger, reviews, db=self.db)
-        self.assertEqual(result["imported"], 2)
-        self.assertEqual([self.status(f"greenhouse:acme:{n}") for n in (1, 2, 3)], ["Applied", "Applied", "Shortlisted"])
-        for key in ("greenhouse:acme:1", "greenhouse:acme:2"):
+        self.assertEqual(result["imported"], 3)
+        self.assertEqual([self.status(f"greenhouse:acme:{n}") for n in (1, 2, 3, 4)],
+                         ["Applied", "Applied", "Shortlisted", "Applied"])
+        for key in ("greenhouse:acme:1", "greenhouse:acme:2", "greenhouse:acme:4"):
             self.assertFalse(lifecycle.can_apply(self.db, key)[0])
             with self.assertRaises(lifecycle.TransitionNotAllowed):
                 lifecycle_sync.record_applied(key, reason="again", db=self.db)

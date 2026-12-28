@@ -9,6 +9,7 @@ Prompts are never stored in the database; only their SHA-256 fingerprints and ti
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -18,9 +19,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import urllib.error
-import urllib.request
 
 import northstar_db
 
@@ -70,6 +70,17 @@ class InferenceTimeout(InferenceError):
 
 class ServerUnavailable(InferenceError):
     pass
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise InferenceTimeout("The local inference request deadline expired.")
+    return remaining
+
+
+def _database_timeout(deadline):
+    return 30 if deadline is None else max(0, deadline - time.monotonic())
 
 
 def _now():
@@ -126,7 +137,7 @@ def _marker_fresh(marker=None):
 
 
 @contextmanager
-def priority_gate(priority, marker=None):
+def priority_gate(priority, marker=None, *, deadline=None):
     """Interactive requests announce themselves; background work yields briefly while one is pending."""
     marker = Path(marker or INTERACTIVE_MARKER)
     waited = 0.0
@@ -146,7 +157,12 @@ def priority_gate(priority, marker=None):
         return
     started = time.monotonic()
     while _marker_fresh(marker) and time.monotonic() - started < BACKGROUND_YIELD_SECONDS:
-        time.sleep(0.25)
+        delay = min(0.25, BACKGROUND_YIELD_SECONDS - (time.monotonic() - started))
+        if deadline is not None:
+            delay = min(delay, _remaining(deadline))
+        time.sleep(max(0, delay))
+    if deadline is not None:
+        _remaining(deadline)
     yield time.monotonic() - started
 
 
@@ -170,9 +186,6 @@ def sweep_stale_prompt_files(directory, max_age=STALE_PROMPT_SECONDS):
 
 # ---------------------------------------------------------------- server client
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
 def _auth_headers():
     try:
         key = KEY_FILE.read_text(encoding="utf-8").strip()
@@ -182,39 +195,71 @@ def _auth_headers():
 
 
 def _http(path, body=None, timeout=5):
-    request = urllib.request.Request(
-        f"http://{HOST}:{PORT}{path}", data=None if body is None else json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", **_auth_headers()})
+    deadline = time.monotonic() + timeout
+    connection = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
+    expired = threading.Event()
+    watchdog = None
+    connected = False
     try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        connection.connect()
+        connected = True
+        transport = connection.sock
+
+        def expire():
+            expired.set()
+            try:
+                transport.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            transport.close()
+
+        # Socket read timeouts alone are renewed by trickling headers or response bytes.
+        timer = threading.Timer(_remaining(deadline), expire)
+        timer.daemon = True
+        timer.start()
+        watchdog = timer
+        connection.request("GET" if body is None else "POST", path,
+                           body=None if body is None else json.dumps(body).encode("utf-8"),
+                           headers={"Content-Type": "application/json", **_auth_headers()})
+        with connection.getresponse() as response:
+            raw = response.read()
+            _remaining(deadline)
+            return response.status, raw
     except (socket.timeout, TimeoutError) as exc:
+        if not connected:
+            raise ServerUnavailable("The local model server is not accepting connections.") from exc
         raise InferenceTimeout("The local model server did not answer in time.") from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+    except (OSError, http.client.HTTPException) as exc:
+        if expired.is_set() or time.monotonic() >= deadline:
             raise InferenceTimeout("The local model server did not answer in time.") from exc
         raise ServerUnavailable("The local model server is not running.") from exc
-    except OSError as exc:
-        raise ServerUnavailable("The local model server is not running.") from exc
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+            watchdog.join()
+        connection.close()
 
 
-def server_state():
+def server_state(timeout=1.5, *, raise_timeouts=False):
     """'ready', 'loading' or 'down'."""
     try:
-        status, _ = _http("/health", timeout=1.5)
+        status, _ = _http("/health", timeout=timeout)
+    except InferenceTimeout:
+        if raise_timeouts:
+            raise
+        return "down"
     except InferenceError:
         return "down"
     return "ready" if status == 200 else "loading" if status == 503 else "down"
 
 
-def _wait_until_ready():
-    deadline = time.monotonic() + LOAD_WAIT_SECONDS
-    state = server_state()
-    while state == "loading" and time.monotonic() < deadline:
-        time.sleep(1)
-        state = server_state()
+def _wait_until_ready(deadline):
+    load_deadline = time.monotonic() + LOAD_WAIT_SECONDS
+    state = server_state(min(1.5, _remaining(deadline)), raise_timeouts=True)
+    while state == "loading" and time.monotonic() < load_deadline:
+        time.sleep(min(1, _remaining(deadline), max(0, load_deadline - time.monotonic())))
+        state = server_state(min(1.5, _remaining(deadline)), raise_timeouts=True)
+    _remaining(deadline)
     return state
 
 
@@ -290,10 +335,10 @@ def _subprocess_complete(prompt, schema, params, timeout, prompt_directory):
 # ---------------------------------------------------------------- metrics and cache
 
 def _record(database, task, profile, priority, backend, status, started, total_ms, wait_ms, prompt_sha, error="",
-            detail=None):
+            detail=None, deadline=None):
     detail = detail or {}
     try:
-        with closing(northstar_db.connect(database)) as connection:
+        with closing(northstar_db.connect(database, timeout=_database_timeout(deadline))) as connection:
             northstar_db.migrate(connection, "inference", MIGRATIONS)
             connection.execute(
                 "INSERT INTO inference_calls(started_at, task, profile, priority, backend, model, status, error, "
@@ -308,25 +353,26 @@ def _record(database, task, profile, priority, backend, status, started, total_m
 
 
 def _fingerprint(prompt, schema, profile, params):
-    material = json.dumps([_model_label(), profile, params, schema, prompt], sort_keys=True, ensure_ascii=True)
+    material = json.dumps([model_identity(), profile, params, schema, prompt], sort_keys=True, ensure_ascii=True)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
-def _cache_get(database, key):
+def _cache_get(database, key, deadline=None):
     try:
-        with closing(northstar_db.connect(database)) as connection:
+        with closing(northstar_db.connect(database, timeout=_database_timeout(deadline))) as connection:
             northstar_db.migrate(connection, "inference", MIGRATIONS)
             cutoff = (_now() - timedelta(days=CACHE_DAYS)).isoformat()
             row = connection.execute("SELECT response FROM inference_cache WHERE key=? AND created_at>=?",
                                      (key, cutoff)).fetchone()
             return row["response"] if row else None
-    except Exception:
+    except Exception as exc:
+        print(f"Inference cache unavailable: {type(exc).__name__}", file=sys.stderr)
         return None
 
 
-def _cache_put(database, key, text):
+def _cache_put(database, key, text, deadline=None):
     try:
-        with closing(northstar_db.connect(database)) as connection:
+        with closing(northstar_db.connect(database, timeout=_database_timeout(deadline))) as connection:
             northstar_db.migrate(connection, "inference", MIGRATIONS)
             connection.execute("INSERT OR REPLACE INTO inference_cache(key, created_at, model, response) "
                                "VALUES(?,?,?,?)", (key, _now().isoformat(), _model_label(), text))
@@ -341,48 +387,55 @@ def _cache_put(database, key, text):
 
 def complete(prompt, schema=None, *, task, profile="review", priority="background", timeout=None,
              cache=False, prompt_directory=None, database=None):
-    """Run one completion. Returns {'text', 'backend', 'metrics'}. Raises InferenceTimeout / InferenceError."""
+    """Run one completion with a shared queue, readiness and inference deadline."""
+    begin = time.monotonic()
+    started = _now()
     settings = profiles()
     if profile not in settings:
         raise ValueError("Unknown inference profile.")
     params = settings[profile]
-    timeout = timeout or params["timeout"]
+    timeout = params["timeout"] if timeout is None else timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Inference timeout must be a positive finite number.")
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    started = _now()
-    begin = time.monotonic()
-    key = _fingerprint(prompt, schema, profile, params) if cache else None
-    if key and (cached := _cache_get(database, key)) is not None:
-        _record(database, task, profile, priority, "cache", "cached", started, (time.monotonic() - begin) * 1000, 0,
-                prompt_sha)
-        return {"text": cached, "backend": "cache", "metrics": {"cached": True}}
+    deadline = begin + timeout
     backend, detail, wait_ms = "server", {}, 0
-    with priority_gate(priority) as waited:
-        wait_ms = waited * 1000
-        try:
-            state = _wait_until_ready()
+    try:
+        key = _fingerprint(prompt, schema, profile, params) if cache else None
+        if key and (cached := _cache_get(database, key, deadline)) is not None:
+            backend = "cache"
+            _remaining(deadline)
+            _record(database, task, profile, priority, backend, "cached", started, (time.monotonic() - begin) * 1000, 0,
+                    prompt_sha, deadline=deadline)
+            return {"text": cached, "backend": backend, "metrics": {"cached": True}}
+        with priority_gate(priority, deadline=deadline) as waited:
+            wait_ms = waited * 1000
+            state = _wait_until_ready(deadline)
             if state == "ready":
-                text, detail = _server_complete(prompt, schema, params, timeout)
+                text, detail = _server_complete(prompt, schema, params, _remaining(deadline))
             elif state == "loading":
                 raise InferenceError("The local model is still loading.")
             else:
                 backend = "subprocess"
-                text, detail = _subprocess_complete(prompt, schema, params, timeout, prompt_directory)
+                text, detail = _subprocess_complete(prompt, schema, params, _remaining(deadline), prompt_directory)
+            _remaining(deadline)
             if not text:
                 raise InferenceError("The local model returned an empty response.")
-        except InferenceTimeout as exc:
-            _record(database, task, profile, priority, backend, "timeout", started, (time.monotonic() - begin) * 1000,
-                    wait_ms, prompt_sha, str(exc))
-            raise
-        except Exception as exc:
-            _record(database, task, profile, priority, backend, "error", started, (time.monotonic() - begin) * 1000,
-                    wait_ms, prompt_sha, f"{type(exc).__name__}: {exc}")
-            raise
+    except InferenceTimeout as exc:
+        _record(database, task, profile, priority, backend, "timeout", started, (time.monotonic() - begin) * 1000,
+                wait_ms, prompt_sha, str(exc), deadline=deadline)
+        raise
+    except Exception as exc:
+        _record(database, task, profile, priority, backend, "error", started, (time.monotonic() - begin) * 1000,
+                wait_ms, prompt_sha, f"{type(exc).__name__}: {exc}", deadline=deadline)
+        raise
     total_ms = (time.monotonic() - begin) * 1000
     if not detail.get("tokens_per_second") and detail.get("completion_tokens") and total_ms:
         detail["tokens_per_second"] = detail["completion_tokens"] / (total_ms / 1000)
-    _record(database, task, profile, priority, backend, "ok", started, total_ms, wait_ms, prompt_sha, detail=detail)
+    _record(database, task, profile, priority, backend, "ok", started, total_ms, wait_ms, prompt_sha,
+            detail=detail, deadline=deadline)
     if key:
-        _cache_put(database, key, text)
+        _cache_put(database, key, text, deadline)
     return {"text": text, "backend": backend,
             "metrics": {**detail, "total_ms": round(total_ms), "wait_ms": round(wait_ms)}}
 

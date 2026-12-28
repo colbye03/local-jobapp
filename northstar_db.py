@@ -15,20 +15,24 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def connect(path=None):
+def connect(path=None, *, timeout=30):
     """Open the private Northstar database with foreign keys and write-ahead logging enabled."""
     path = Path(path or DATABASE)
     os.umask(0o077)
-    connection = sqlite3.connect(path, timeout=30)
+    connection = sqlite3.connect(path, timeout=timeout)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS schema_migrations("
-        "component TEXT NOT NULL, version INTEGER NOT NULL, applied_at TEXT NOT NULL, "
-        "PRIMARY KEY(component, version))"
-    )
-    connection.commit()
+    try:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations("
+            "component TEXT NOT NULL, version INTEGER NOT NULL, applied_at TEXT NOT NULL, "
+            "PRIMARY KEY(component, version))"
+        )
+        connection.commit()
+    except Exception:
+        connection.close()
+        raise
     try:
         os.chmod(path, 0o600)
     except OSError:

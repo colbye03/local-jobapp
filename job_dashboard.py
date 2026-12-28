@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -25,22 +26,31 @@ import zipfile
 from zoneinfo import ZoneInfo
 
 import applied_jobs
+import application_agent
+import application_agent_ui
 import application_lifecycle as lifecycle
 import ats_preflight
 import candidate_profile
 import career_analytics
 import chat_agent
 import dashboard_auth
+import discovery_metrics
 import feedback_loop
 import gmail_reader
+import history_review
 import job_product
+import job_results
 import job_recheck
 import lifecycle_sync
 import local_inference
 import market_intel
+import mobile_ui
 import northstar_db
 import northstar_panels
 import northstar_ui
+import platform_panels
+import private_access
+import pwa
 import report_email
 import resume_brief
 import resume_engine
@@ -59,6 +69,8 @@ WATCHLIST = ROOT / "watchlist.json"
 MAX_RESUME_UPLOAD = 10 * 1024 * 1024
 MAX_PROFILE_POST = 64 * 1024
 MAX_LIFECYCLE_POST = 8 * 1024
+LINGER_SECONDS = 3.0
+LINGER_BYTES = MAX_RESUME_UPLOAD + 64 * 1024
 USER_DETAIL_FIELDS = ("notes", "recruiter_name", "recruiter_email", "recruiter_notes", "outcome")
 LOCAL_ZONE = ZoneInfo("America/Chicago")
 EMAIL_REVIEW_SECONDS = 600
@@ -337,6 +349,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             '<p>No résumé comparisons are available for this posting.</p>'
         )
     cards = {lane: [] for lane in ("shortlist", "needs_review", "excluded")}
+    latest_jobs = [job for job in report["jobs"] if job.get("result_in_latest") is not False]
+    evidence_counts = {lane: sum(job.get("validation", {}).get("lane") == lane for job in latest_jobs)
+                       for lane in cards}
     job_options = []
     current_jobs = {job.get("job_key") for job in report["jobs"]}
     preferred = sum(job.get("validation", {}).get("lane") == "shortlist"
@@ -353,6 +368,8 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         )
     for job in report["jobs"]:
         key = job.get("job_key", "")
+        result_key = job.get("result_key", key)
+        visibility = job.get("result_visibility", "active")
         validation = job.get("validation", {})
         lane = validation.get("lane", "needs_review")
         arrangement = validation.get("location", {}).get("arrangement", "unknown")
@@ -389,12 +406,25 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         model_error = (f'<p>Local-model draft unavailable: {esc(job["model_draft_error"])}</p>'
                        if job.get("model_draft_error") else "")
         cards[lane].append(
-            f'<details class="job-row" data-lane="{esc(lane)}" data-arrangement="{esc(arrangement)}" '
+            f'<details class="job-row" data-result-key="{esc(result_key)}" data-visibility="{esc(visibility)}" '
+            f'data-applied="{"true" if job.get("result_applied", job.get("application_status") == "confirmed") else "false"}" '
+            f'{"hidden " if visibility != "active" else ""}data-lane="{esc(lane)}" data-arrangement="{esc(arrangement)}" '
             f'data-search="{esc(" ".join([job["title"], job["company"], job["location"], key, *job.get("recognized_keywords", [])]))}">'
-            f'<summary><span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
+            f'<summary><label class="result-selection"><input type="checkbox" class="select-result" '
+            f'aria-label="Select {esc(job["title"])} at {esc(job["company"])}"></label>'
+            f'<span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
             f'<span class="row-pay"><strong>{esc(pay_label)}{" base" if "low" in pay else ""}</strong><small>{esc(label)}'
             f'{" · New" if job.get("new_since_previous_run") else ""}</small>{northstar_panels.fit_badge(job)}</span></summary>'
             '<div class="job-evidence">'
+            f'<p class="result-state">{esc(visibility.capitalize())}'
+            f'{(" · Dismissal reason: " + esc(job.get("dismissal_reason"))) if job.get("dismissal_reason") else ""}</p>'
+            f'<p class="result-reconsidered muted">{esc(job.get("result_reconsidered"))}</p>'
+            + ('<p class="muted">Not seen in the latest search; current employer posting status is unknown.</p>'
+               if job.get("result_in_latest") is False else '') +
+            f'<div class="toolbar result-actions">'
+            f'<button type="button" class="button result-action" data-action="dismiss">Dismiss</button>'
+            f'<button type="button" class="button result-action" data-action="archive">Archive result</button>'
+            f'<button type="button" class="button result-action" data-action="restore">Restore / reconsider</button></div>'
             f'<p class="muted">{esc(job["location"])} · {esc(job["source"])} · {esc(key)}</p>'
             f'{northstar_panels.render_fit(job)}{render_screening(job)}'
             f'<div class="toolbar">{link}'
@@ -444,15 +474,16 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
                 f"{fit_counts.get('already_applied', 0)} already applied." if fit_counts else "")
     report_link = '<a href="/report">Download readable search report</a>'
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light"><title>Northstar — Search desk</title>
-<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}</style></head><body><div class="shell">
+<html lang="en"><head><meta charset="utf-8">{pwa.VIEWPORT}
+<meta name="color-scheme" content="dark light">{pwa.HEAD_TAGS}<title>Northstar — Search desk</title>
+<style>{northstar_ui.DASHBOARD_STYLE}{northstar_panels.STYLE}{application_agent_ui.STYLE}{history_review.STYLE}{mobile_ui.STYLE}</style></head><body><div class="shell">
 <aside class="sidebar" aria-label="Northstar workspace">
 <a class="brand" href="#jobs"><span class="brand-mark" aria-hidden="true"></span><span class="brand-text">Northstar<small>Career workspace</small></span></a>
 <nav class="nav" aria-label="Workspace">
 <div class="nav-label">Workspace</div>
 <a href="#jobs"><span class="nav-icon" aria-hidden="true">⌂</span>Search desk</a>
 <a href="#pipeline"><span class="nav-icon" aria-hidden="true">▦</span>Pipeline</a>
+<a href="#application-agent"><span class="nav-icon" aria-hidden="true">▤</span>Application review</a>
 <a href="#watchlist"><span class="nav-icon" aria-hidden="true">◇</span>Watchlist<span class="nav-count">{len(watchlist)}</span></a>
 <a href="#chat"><span class="nav-icon" aria-hidden="true">⌁</span>Chat &amp; corrections</a>
 <a href="#resume-lab"><span class="nav-icon" aria-hidden="true">▤</span>Résumé studio</a>
@@ -486,9 +517,9 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <div class="metric alerts"><span class="metric-label">Unverified alerts</span><strong>{len(report.get("job_alerts", []))}</strong><small>Email leads to verify</small></div>
 </div>
 <div class="screening-distribution" aria-label="Employer posting evidence distribution">
-<div class="distribution-label"><strong>{len(report["jobs"])} employer postings</strong><span>{counts.get("new_since_previous_run", 0)} new in latest run</span></div>
-<div class="distribution-track" role="img" aria-label="{len(cards['shortlist'])} shortlisted, {len(cards['needs_review'])} need verification, {len(cards['excluded'])} screened out">
-{''.join(f'<span class="distribution-segment {lane}" style="flex:{len(cards[lane])}"></span>' for lane in ("shortlist","needs_review","excluded") if cards[lane])}
+<div class="distribution-label"><strong>{len(latest_jobs)} employer postings</strong><span>{counts.get("new_since_previous_run", 0)} new in latest run</span></div>
+<div class="distribution-track" role="img" aria-label="{evidence_counts['shortlist']} shortlisted, {evidence_counts['needs_review']} need verification, {evidence_counts['excluded']} screened out">
+{''.join(f'<span class="distribution-segment {lane}" style="flex:{evidence_counts[lane]}"></span>' for lane in ("shortlist","needs_review","excluded") if evidence_counts[lane])}
 </div></div>
 <p class="evidence-note">Shortlisted is not a recommendation or fit score. Application history and qualifications still need review. Open a posting for its explainable fit score and the checks still open. {esc(fit_line)}</p></section>
 <section id="jobs" class="section"><div class="toolbar"><h2>Employer postings</h2>{report_link}</div>
@@ -496,7 +527,20 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <label>Find a role, employer or skill<input id="job-query" type="search" placeholder="Title, company, location, skill or requisition"></label>
 <label>Work arrangement<select id="job-arrangement"><option value="">Any arrangement</option><option value="remote">Texas-eligible remote</option><option value="hybrid">DFW hybrid</option><option value="onsite">DFW onsite</option><option value="unknown">Unknown or unspecified</option></select></label>
 <label>Review status<select id="job-lane"><option value="">All statuses</option><option value="shortlist">Shortlisted</option><option value="needs_review">Needs verification</option><option value="excluded">Screened out</option></select></label></div>
+<div id="result-controls" class="result-controls" hidden>
+<label>Result view<select id="job-visibility"><option value="active">Active</option><option value="dismissed">Dismissed</option><option value="archived">Archived</option><option value="applied">Applied</option><option value="cleared">Cleared results</option></select></label>
+<label>Optional dismissal reason<input id="dismissal-reason" type="text" maxlength="{job_results.MAX_REASON}" placeholder="Local note for future calibration"></label>
+<div class="toolbar">
+<label class="result-selection"><input id="select-all-results" type="checkbox">Select visible results</label>
+<span id="result-selection-count" role="status">0 selected</span>
+<button type="button" class="button bulk-result-action" data-action="dismiss">Dismiss selected</button>
+<button type="button" class="button bulk-result-action" data-action="archive">Archive selected</button>
+<button type="button" class="button bulk-result-action" data-action="restore">Restore selected</button>
+<button type="button" class="button quiet" id="clear-results">Clear Results</button></div>
+<p class="muted">Visibility only: no historical records are deleted. Clear Results hides the visible active results; restore them from Cleared results. Evidence totals describe the latest search, before visibility filters. Reasons do not change scoring policy.</p>
+<p><span id="result-action-status" role="status"></span> <button type="button" class="button" id="undo-results" hidden>Undo last action</button></p></div>
 <p id="job-filter-result" role="status"></p>
+{history_review.section(latest_jobs, safe_url, local_time(report["completed_at"]))}
 <details class="job-group shortlist" open><summary>Employer shortlist ({len(cards['shortlist'])})</summary>
 {''.join(cards['shortlist']) or '<p>No posting currently clears the evidence screen.</p>'}</details>
 <details class="job-group needs-review"><summary>Needs verification ({len(cards['needs_review'])})</summary>{''.join(cards['needs_review'])}</details>
@@ -505,6 +549,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <p class="muted">From Gmail, not direct LinkedIn or Indeed job-board results.</p>
 {''.join(alert_cards) or '<p>No extracted job-alert links are available.</p>'}</details></section>
 {extras.get("pipeline") or northstar_panels.render_pipeline([], {})}
+{application_agent_ui.section()}
 <section id="watchlist" class="section"><h2>Watchlist</h2>
 <p class="lead">Saved postings stay here even if a later search doesn't find them.</p>
 <p id="watch-result" role="status"></p>{f'<ul>{''.join(saved_rows)}</ul>' if saved_rows else '<p>No saved postings yet.</p>'}</section>
@@ -516,7 +561,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <div class="card"><strong>Local model queue:</strong> {esc(model.get("completed", 0))} reviewed · {esc(model.get("reused", 0))} reused · {esc(model.get("remaining", 0))} still queued.
  Quotes are checked against source text; they are not resume scoring.</div></section>
 <section id="coverage" class="section"><h2>Search coverage</h2><div class="panel"><h3>Job families in retrieved postings</h3><ul>{families or "<li>Not available in this saved run.</li>"}</ul>
-<details><summary>Source health and known limits</summary><ul>{sources}</ul><ul>{warnings}</ul></details></div></section>
+<details><summary>Source health and known limits</summary><ul>{sources}</ul><ul>{warnings}</ul></details></div>{extras.get("discovery") or northstar_panels.render_discovery(None)}{extras.get("platforms") or platform_panels.render_platforms(report.get("platform_sources", []))}</section>
 {public_intel}
 {extras.get("analytics") or northstar_panels.render_analytics(None)}
 {northstar_panels.profile_section()}
@@ -544,16 +589,17 @@ Every sentence in a generated résumé is copied from your own résumés; nothin
 <button class="button" type="submit">Save and update</button> <span id="review-result" role="status"></span></form></div>
 <aside class="chat-side panel"><strong>Private local inference</strong><p>Qwen runs on the mini PC. Chat uses saved search results and source excerpts, not Gmail message bodies. Answers may be wrong; check linked evidence.</p>
 <p>Corrections recheck the exact employer posting when supported, save your note, and rerank the list. Chat cannot run commands, apply, or email.</p></aside></div></section>
-</main><footer class="footer">Northstar · Local job-search workspace · No external frontend services</footer></div></div></div>
+</main><footer class="footer">Northstar · Local job-search workspace · No external frontend services</footer></div></div></div>{mobile_ui.chrome(len(watchlist))}
 <script nonce="{esc(script_nonce)}">
 {northstar_ui.NAVIGATION_SCRIPT}
 const csrf={json.dumps(csrf_token)};
 const filters=document.querySelector('.filters');
 const query=document.getElementById('job-query'), arrangement=document.getElementById('job-arrangement'), lane=document.getElementById('job-lane');
+const resultView=document.getElementById('job-visibility');
 const groups=[...document.querySelectorAll('.job-group')].map(group=>[group,[...group.querySelectorAll('.job-row')],group.open]);
 function filterJobs(){{
   const terms=query.value.toLowerCase().trim().split(/\\s+/).filter(Boolean);
-  const filtering=Boolean(terms.length||arrangement.value||lane.value);
+  const filtering=Boolean(terms.length||arrangement.value||lane.value||resultView.value!=='active');
   let total=0;
   for(const [group,rows,initiallyOpen] of groups){{
     let matches=0;
@@ -561,16 +607,21 @@ function filterJobs(){{
       const place=row.dataset.arrangement;
       const actual=['remote','hybrid','onsite'].includes(place)?place:'unknown';
       row.hidden=!(terms.every(term=>row.dataset.search.toLowerCase().includes(term))
-        &&(!arrangement.value||arrangement.value===actual)&&(!lane.value||lane.value===row.dataset.lane));
+        &&(!arrangement.value||arrangement.value===actual)&&(!lane.value||lane.value===row.dataset.lane)
+        &&(resultView.value==='applied' ? row.dataset.applied==='true'&&row.dataset.visibility==='active'
+          : row.dataset.visibility===resultView.value));
+      if(row.hidden)row.querySelector('.select-result').checked=false;
       if(!row.hidden)matches++;
     }}
-    group.hidden=filtering&&!matches;
+    group.hidden=!matches;
     group.open=filtering?matches>0:initiallyOpen;
+    const summary=group.querySelector(':scope > summary');
+    summary.textContent=summary.textContent.replace(/\\(\\d+\\)$/, '('+matches+')');
     total+=matches;
   }}
-  document.getElementById('job-filter-result').textContent=filtering
-    ? (total?`${{total}} matching employer postings`:'No employer postings match these filters.')
-    : '';
+  document.getElementById('job-filter-result').textContent=total
+    ? `${{total}} matching employer postings`:'No employer postings match these filters.';
+  document.dispatchEvent(new Event('result-filtered'));
 }}
 filters.addEventListener('input',filterJobs);
 filters.hidden=false;
@@ -590,6 +641,8 @@ async function postJSON(route,payload){{
   const r=await fetch(route,{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf}},body:JSON.stringify(payload)}});
   const d=await r.json();if(!r.ok)throw new Error(d.error||'Request did not complete.');return d;
 }}
+{northstar_ui.RESULT_SCRIPT}
+{history_review.SCRIPT}
 document.querySelectorAll('.watch-job').forEach(button=>button.addEventListener('click',async()=>{{
   button.disabled=true;
   try{{
@@ -651,30 +704,36 @@ document.querySelectorAll('.generate-resume').forEach(button=>button.addEventLis
 }}));
 document.querySelectorAll('.resume-upload').forEach(form=>form.addEventListener('submit',async e=>{{e.preventDefault();const file=form.querySelector('input[type=file]').files[0];const out=form.querySelector('.upload-result');if(!file)return;out.textContent='Validating local DOCX…';try{{const replace=form.dataset.replace==='true';if(replace&&!window.confirm('Replace this mini-PC source document with the selected file?')){{out.textContent='Not changed.';return;}}const headers={{'X-CSRF-Token':csrf,'Content-Type':'application/octet-stream'}};if(replace)headers['X-Resume-Replace']='1';const r=await fetch('/api/resumes/'+encodeURIComponent(form.dataset.slot),{{method:'POST',headers,body:file}});const d=await r.json();if(!r.ok)throw new Error(d.error||'Document import failed.');out.textContent=d.message;out.className='upload-result success';setTimeout(()=>window.location.reload(),900);}}catch(x){{out.textContent=x.message;out.className='upload-result error';}}}}));
 {northstar_panels.SCRIPT}
+{application_agent_ui.SCRIPT}
+{mobile_ui.SCRIPT}
 </script></body></html>"""
 
 
 def render_connect(nonce, exchange=False):
-    script = f"""<script nonce="{escape(nonce)}">
+    exchange_script = """
 const token=location.hash.slice(1);
-if(token){{
+if(token){
   history.replaceState(null,'','/connect');
   const status=document.getElementById('connect-status');
-  status.textContent='Signing in on this mini PC...';
-  fetch('/api/session',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token}})}})
-    .then(r=>{{if(!r.ok)throw new Error('Sign-in did not complete. Open the desktop shortcut again.');location.replace('/');}})
-    .catch(e=>{{status.textContent=e.message;}});
-}}
-</script>""" if exchange else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Northstar sign-in</title>
-<style>{northstar_ui.SIGN_IN_STYLE}</style></head><body>
+  status.textContent='Signing in...';
+  fetch('/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})})
+    .then(r=>{if(!r.ok)throw new Error('Sign-in did not complete. Create a new sign-in link.');location.replace('/');})
+    .catch(e=>{status.textContent=e.message;});
+}
+""" if exchange else ""
+    script = f'<script nonce="{escape(nonce)}">{pwa.REGISTRATION_SCRIPT}{mobile_ui.PAIRING_SCRIPT}{exchange_script}</script>'
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">{pwa.VIEWPORT}
+{pwa.HEAD_TAGS}<title>Northstar sign-in</title>
+<style>{northstar_ui.SIGN_IN_STYLE}{mobile_ui.SIGN_IN_STYLE}</style></head><body>
 <main class="sign-in"><span class="brand-mark" aria-hidden="true"></span><h1>Northstar Job Search</h1>
 <p id="connect-status" role="status">Open <strong>Northstar Job Search</strong> from the mini PC's Windows desktop to sign in without a password.</p>
+{mobile_ui.PAIRING_FORM}
 <p class="footnote">This browser remembers your sign-in for {dashboard_auth.SESSION_DAYS} days.</p></main>{script}</body></html>"""
 
 
-def sign_in_link(sessions):
+def sign_in_link(sessions, host=None):
+    if host:
+        return f"https://{host}/connect#{sessions.issue_link()}"
     return f"http://localhost:{PORT}/connect#{sessions.issue_link()}"
 
 
@@ -756,7 +815,8 @@ def import_resume_docx(slot, data, replace=False):
     fd, temporary = tempfile.mkstemp(prefix=".resume-import-", dir=RESUME_DIRECTORY)
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            # Python before 3.13 on Windows has no os.fchmod and cannot chmod a descriptor; the path is this private temporary file.
+            os.chmod(stream.fileno() if os.chmod in os.supports_fd else temporary, 0o600)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -778,7 +838,7 @@ def confirmed_application_keys():
     ledger = applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []})
     reviews = applied_jobs.read_json(job_product.REVIEWS, {})
     return applied_jobs.recorded_keys(ledger) | {
-        key for key, review in reviews.items() if isinstance(review, dict) and review.get("application") == "confirmed"}
+        key for key, review in reviews.items() if applied_jobs.review_confirms_application(review)}
 
 
 def saved_job(latest, key):
@@ -923,13 +983,34 @@ def panel_extras(report, db=None):
     except guarded as exc:
         print(f"Analytics unavailable: {type(exc).__name__}", file=sys.stderr)
         extras["analytics"] = northstar_panels.render_analytics(None)
+    extras["discovery"] = discovery_panel(report, db)
+    extras["platforms"] = platform_panels.render_platforms(report.get("platform_sources", []))
     return extras
 
 
-def handler_for(sessions, latest=job_product.LATEST):
+def discovery_panel(report, db):
+    """The Discovery panel from the saved report, with run-over-run context from the metrics history when available."""
+    discovery = report.get("discovery") if isinstance(report, dict) else None
+    metrics = discovery.get("metrics") if isinstance(discovery, dict) else None
+    started = report.get("started_at") if isinstance(report, dict) else None
+    previous = (source_watermarks.guarded(discovery_metrics.previous, started, db=db)
+                if metrics and isinstance(started, str) else None)
+    runs = source_watermarks.guarded(discovery_metrics.history, 8, db=db, default=[])
+    try:
+        panel = northstar_panels.render_discovery(metrics, previous, runs)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        print(f"Discovery panel unavailable: {type(exc).__name__}", file=sys.stderr)
+        panel = northstar_panels.render_discovery(None)
+    return panel + northstar_panels.render_employer_discovery(
+        discovery.get("employer_discovery") if isinstance(discovery, dict) else None)
+
+
+def handler_for(sessions, latest=job_product.LATEST, access=None):
     csrf_token = secrets.token_urlsafe(32)
     used_email_reviews = {}
     email_review_lock = Lock()
+    # Loopback only unless the owner configured trusted private hosts (see private_access.py).
+    policy = access if access is not None else private_access.load(ROOT)
 
     def sign_email_review(browser, digest, expiry, review_id):
         return hmac.new(csrf_token.encode("ascii"), f"email:{browser}:{digest}:{expiry}:{review_id}".encode("ascii"),
@@ -938,24 +1019,62 @@ def handler_for(sessions, latest=job_product.LATEST):
     class Handler(BaseHTTPRequestHandler):
         server_version = "PrivateJobSearch"
         sys_version = ""
+        access = None
 
         def log_message(self, format, *args):
             pass
 
-        def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce=""):
+        def finish(self):
+            super().finish()
+            self.linger()
+
+        def linger(self):
+            """Let a client that is still sending a rejected request body finish before the socket closes.
+
+            Rejections (401, 403, 413, 415, bad Host) are sent before the body is read. Closing with unread
+            input makes the operating system reset the connection, and a reset can discard the response the
+            client has not read yet, so the caller saw a network error (WinError 10053 on Windows) instead of
+            the rejection. Bounded by LINGER_SECONDS and LINGER_BYTES.
+            """
+            headers = getattr(self, "headers", None)
+            if headers is None or (headers.get("Content-Length", "0").strip() in ("", "0")
+                                   and not headers.get("Transfer-Encoding")):
+                return
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + LINGER_SECONDS
+                remaining = LINGER_BYTES
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.connection.settimeout(left)
+                    chunk = self.connection.recv(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+
+        def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce="",
+                    cache="no-store"):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; "
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; worker-src 'self'; "
                 + (f"script-src 'nonce-{nonce}'; " if nonce else "")
                 + "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             )
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+            if self.access is not None and self.access.private:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
             for name, value in extra_headers:
                 self.send_header(name, value)
             self.end_headers()
@@ -967,7 +1086,8 @@ def handler_for(sessions, latest=job_product.LATEST):
                          content_type="application/json; charset=utf-8")
 
         def valid_host(self):
-            return self.headers.get("Host", "") in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+            self.access = policy.check(self.headers, PORT)
+            return self.access.allowed
 
         def load_cycle(self):
             try:
@@ -1074,7 +1194,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 self.respond_json(503, {"error": "Send could not be confirmed. Check Gmail Sent before taking further action."})
 
         def valid_post(self, path):
-            if self.headers.get("Origin") != f'http://{self.headers["Host"]}':
+            if self.headers.get("Origin") != self.access.origin:
                 self.respond_json(403, {"error": "Cross-origin request rejected."})
                 return False
             if path != "/api/session":
@@ -1090,7 +1210,9 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
             except ValueError:
                 length = -1
             limit = (MAX_RESUME_UPLOAD if path.startswith("/api/resumes/") else
+                     application_agent_ui.MAX_POST if path == "/api/application-agent" else
                      MAX_PROFILE_POST if path == "/api/profile" else
+                     128 * 1024 if path == "/api/results" else
                      MAX_LIFECYCLE_POST if path == "/api/lifecycle" else
                      256 if path == "/api/session" else 4096)
             if not 0 <= length <= limit:
@@ -1100,9 +1222,12 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
 
         def do_GET(self):
             if not self.valid_host():
-                self.respond(400, "Invalid host.")
+                self.respond(self.access.status, self.access.message)
                 return
             path = urlsplit(self.path).path
+            if public := pwa.public_asset(path):
+                self.respond(200, public.body, content_type=public.content_type, cache=public.cache_control)
+                return
             nonce = secrets.token_urlsafe(24)
             if path == "/connect":
                 self.respond(200, render_connect(nonce, exchange=True), nonce=nonce)
@@ -1115,7 +1240,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 return
             if not signed_in:
                 if path == "/":
-                    self.respond(200, render_connect(nonce))
+                    self.respond(200, render_connect(nonce), nonce=nonce)
                 else:
                     self.respond_json(401, {"error": "Open the Northstar shortcut to sign in."})
                 return
@@ -1239,6 +1364,30 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     print(f"Candidate profile unavailable: {type(exc).__name__}", file=sys.stderr)
                     self.respond_json(503, {"error": "The saved candidate profile could not be read."})
                 return
+            if path == "/api/application-agent":
+                try:
+                    self.respond_json(200, application_agent_ui.payload(
+                        NORTHSTAR_DB, latest=latest, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH,
+                        result_report=job_results.result_report, confirmed_keys=confirmed_application_keys()))
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    print(f"Application queue unavailable: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The local application queue could not be read."})
+                return
+            if path == "/application-agent-resume":
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    draft_id = query.get("id", [""])[0]
+                    revision = int(query.get("revision", ["0"])[0])
+                    resume, _ = application_agent.stored_resume(NORTHSTAR_DB, draft_id, revision)
+                    self.respond(200, resume, (("Content-Disposition",
+                                               f'attachment; filename="application-{draft_id}-r{revision}.docx"'),),
+                                 content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                except ValueError as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"Application resume snapshot unavailable: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The immutable resume snapshot could not be read."})
+                return
             if path == "/api/chat":
                 try:
                     self.respond_json(200, {"history": chat_agent.read_history()})
@@ -1252,18 +1401,19 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 with latest.open(encoding="utf-8") as handle:
                     report = json.load(handle)
                 watchlist = applied_jobs.read_json(WATCHLIST, {})
-                self.respond(200, render(report, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
+                displayed = job_results.result_report(report, NORTHSTAR_DB, confirmed_application_keys())
+                self.respond(200, render(displayed, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
                                          resume_engine.dashboard_state(), panel_extras(report)),
                              nonce=nonce)
             except FileNotFoundError:
                 self.respond(503, "No completed search is available yet.")
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
                 print(f"Dashboard could not load report: {type(exc).__name__}: {exc}", file=sys.stderr)
                 self.respond(500, "Could not load the saved search report.")
 
         def do_POST(self):
             if not self.valid_host():
-                self.respond(400, "Invalid host.")
+                self.respond(self.access.status, self.access.message)
                 return
             path = urlsplit(self.path).path
             try:
@@ -1297,6 +1447,30 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 return
             if path == "/api/email":
                 self.approve_email()
+                return
+            if path == "/api/results":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    with latest.open(encoding="utf-8") as stream:
+                        job_results.observe_report(json.load(stream), NORTHSTAR_DB)
+                    result = job_results.manage(data, NORTHSTAR_DB)
+                    with job_results.session(NORTHSTAR_DB) as connection:
+                        updates = [{name: row[name] for name in
+                                    ("result_key", "visibility", "reason", "revision", "reconsidered")}
+                                   for row in job_results.rows(connection)]
+                    self.respond_json(200, {**result, "results": updates})
+                except job_results.ResultConflict as exc:
+                    self.respond_json(409, {"error": str(exc)})
+                except (ValueError, UnicodeError) as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except (OSError, sqlite3.Error, KeyError) as exc:
+                    print(f"Result management unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    self.respond_json(503, {"error": "Result state could not be saved. Reload before retrying."})
                 return
             if path == "/api/watchlist":
                 if self.headers.get_content_type() != "application/json":
@@ -1397,6 +1571,24 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 except (OSError, ValueError) as exc:
                     self.respond_json(400, {"error": str(exc)})
                 return
+            if path == "/api/application-agent":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    self.respond_json(200, application_agent_ui.action(
+                        data, latest, NORTHSTAR_DB, directory=RESUME_DIRECTORY, profile_path=PROFILE_PATH,
+                        confirmed_keys=confirmed_application_keys(), result_report=job_results.result_report))
+                except application_agent.AgentError as exc:
+                    self.respond_json(409, {"error": str(exc)})
+                except (ValueError, TypeError) as exc:
+                    self.respond_json(400, {"error": "Invalid application-agent request."})
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    print(f"Application-agent operation failed: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The application action could not be confirmed. "
+                                                   "Reload the queue; never blindly retry a submission."})
+                return
             if path in ("/api/lifecycle", "/api/profile", "/api/calibration"):
                 if self.headers.get_content_type() != "application/json":
                     self.respond_json(415, {"error": "JSON is required."})
@@ -1489,24 +1681,44 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--sign-in-link", action="store_true", help="Issue a short-lived, one-use local browser link")
+    group.add_argument("--phone-link", action="store_true",
+                       help="Issue a short-lived, one-use sign-in link for your phone's private HTTPS address")
+    group.add_argument("--revoke-sessions", action="store_true",
+                       help="End every signed-in browser, phone included, and cancel unused sign-in links")
     group.add_argument("--open-browser", action="store_true", help="Open Northstar in the Windows default browser")
     group.add_argument("--serve", action="store_true")
+    parser.add_argument("--private-host", help="With --phone-link: which configured private host to use")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         sessions = dashboard_auth.BrowserSessions(SESSION_DB)
         if args.sign_in_link:
             print(sign_in_link(sessions))
+        elif args.phone_link:
+            hosts = private_access.load(ROOT).hosts
+            host = (args.private_host or "").strip().lower() or (hosts[0] if hosts else "")
+            if host not in hosts:
+                print("No private host is configured. Approve and complete the setup in docs/mobile-access.md first.",
+                      file=sys.stderr)
+                return 1
+            print(sign_in_link(sessions, host))
+            print(f"Open or paste this on your phone within {dashboard_auth.LINK_SECONDS // 60} minutes. "
+                  "It works once; do not share it.", file=sys.stderr)
+        elif args.revoke_sessions:
+            print(f"Ended {sessions.revoke_all()} sign-in record(s). Every browser must sign in again.")
         elif args.open_browser:
             open_windows_browser(sessions)
         else:
-            server = ThreadingHTTPServer((HOST, PORT), handler_for(sessions))
+            policy = private_access.load(ROOT)
+            server = ThreadingHTTPServer((HOST, PORT), handler_for(sessions, access=policy))
             print(f"Dashboard listening on {HOST}:{PORT} only.", flush=True)
+            if policy.enabled:
+                print("Accepting private HTTPS proxy requests for: " + ", ".join(policy.hosts), flush=True)
             server.serve_forever()
     except subprocess.SubprocessError:
         print("Could not start the Northstar service or open the Windows browser.", file=sys.stderr)
         return 1
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, RuntimeError, sqlite3.Error, private_access.ConfigError) as exc:
         print(f"Dashboard failed ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
     return 0

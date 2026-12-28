@@ -68,12 +68,13 @@ def normalize(job, role_pattern, plain, include_ineligible=False):
     }
 
 
-def search(fetch_json, role_pattern, plain, delay=0.1):
+def search(fetch_json, role_pattern, plain, delay=0.1, terms=None):
+    terms = SEARCH_TERMS if terms is None else terms
     found = {}
     issues = []
     queries_completed = 0
     for geography in GEOGRAPHIES:
-        for term in SEARCH_TERMS:
+        for term in terms:
             query = f"aws {term} {geography}"
             complete = False
             for page in range(MAX_PAGES):
@@ -107,7 +108,7 @@ def search(fetch_json, role_pattern, plain, delay=0.1):
             if complete:
                 queries_completed += 1
     return list(found.values()), {
-        "queries_attempted": len(SEARCH_TERMS) * len(GEOGRAPHIES),
+        "queries_attempted": len(terms) * len(GEOGRAPHIES),
         "queries_complete": queries_completed,
         "issues": issues,
     }

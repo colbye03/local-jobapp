@@ -146,6 +146,53 @@ class BackupTests(unittest.TestCase):
         self.assertEqual((target / "systemd" / "ed-private-job-search.timer").read_text(), "[Timer]\n")
         self.assertFalse(any(path.name.startswith(".northstar-restore-") for path in target.iterdir()))
 
+    def test_runtime_data_and_pwa_assets_are_backed_up_and_restored_byte_for_byte(self):
+        png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + b"\x00\r\n\x1a"  # binary content must not be altered
+        files = {"data/employer-seed.json": b'{"version": 1, "entries": []}\n',
+                 "data/qualification_benchmark_cases.json": b"[]\n",
+                 "pwa_assets/icon-192.png": png, "pwa_assets/nested/icon-512.png": png[::-1],
+                 "data/.hidden.json": b"{}", "data/partial.tmp": b"half", "pwa_assets/.DS_Store": b"x",
+                 "docs/guide.md": b"# not a runtime directory\n", "other/loose.json": b"{}"}
+        for name, data in files.items():
+            path = self.app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        try:
+            (self.app / "pwa_assets" / "link.png").symlink_to(self.app / "pwa_assets" / "icon-192.png")
+            (self.app / "linked-data").mkdir()
+            (self.app / "linked-data" / "secret.json").write_bytes(b"{}")
+            (self.app / "data" / "linked-dir").symlink_to(self.app / "linked-data", target_is_directory=True)
+        except OSError:
+            pass  # symlinks are not available here; the remaining assertions still hold
+        result = self.make()
+        names = self.members(result["archive"])
+        manifest = json.loads(names["manifest.json"])
+        kinds = {row["path"]: row["kind"] for row in manifest["files"]}
+        runtime = {name for name, kind in kinds.items() if kind == "runtime"}
+        self.assertEqual(runtime, {"app/data/employer-seed.json", "app/data/qualification_benchmark_cases.json",
+                                   "app/pwa_assets/icon-192.png", "app/pwa_assets/nested/icon-512.png"})
+        for unwanted in ("app/data/.hidden.json", "app/data/partial.tmp", "app/pwa_assets/.DS_Store",
+                         "app/pwa_assets/link.png", "app/data/linked-dir/secret.json", "app/docs/guide.md",
+                         "app/other/loose.json"):
+            self.assertNotIn(unwanted, names)
+        self.assertEqual(bk.verify(result["archive"])["files"], 9 + len(runtime))
+        target = self.base / "restored"
+        restored = bk.restore(result["archive"], target)
+        self.assertEqual(restored["files"], 9 + len(runtime))
+        for name in ("data/employer-seed.json", "data/qualification_benchmark_cases.json", "pwa_assets/icon-192.png",
+                     "pwa_assets/nested/icon-512.png"):
+            self.assertEqual((target / name).read_bytes(), files[name])
+
+    def test_a_symlinked_runtime_directory_is_not_followed(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "elsewhere.json").write_bytes(b"{}")
+        try:
+            (self.app / "data").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks are not available here")
+        self.assertFalse(any(name.startswith("app/data/") for name in self.members(self.make()["archive"])))
+
     @unittest.skipIf(os.name == "nt", "POSIX permissions")
     def test_archive_directory_and_restored_files_are_private(self):
         result = self.make()

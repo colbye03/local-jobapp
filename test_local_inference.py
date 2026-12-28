@@ -1,6 +1,7 @@
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from io import StringIO
 import os
 from pathlib import Path
 import sqlite3
@@ -18,7 +19,7 @@ import local_inference
 class FakeLlama:
     """A loopback stand-in for llama-server that records what it receives."""
 
-    def __init__(self, key="secret", delay=0.0, status=200, health_codes=None):
+    def __init__(self, key="secret", delay=0.0, status=200, health_codes=None, chunk_delay=0.0, header_delay=0.0):
         self.key, self.delay, self.status = key, delay, status
         self.health_codes = list(health_codes or [200])
         self.requests, self.headers = [], []
@@ -30,11 +31,18 @@ class FakeLlama:
 
             def send(self, code, body, content_type="application/json"):
                 data = body.encode()
+                time.sleep(header_delay)
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                if chunk_delay:
+                    for offset in range(0, len(data), 16):
+                        self.wfile.write(data[offset:offset + 16])
+                        self.wfile.flush()
+                        time.sleep(chunk_delay)
+                else:
+                    self.wfile.write(data)
 
             def do_GET(self):
                 if self.path == "/health":
@@ -172,6 +180,78 @@ class LocalInferenceTests(unittest.TestCase):
                 local_inference.complete("x", None, task="review", database=self.database)
         run.assert_not_called()
 
+    def test_request_deadline_includes_priority_and_model_loading_waits(self):
+        local_inference.INTERACTIVE_MARKER.write_text("1")
+        with patch.object(local_inference, "_server_complete") as server, \
+             patch.object(local_inference, "_subprocess_complete") as process, \
+             patch.object(local_inference, "BACKGROUND_YIELD_SECONDS", 0.25):
+            start = time.monotonic()
+            with self.assertRaises(local_inference.InferenceTimeout):
+                local_inference.complete("queue", task="review", timeout=0.15, database=self.database)
+            self.assertLess(time.monotonic() - start, 0.45)
+        server.assert_not_called()
+        process.assert_not_called()
+        local_inference.INTERACTIVE_MARKER.unlink()
+        self.server(health_codes=[503])
+        with patch.object(local_inference, "_subprocess_complete") as process, \
+             patch.object(local_inference, "LOAD_WAIT_SECONDS", 0.2):
+            start = time.monotonic()
+            with self.assertRaises(local_inference.InferenceTimeout):
+                local_inference.complete("loading", task="review", timeout=0.15, database=self.database)
+            self.assertLess(time.monotonic() - start, 0.45)
+        process.assert_not_called()
+        self.assertEqual([row["status"] for row in self.rows()], ["timeout", "timeout"])
+
+    def test_generation_receives_only_the_remaining_request_budget(self):
+        self.server(delay=0.15)
+        local_inference.INTERACTIVE_MARKER.write_text("1")
+        with patch.object(local_inference, "BACKGROUND_YIELD_SECONDS", 0.08), \
+             patch.object(local_inference, "_subprocess_complete") as process:
+            start = time.monotonic()
+            with self.assertRaises(local_inference.InferenceTimeout):
+                local_inference.complete("queued", task="review", timeout=0.2, database=self.database)
+            self.assertLess(time.monotonic() - start, 0.5)
+        process.assert_not_called()
+        self.assertEqual(self.rows()[0]["status"], "timeout")
+
+    def test_slow_headers_and_trickling_body_obey_an_absolute_deadline(self):
+        for settings in ({"header_delay": 0.4}, {"chunk_delay": 0.05}):
+            with self.subTest(settings=settings):
+                self.server(**settings)
+                start = time.monotonic()
+                with self.assertRaises(local_inference.InferenceTimeout):
+                    local_inference._http("/completion", {"prompt": "synthetic"}, timeout=0.2)
+                self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_health_timeout_does_not_start_a_second_model(self):
+        self.server(header_delay=0.4)
+        with patch.object(local_inference, "_subprocess_complete") as process:
+            start = time.monotonic()
+            with self.assertRaises(local_inference.InferenceTimeout):
+                local_inference.complete("health", task="review", timeout=0.15, database=self.database)
+            self.assertLess(time.monotonic() - start, 0.45)
+        process.assert_not_called()
+        self.assertEqual(self.rows()[0]["status"], "timeout")
+
+    def test_metrics_and_cache_lock_waits_do_not_add_thirty_seconds(self):
+        self.server()
+        local_inference.complete("initial", task="review", database=self.database)
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            errors = StringIO()
+            with redirect_stderr(errors):
+                start = time.monotonic()
+                result = local_inference.complete("locked", task="review", timeout=0.2,
+                                                  cache=True, database=self.database)
+                self.assertLess(time.monotonic() - start, 0.5)
+            self.assertEqual(result["backend"], "server")
+            self.assertIn("Inference metrics unavailable: OperationalError", errors.getvalue())
+            self.assertIn("Inference cache unavailable: OperationalError", errors.getvalue())
+        finally:
+            connection.rollback()
+            connection.close()
+
     def test_background_work_yields_to_a_pending_interactive_request(self):
         self.server()
         marker = local_inference.INTERACTIVE_MARKER
@@ -202,6 +282,14 @@ class LocalInferenceTests(unittest.TestCase):
         self.assertEqual([row["status"] for row in self.rows()], ["ok", "cached"])
         local_inference.complete("different", None, task="summary", cache=True, database=self.database)
         self.assertEqual(len(fake.requests), 2)
+
+    def test_cache_fingerprint_changes_when_runtime_version_changes(self):
+        identity = {"file": "model.gguf", "size": 1, "sha256": "model-hash", "runtime": "build-1"}
+        with patch.object(local_inference, "model_identity", return_value=identity):
+            first = local_inference._fingerprint("same", None, "review", local_inference.profiles()["review"])
+        with patch.object(local_inference, "model_identity", return_value={**identity, "runtime": "build-2"}):
+            second = local_inference._fingerprint("same", None, "review", local_inference.profiles()["review"])
+        self.assertNotEqual(first, second)
 
     def test_summary_reports_percentiles_failures_and_throughput(self):
         self.server()
@@ -244,6 +332,10 @@ class LocalInferenceTests(unittest.TestCase):
             path.write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaises(local_inference.InferenceError):
                 local_inference.profiles()
+        path.unlink()
+        for timeout in (0, -1, True, float("nan"), float("inf"), "2"):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                local_inference.complete("synthetic", task="review", timeout=timeout, database=self.database)
 
     def test_server_supervisor_command_is_loopback_only_authenticated_and_memory_conscious(self):
         command = llm_server.build_command()
