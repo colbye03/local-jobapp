@@ -878,9 +878,8 @@ def _score_role(ctx, style):
 
 
 _LEVELS = (
-    ("management", re.compile(r"\b(?:director|head of|vice president|[rsae]?vp|mgr|(?:engineering|data|architecture|"
-                              r"software|platform|delivery|practice|development|analytics) manager|manager of)\b|"
-                              r"^\W*(?:(?:senior|sr\.?|regional|area|group)\s+)*manager\b", re.I)),
+    ("management", re.compile(r"\b(?:director|head of|vice president|vp|(?:engineering|data|architecture|"
+                              r"software|platform|delivery|practice|development|analytics) manager|manager of)\b", re.I)),
     ("principal", re.compile(r"\b(?:principal|distinguished|fellow)\b", re.I)),
     ("staff", re.compile(r"\bstaff\b", re.I)),
     ("lead", re.compile(r"\b(?:lead|leader)\b", re.I)),

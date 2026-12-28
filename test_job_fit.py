@@ -837,9 +837,6 @@ class RoleScopeTests(unittest.TestCase):
             with self.subTest(title):
                 found = codes(evaluate(make_job(title=title))["exclusions"])
                 self.assertFalse({"role_out_of_scope", "level_below_scope"} & set(found))
-        for title in ("RVP, Solution Engineering", "Sr. Mgr, Solution Architecture", "Manager, Field Engineering"):
-            with self.subTest(title):
-                self.assertEqual(job_fit.title_level(title), "management")
 
 
 class DuplicateTests(unittest.TestCase):
