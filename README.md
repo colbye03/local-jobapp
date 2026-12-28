@@ -109,7 +109,7 @@ Gmail sending uses a separate consent flow: `.gmail-venv/bin/python report_email
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs the full test suite on Python 3.12 and 3.14 without any private data or credentials, and fails the build if a résumé, database, token, key, model file or backup archive is ever tracked.
+`.github/workflows/ci.yml` runs the full test suite on Ubuntu with Python 3.12 and 3.14 without any private data or credentials, and fails the build if a résumé, database, token, key, model file or backup archive is ever tracked. It preserves the `main` and `northstar-phase2-integration` triggers, also runs on `northstar-phase2-integration-noreply`, and supports manual dispatch. The ephemeral runner installs Playwright 1.66.0 and Chromium and requires a successful headless launch before testing, so browser regressions cannot silently skip for missing tooling. Nothing is installed on the production machine by this workflow.
 
 ## What is not in this release
 

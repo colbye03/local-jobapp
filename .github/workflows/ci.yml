@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, northstar-phase2-integration]
+    branches: [main, northstar-phase2-integration, northstar-phase2-integration-noreply]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +31,16 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-gmail.txt
       - name: Install dependencies
-        run: python -m pip install -r requirements-gmail.txt
+        run: python -m pip install -r requirements-gmail.txt playwright==1.66.0
+      - name: Install headless Chromium on the ephemeral runner
+        run: python -m playwright install --with-deps chromium
+      - name: Require a working headless browser
+        run: |
+          python - <<'PY'
+          from mobile_browser import launch
+          with launch() as browser:
+              print(f"Headless {browser.browser_type.name}: {browser.version}")
+          PY
       - name: Run the test suite (no private data, credentials, network or model needed)
         run: python -m unittest discover -v
 
