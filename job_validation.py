@@ -7,9 +7,10 @@ import json
 import re
 
 import candidate_profile
+import pay_statements
 
 # Bump when screening evidence semantics change so saved validations are recomputed, not reused.
-RULES_VERSION = "validation-1.12"
+RULES_VERSION = "validation-2.0"
 MIN_BASE = 170_000
 TARGET_BASE = 190_000
 PRIORITY_BASE = 200_000
@@ -93,33 +94,11 @@ REMOTE_LIMIT = re.compile(
 )
 MONEY = r"(?:\d{2,3}(?:,\d{3}|\d{3}|[kK])|\d,\d{3},\d{3})(?:\.00)?"
 RANGE = rf"(?P<d1>\$)?\s*(?P<low>{MONEY})\s*(?:-|–|—|to)\s*(?P<d2>\$)?\s*(?P<high>{MONEY})"
-BASE = re.compile(
-    rf"\bbase\s+(?:salary|pay|compensation)(?:\s+(?:range|band|for this (?:role|position)|"
-    rf"is|of|between|for (?:the )?(?:{_STATE_FULL}|{_STATE_ABBR})(?:,?\s+(?:{_STATE_ABBR}))?|"
-    rf"for (?:the )?U\.?S\.?))*\s*[:=]?\s*"
-    rf"{RANGE}\s*(?P<usd>USD)?", re.I,
-)
-ANNUAL_BASE_PREFIX = re.compile(r"\b(?:annual|annualized|yearly)\s*$", re.I)
-ANNUAL_BASE_SUFFIX = re.compile(r"^\s*(?:(?:per\s+(?:year|annum))|annually|yearly|a\s+year|/\s*year)\b", re.I)
-UNVERIFIED_US_BASE_HEADING = re.compile(
-    r"(?:US|U\.S\.?|United States)[ \t]+(?:only[ \t]+)?national[ \t]+base[ \t]+"
-    r"(?:pay|salary|compensation)[ \t]+ranges?[ \t]*:?", re.I,
-)
-UNVERIFIED_US_BASE_RANGE = re.compile(
-    rf"(?P<d1>\$)?[ \t]*(?P<low>{MONEY})[ \t]*(?:-|–|—|to)[ \t]*"
-    rf"(?P<d2>\$)?[ \t]*(?P<high>{MONEY})[ \t]*USD", re.I,
-)
 AWS_CITY_PAY = re.compile(
     rf"\bUSA,\s*TX,\s*(?P<city>{DFW_CITY}|virtual(?: location)?|remote)\s*[-–—]\s*"
     rf"{RANGE}\s*USD\s+annually\b", re.I,
 )
 AWS_OTHER_BANDS = re.compile(r"\bUSA,\s*[A-Z]{2},[^\n]{0,110}\bUSD annually\b")
-OTHER_PAY_SCOPE = re.compile(
-    r"\b(?:CAD|AUD|GBP|EUR|hourly|per hour|per month|monthly|per week|weekly)\b|"
-    r"\b(?:in|for)\s+(?:California|New York|Washington|Colorado|Massachusetts|Oregon|Illinois|"
-    r"New Jersey|Connecticut|Maryland|Nevada|Hawaii|Minnesota|Rhode Island|Canada|"
-    r"San Francisco|Seattle|Bay Area|Boston|Chicago|CA|NY|WA|CO)\b", re.I,
-)
 REQUIRED_HEADING = re.compile(
     r"^(?:(?:basic|minimum|required)\s+(?:qualifications|requirements)(?: and experience)?|"
     r"qualifications|requirements|who you are|skills we(?:'|’)re looking for|"
@@ -1352,34 +1331,6 @@ def whole_dollars(value):
     return int(value[:-1]) * 1000 if value.endswith("k") else int(value)
 
 
-def _pay_region(description, match, home_state):
-    line_start = description.rfind("\n", 0, match.start()) + 1
-    line_end = description.find("\n", match.end())
-    line_end = len(description) if line_end < 0 else line_end
-    line = description[line_start:line_end]
-    offset = match.start() - line_start
-    boundaries = list(re.finditer(r"(?<=[.!?;])\s+(?=[A-Z])", line))
-    start = max((boundary.end() for boundary in boundaries if boundary.end() <= offset), default=0)
-    end = min((boundary.start() for boundary in boundaries if boundary.start() >= offset), default=len(line))
-    line = line[start:end]
-    matches = [match for match in _STATE_TOKEN.finditer(line) if STATE_BY_KEY.get(match.group().casefold())]
-    if len({STATE_BY_KEY[match.group().casefold()] for match in matches}) > 1:
-        return "ambiguous", "", "Multiple state labels occur in the salary line."
-    if matches:
-        region = STATE_BY_KEY[matches[0].group().casefold()]
-        return ("home" if region == home_state else "other"), region, matches[0].group()
-    previous_start = description.rfind("\n", 0, max(0, line_start - 1)) + 1
-    previous = description[previous_start:line_start].strip()
-    previous_states = [match for match in _STATE_TOKEN.finditer(previous)
-                       if STATE_BY_KEY.get(match.group().casefold())]
-    if (len({STATE_BY_KEY[match.group().casefold()] for match in previous_states}) == 1
-            and len(previous) <= 120
-            and (previous.endswith(":") or re.search(r"\b(?:salary|band|range|region|for|only)\b", previous, re.I))):
-        region = STATE_BY_KEY[previous_states[-1].group().casefold()]
-        return ("home" if region == home_state else "other"), region, previous
-    return "unspecified", "", ""
-
-
 def _metro_cities(profile, home_state):
     cities = list(profile["location"]["metro_cities"])
     if home_state == "Texas":
@@ -1387,16 +1338,17 @@ def _metro_cities(profile, home_state):
     return list(dict.fromkeys(cities))
 
 
-def _unverified_us_base_evidence(description):
-    lines = description.splitlines()
-    evidence = []
-    for heading, line in zip(lines, lines[1:]):
-        if not UNVERIFIED_US_BASE_HEADING.fullmatch(heading.strip()):
-            continue
-        match = UNVERIFIED_US_BASE_RANGE.fullmatch(line.strip())
-        if match and whole_dollars(match["low"]) <= whole_dollars(match["high"]):
-            evidence.append(heading + "\n" + line)
-    return evidence[0] if len(evidence) == 1 else ""
+class _PayStates:
+    pattern = _STATE_TOKEN
+
+    @staticmethod
+    def full_name(token):
+        return STATE_BY_KEY.get(token.casefold(), "")
+
+
+def _home_cities(profile, home_state):
+    cities = _metro_cities(profile, home_state) + (["Austin", "Houston", "San Antonio"] if home_state == "Texas" else [])
+    return "|".join(re.escape(city) for city in sorted(cities, key=len, reverse=True))
 
 
 def base_pay_check(job, location, profile=None):
@@ -1422,56 +1374,52 @@ def base_pay_check(job, location, profile=None):
                     matches.append((whole_dollars(match["low"]), whole_dollars(match["high"]), match.group()))
             if not matches and AWS_OTHER_BANDS.search(bands):
                 pay["detail"] = "Employer publishes geographic bands but none matched a verified Texas option."
-    if not matches and "detail" not in pay and job.get("employer_posting"):
-        for match in BASE.finditer(description):
-            near = description[max(0, match.start() - 170):match.end() + 42]
-            region, region_name, region_evidence = _pay_region(description, match, home_state)
-            if region == "other":
-                nonmatching_regions.append((region_name, region_evidence or clipped(description, match, 45)))
-                continue
-            nonannual = re.search(r"\b(?:CAD|AUD|GBP|EUR|hourly|per hour|per month|monthly|per week|weekly)\b",
-                                  near, re.I)
-            if (region == "ambiguous" or not (match["usd"] or (match["d1"] and match["d2"]))
-                    or nonannual or (region == "unspecified" and OTHER_PAY_SCOPE.search(near))):
-                continue
-            prefix = description[max(0, match.start() - 20):match.start()]
-            suffix = description[match.end():match.end() + 30]
-            annual_prefix = ANNUAL_BASE_PREFIX.search(prefix)
-            annual_suffix = ANNUAL_BASE_SUFFIX.search(suffix)
-            if not (annual_prefix or annual_suffix):
-                continue
-            start = match.start() - len(prefix) + annual_prefix.start() if annual_prefix else match.start()
-            end = match.end() + annual_suffix.end() if annual_suffix else match.end()
-            matches.append((whole_dollars(match["low"]), whole_dollars(match["high"]),
-                            description[start:end].strip()))
     ranges = {(low, high) for low, high, _ in matches if low <= high}
-    pay.update(candidate_state=home_state, minimum_base=settings["minimum_base"],
-               target_base=settings["target_base"], priority_base=settings["priority_base"])
+    chosen, basis, problem = None, "base", ""
     if len(ranges) == 1:
         low, high = next(iter(ranges))
-        pay.update(low=low, high=high, evidence=next(quote for a, b, quote in matches if (a, b) == (low, high)))
-        pay["target_status"] = ("meets" if low >= settings["target_base"] else
-                                "below" if high < settings["target_base"] else "overlaps")
-        if high < settings["minimum_base"]:
-            pay.update(status="below", detail=f"Published annual base ceiling is below ${settings['minimum_base']:,}.")
-        elif low < settings["minimum_base"]:
-            pay.update(status="overlaps", detail=f"The band crosses ${settings['minimum_base']:,}; verify what they can offer.")
+        chosen = (low, high, next(quote for a, b, quote in matches if (a, b) == (low, high)))
+    elif ranges:
+        problem = f"Multiple base ranges; the applicable {home_state} band could not be isolated."
+    elif home_state and "detail" not in pay and job.get("employer_posting"):
+        statements = pay_statements.find_statements(description, _PayStates, home_state,
+                                                    _home_cities(profile, home_state))
+        low, high, evidence, basis, problem = pay_statements.choose(
+            statements, description, settings["minimum_base"], settings["target_base"])
+        if evidence:
+            chosen = (low, high, evidence)
         else:
-            pay.update(status="meets", detail=f"Published annual base band starts at or above ${settings['minimum_base']:,}.")
+            nonmatching_regions = [(item.region, item.evidence) for item in statements
+                                   if item.scope == "other" and item.unit == "annual"
+                                   and item.kind in {"base", "salary"} and (item.high or item.low or 0) >= 30_000]
+    pay.update(candidate_state=home_state, minimum_base=settings["minimum_base"],
+               target_base=settings["target_base"], priority_base=settings["priority_base"])
+    if chosen:
+        low, high, evidence = chosen
+        minimum, target = settings["minimum_base"], settings["target_base"]
+        pay.update({key: value for key, value in (("low", low), ("high", high)) if value is not None})
+        pay.update(evidence=evidence, basis=basis, region_status="candidate_region")
+        pay["target_status"] = ("meets" if low is not None and low >= target else
+                                "below" if high is not None and high < target else "overlaps")
+        label = "base" if basis == "base" else "salary"
+        if high is not None and high < minimum:
+            pay.update(status="below", detail=f"Published annual {label} ceiling is below ${minimum:,}.")
+        elif low is not None and low >= minimum:
+            pay.update(status="meets", detail=f"Published annual {label} band starts at or above ${minimum:,}.")
+        elif pay["target_status"] == "below":
+            pay.update(status="overlaps", detail=f"The band crosses ${minimum:,}; verify what they can offer.")
+        else:
+            pay.update(status="overlaps", detail=f"The band reaches your ${target:,} target but starts lower; "
+                                                 "confirm the offerable base.")
     else:
         pay.update(status="unverified", evidence="", target_status="unknown")
-        pay.setdefault("detail", f"Multiple base ranges; the applicable {home_state} band could not be isolated." if ranges
-                       else f"Geographic pay band(s) found for other regions only ({', '.join(sorted({name for name, _ in nonmatching_regions}))}); no {home_state} band was verified."
-                       if nonmatching_regions else "No unambiguous annual U.S. base range. OTE and total compensation do not count.")
+        others = ", ".join(sorted({name for name, _ in nonmatching_regions}))
+        pay.setdefault("detail", problem or (
+            f"Geographic pay band(s) found for other regions only ({others}); no {home_state} band was verified."
+            if nonmatching_regions else "No unambiguous annual U.S. base range. OTE and total compensation do not count."))
         pay["region_status"] = "other_region_only" if nonmatching_regions else "unknown"
         if nonmatching_regions:
             pay["region_evidence"] = [evidence for _, evidence in nonmatching_regions]
-        if not ranges and not nonmatching_regions and home_state and job.get("employer_posting"):
-            observed = _unverified_us_base_evidence(description)
-            if observed:
-                pay["evidence"] = observed
-                pay["detail"] = ("Employer lists a base-pay range; verify its pay period and applicability to "
-                                 "your location before comparing it with your annual target.")
     if "region_status" not in pay:
         pay["region_status"] = "candidate_region" if matches else "unknown"
     pay["other_components"] = {
@@ -1494,6 +1442,16 @@ def base_pay_check(job, location, profile=None):
         }.items() if (match := re.search(pattern, description, re.I))
     }
     return pay
+
+
+def pay_band(pay):
+    """"$200,000–$230,000 annual base" for a parsed range, or "" when nothing was parsed."""
+    low, high = pay.get("low"), pay.get("high")
+    if low is None and high is None:
+        return ""
+    amount = (f"Up to ${high:,}" if low is None else f"From ${low:,}" if high is None
+              else f"${low:,}" if low == high else f"${low:,}–${high:,}")
+    return f"{amount} annual {'salary (not labelled base)' if pay.get('basis') == 'published_salary' else 'base'}"
 
 
 def qualification_heading_kind(line):
@@ -1675,13 +1633,13 @@ def screen(job, review=None, profile=None):
         blockers.append("Employer posting availability is not confirmed.")
     if location["status"] != "verified":
         blockers.append(location["detail"])
-    if pay["status"] != "meets":
+    pay_ok = pay["status"] == "meets" or (pay["status"] == "overlaps" and pay.get("target_status") != "below")
+    if not pay_ok:
         blockers.append(pay["detail"])
     arrangement = location.get("arrangement")
     if arrangement == "unspecified":
         blockers.append("Ask whether this DFW role is hybrid or fully onsite before prioritizing it.")
-    if arrangement == "onsite" and (pay["status"] != "meets"
-                                    or pay.get("high", 0) < profile["compensation"]["priority_base"]):
+    if arrangement == "onsite" and (not pay_ok or pay.get("high", 0) < profile["compensation"]["priority_base"]):
         blockers.append(f"Fully onsite is lower priority; the published local band must meet the minimum and "
                         f"reach ${profile['compensation']['priority_base']:,} for selective shortlist review.")
     if requirements["travel_flag"]:
@@ -1697,7 +1655,7 @@ def screen(job, review=None, profile=None):
         blockers.append(f"Your {flag} correction needs review.")
     lane = ("excluded" if exclusion else
             "shortlist" if (posting == "listed" and location["status"] == "verified"
-                            and pay["status"] == "meets"
+                            and pay_ok
                             and (arrangement in {"remote", "hybrid"}
                                  or arrangement == "onsite"
                                  and pay.get("high", 0) >= profile["compensation"]["priority_base"])

@@ -48,16 +48,15 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(job_dashboard.safe_url("javascript:alert(1)"), "")
         self.assertEqual(job_dashboard.safe_url("https://example.test/\x00bad"), "")
 
-    def test_unverified_base_range_is_shown_without_claiming_an_annual_period(self):
+    def test_national_base_range_below_the_floor_is_shown_as_excluded(self):
         evidence = "US only national base pay ranges\n$128,000—$160,000 USD"
         result = job_validation.screen(employer_job(description=evidence))
         job = {"validation": result, "salary_status": result["pay"]["detail"]}
         body = job_dashboard.render_screening(job)
-        self.assertIn("verify its pay period", body)
+        self.assertIn("below $170,000", body)
         self.assertIn("$128,000", body)
         self.assertIn("$160,000", body)
         self.assertIn("<strong>Base pay</strong>", body)
-        self.assertNotIn("<strong>Annual base pay</strong>", body)
 
     def test_brief_pairs_requirements_with_saved_excerpts_without_claiming_fit(self):
         posting = employer_job(description="Minimum Qualifications\n"

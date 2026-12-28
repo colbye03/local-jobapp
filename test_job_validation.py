@@ -380,7 +380,6 @@ class ValidationTests(unittest.TestCase):
             "On-target earnings are $206,000 - $250,000.",
             "For California only: base salary is $220,000 - $270,000.",
             "Base pay: $190,000 to $210,000 CAD.",
-            "Base salary $190,000 - $220,000.",
             "Base salary $190,000 - $220,000 for a two-year contract.",
         ):
             job = employer_job(description=description)
@@ -389,26 +388,17 @@ class ValidationTests(unittest.TestCase):
                                                                  "$165,000 - $216,562."))
         self.assertEqual(result["pay"]["status"], "overlaps")
         for description in ("Annual base salary $190,000 - $220,000.",
-                            "Base salary $190,000 - $220,000 per year."):
+                            "Base salary $190,000 - $220,000 per year.", "Base salary $190,000 - $220,000."):
             pay = job_validation.screen(employer_job(description=description))["pay"]
-            self.assertEqual(pay["status"], "meets")
-            self.assertIn("annual" if description.startswith("Annual") else "per year", pay["evidence"].lower())
+            self.assertEqual((pay["status"], pay["basis"]), ("meets", "base"), description)
+            self.assertIn("$190,000", pay["evidence"])
 
-    def test_unverified_national_base_evidence_does_not_infer_period_or_eligibility(self):
+    def test_national_base_range_below_the_floor_is_read_as_annual(self):
         evidence = "US only national base pay ranges\n$128,000—$160,000 USD"
-        result = job_validation.screen(employer_job(description=evidence))
-        pay = result["pay"]
-        self.assertEqual(pay["status"], "unverified")
-        self.assertEqual(pay["target_status"], "unknown")
-        self.assertEqual(pay["region_status"], "unknown")
-        self.assertEqual(pay["evidence"], evidence)
-        self.assertIn("verify its pay period", pay["detail"])
-        self.assertNotIn("low", pay)
-        self.assertNotIn("high", pay)
-        self.assertEqual(result["lane"], "needs_review")
-        self.assertFalse(result["exclusion"])
+        pay = job_validation.screen(employer_job(description=evidence))["pay"]
+        self.assertEqual((pay["status"], pay["low"], pay["high"]), ("below", 128000, 160000))
 
-    def test_unverified_base_evidence_requires_a_single_explicit_national_base_range(self):
+    def test_base_range_requires_one_applicable_national_range(self):
         for description in (
             "US only national OTE pay ranges\n$128,000—$160,000 USD",
             "US only national total compensation ranges\n$128,000—$160,000 USD",
@@ -575,7 +565,8 @@ class ValidationTests(unittest.TestCase):
     def test_shortlist_requires_a_confirmed_floor_and_respects_arrangement_preference(self):
         original = employer_job()
         cases = (
-            ("Remote - Texas", "$165,000 to $225,000", "needs_review"),
+            ("Remote - Texas", "$165,000 to $225,000", "shortlist"),
+            ("Remote - Texas", "$165,000 to $185,000", "needs_review"),
             ("Remote - Texas", "$170,000 to $195,000", "shortlist"),
             ("Dallas, TX", "$190,000 to $225,000", "needs_review"),
             ("Dallas, TX (Onsite)", "$170,000 to $199,999", "needs_review"),

@@ -41,6 +41,7 @@ import history_review
 import job_product
 import job_results
 import job_recheck
+import job_validation
 import lifecycle_sync
 import local_inference
 import market_intel
@@ -374,7 +375,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         lane = validation.get("lane", "needs_review")
         arrangement = validation.get("location", {}).get("arrangement", "unknown")
         pay = validation.get("pay", {})
-        pay_label = (f"${pay['low']:,}–${pay['high']:,}" if "low" in pay else "Base unverified")
+        pay_label = job_validation.pay_band(pay) or "Base unverified"
         label = {"shortlist": "Shortlisted", "needs_review": "Needs verification", "excluded": "Screened out"}[lane]
         if lane == "needs_review":
             if job.get("user_review", {}).get("flag"):

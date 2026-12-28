@@ -213,6 +213,11 @@ class AshbyBoardAdapter(AtsAdapter):
                     break
         if summary:
             summary = "Employer-published compensation summary (verify what it covers): " + summary
+        notes = "; ".join(dict.fromkeys(
+            str(tier.get("additionalInformation") or "").strip() for tier in compensation.get("compensationTiers") or []
+            if isinstance(tier, dict) and str(tier.get("additionalInformation") or "").strip()))
+        if notes:
+            summary = join_text(summary, "Employer-published compensation note: " + notes[:500])
         workplace = self.raw_workplace(raw)
         posting = {
             "title": raw.get("title", ""), "location": self.raw_location(raw), "url": url,

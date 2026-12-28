@@ -200,15 +200,16 @@ class GreenhouseTests(unittest.TestCase):
         self.assertEqual(net.urls()[0], "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
                                         "?content=true&pay_transparency=true")
 
-    def test_published_range_never_passes_as_base_pay(self):
-        pay = [{"min_cents": 25000000, "max_cents": 30000000, "currency_type": "USD", "title": "Base salary",
-                "blurb": ""}]
-        net = Net([("greenhouse", {"jobs": [greenhouse_job(1, pay_input_ranges=pay)]})])
-        adapter, clock = build("greenhouse", net)
-        job = run(adapter, net, clock)[0][0]
-        self.assertNotEqual(job_validation.base_pay_check(job, {}).get("status"), "meets")
+    def test_published_range_titled_as_base_counts_and_an_ote_range_does_not(self):
+        for title, expected in (("Base salary", "meets"), ("On-target earnings", "unverified")):
+            pay = [{"min_cents": 25000000, "max_cents": 30000000, "currency_type": "USD", "title": title,
+                    "blurb": ""}]
+            net = Net([("greenhouse", {"jobs": [greenhouse_job(1, pay_input_ranges=pay)]})])
+            adapter, clock = build("greenhouse", net)
+            job = run(adapter, net, clock)[0][0]
+            self.assertEqual(job_validation.base_pay_check(job, {})["status"], expected, title)
 
-    def test_national_base_evidence_with_no_period_is_visible_but_unverified(self):
+    def test_national_base_evidence_with_no_period_is_read_as_annual(self):
         body = ("&lt;div&gt;US only national base pay ranges&lt;/div&gt;"
                 "&lt;div&gt;$128,000&amp;mdash;$160,000 USD&lt;/div&gt;")
         pay = [{"min_cents": 12800000, "max_cents": 16000000, "currency_type": "USD",
@@ -217,14 +218,8 @@ class GreenhouseTests(unittest.TestCase):
         adapter, clock = build("greenhouse", net)
         job = run(adapter, net, clock)[0][0]
         result = job_validation.screen(job, profile=candidate_profile.defaults())
-        self.assertEqual(result["pay"]["status"], "unverified")
-        self.assertEqual(result["pay"]["target_status"], "unknown")
-        self.assertEqual(result["pay"]["region_status"], "unknown")
-        self.assertNotIn("low", result["pay"])
-        self.assertNotIn("high", result["pay"])
-        self.assertIn("$128,000", result["pay"]["evidence"])
-        self.assertIn("verify its pay period", result["pay"]["detail"])
-        self.assertEqual(result["lane"], "needs_review")
+        self.assertEqual((result["pay"]["status"], result["pay"]["basis"]), ("below", "base"))
+        self.assertEqual((result["pay"]["low"], result["pay"]["high"]), (128000, 160000))
 
     def test_a_missing_board_is_reported_as_missing_not_empty(self):
         for answer in (http_error(404), {"message": "not a board"}):
@@ -326,7 +321,7 @@ class AshbyTests(unittest.TestCase):
         self.assertNotIn("base salary range", job["description"].casefold())
         self.assertEqual(job_validation.base_pay_check(job, {})["status"], "unverified")
 
-    def test_listed_postings_preserve_salary_without_inventing_base(self):
+    def test_listed_salary_is_used_but_flagged_as_not_labelled_base(self):
         net = Net([("ashbyhq", {"jobs": [ashby_job(1, compensation=SALARY), ashby_job(2, isListed=False)]})])
         adapter, clock = build("ashby", net)
         jobs, coverage, _ = run(adapter, net, clock)
@@ -334,7 +329,8 @@ class AshbyTests(unittest.TestCase):
         job = jobs[0]
         self.assertEqual(job["structured_pay"], {"min": 200000, "max": 240000, "currency": "USD", "interval": "year"})
         self.assertEqual((job["workplace"], job["location"]), ("remote", "Remote - United States; Dallas, TX"))
-        self.assertEqual(job_validation.base_pay_check(job, {})["status"], "unverified")
+        pay = job_validation.base_pay_check(job, {})
+        self.assertEqual((pay["status"], pay["basis"]), ("meets", "published_salary"))
         self.assertIn("includeCompensation=true", net.urls()[0])
 
     def test_explicit_annual_base_in_description_remains_verified(self):

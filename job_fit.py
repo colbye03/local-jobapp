@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.12"
+ENGINE_VERSION = "fit-2.0"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -959,8 +959,10 @@ def _score_compensation(ctx):
     high = low if high is None else high
     anchor = {"low": low, "mid": (low + high) / 2, "high": high}[settings["band_anchor"]]
     minimum, target, top = settings["minimum_base"], settings["target_base"], settings["priority_base"]
-    if pay["status"] == "below" or anchor < minimum:
+    if pay["status"] == "below" or anchor < minimum and high < target:
         score, tier = (10.0 if pay["status"] == "below" else 25.0), f"below your {_money(minimum)} minimum"
+    elif anchor < minimum:
+        score, tier = 60.0, f"below your minimum, although the band reaches your {_money(target)} target"
     elif anchor >= top:
         score, tier = 100.0, f"at or above your {_money(top)} priority base"
     elif anchor >= target:
@@ -976,15 +978,20 @@ def _score_compensation(ctx):
     cat.data = {"low": low, "high": high, "anchor": settings["band_anchor"], "anchor_value": anchor}
     if pay["status"] == "overlaps":
         ctx.caution("pay_overlaps", f"The posted band {band} crosses your {_money(minimum)} minimum; "
-                                    "confirm what they can offer.")
-    if low < target:
+                                    "confirm what they can offer.", caps=high < target)
+    if pay.get("basis") == "published_salary":
+        ctx.caution("pay_basis", "The employer publishes a salary range without calling it base pay; confirm it is "
+                                 "base salary.", caps=False)
+    if high < target:
         ceiling = settings["below_target_recommendation"]
-        text = (f"The published band starts below your {_money(target)} base target; the maximum is not "
-                "guaranteed. Confirm the offerable base.")
+        text = f"The published band does not reach your {_money(target)} base target."
         if ceiling == "NEEDS VERIFICATION":
             ctx.block("pay_below_target", text)
         else:
             ctx.caution("pay_below_target", text, caps=ceiling == "MAYBE")
+    elif low < target:
+        ctx.caution("pay_starts_below_target", f"The band reaches your {_money(target)} target but starts lower; "
+                                               "confirm the offerable base.", caps=False)
     return cat
 
 

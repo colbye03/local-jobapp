@@ -13,6 +13,7 @@ import applied_jobs
 import employer_registry
 import job_fit
 import job_product
+import job_validation
 import lifecycle_sync
 
 LIMIT = 100
@@ -103,7 +104,7 @@ def evidence(key, latest, database, reviews_path):
 def row(rank, job, safe_url, hidden):
     fit, key = job["fit"], job["job_key"]
     pay = job.get("validation", {}).get("pay", {})
-    pay_label = f"${pay['low']:,}–${pay['high']:,} base" if "low" in pay and "high" in pay else "Base unverified"
+    pay_label = job_validation.pay_band(pay) or "Base unverified"
     version = fit.get("engine_version")
     stale = (f'<span class="history-stale">Scored by {esc(version)}; current engine is {esc(job_fit.ENGINE_VERSION)}. '
              f'Rescreen with the next search.</span>' if version != job_fit.ENGINE_VERSION else "")
