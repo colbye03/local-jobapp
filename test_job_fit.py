@@ -189,6 +189,61 @@ class CorpusTests(unittest.TestCase):
 
 
 class QualificationAlignmentTests(unittest.TestCase):
+    def test_footer_headings_end_qualification_sections_and_later_explicit_requirements_resume(self):
+        requirement = "Experience with Python plus SQL."
+        authorization = "Must be legally authorized to work in the United States."
+        legal = "Security clearance is required for customer deployments."
+        body = (
+            "What you’ll need to be successful\n" + requirement + "\n"
+            "Compensation and Benefits\n"
+            "The employer offers paid time off and a stock program.\n"
+            "What are you waiting for!\n"
+            "Learn more about working here on our LinkedIn page.\n"
+            "Protect yourself from fraudulent recruitment activity\n"
+            "Example will never ask you for payment during the hiring process.\n"
+            "Required Qualifications\n" + authorization + "\n" + legal
+        )
+        self.assertEqual(job_fit.extract_lines(body), [
+            {"text": requirement, "kind": "required"},
+            {"text": authorization, "kind": "required"},
+            {"text": legal, "kind": "required"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                         [requirement, authorization, legal])
+
+    def test_fraud_footer_heading_without_compensation_does_not_consume_role_requirements(self):
+        body = ("Qualifications\n"
+                "Experience evaluating compensation and benefits platforms is required.\n"
+                "Protect yourself from fraudulent recruitment activity\n"
+                "Example will never ask you for payment during the hiring process.\n"
+                "Preferred Qualifications\n"
+                "Familiarity with privacy and security programs is preferred.\n"
+                "Required Qualifications\n"
+                "Must maintain a security clearance for customer deployments.")
+        lines = job_fit.extract_lines(body)
+        self.assertEqual(lines, [
+            {"text": "Experience evaluating compensation and benefits platforms is required.", "kind": "required"},
+            {"text": "Familiarity with privacy and security programs is preferred.", "kind": "preferred"},
+            {"text": "Must maintain a security clearance for customer deployments.", "kind": "required"},
+        ])
+        self.assertEqual(job_validation.qualification_check({"description": body})["required"], [
+            "Experience evaluating compensation and benefits platforms is required.",
+            "Must maintain a security clearance for customer deployments.",
+        ])
+
+    def test_explicit_recruiting_and_company_footer_headings_are_section_boundaries(self):
+        requirement = "Experience investigating recruitment fraud is required."
+        later = "Must be legally authorized to work in the United States."
+        for heading in ("Recruitment fraud", "About working here:", "Follow us on LinkedIn"):
+            with self.subTest(heading=heading):
+                body = (f"Qualifications\n{requirement}\n{heading}\n"
+                        "Explore the employer's careers and social media pages.\n"
+                        f"Required Qualifications\n{later}")
+                self.assertEqual(job_fit.extract_lines(body), [
+                    {"text": requirement, "kind": "required"}, {"text": later, "kind": "required"}])
+                self.assertEqual(job_validation.qualification_check({"description": body})["required"],
+                                 [requirement, later])
+
     def test_foreign_only_role_is_excluded_without_clearing_history(self):
         body = ("Available Locations\nSwitzerland\nResponsibilities\n"
                 "Design architecture workshops for enterprise clients.\nRequirements\n"

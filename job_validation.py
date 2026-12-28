@@ -130,6 +130,12 @@ NEXT_HEADING = re.compile(
     r"this role (?:is|will)|how to apply|the pay range|job details|responsibilities|"
     r"personal attributes|leveling)\b", re.I,
 )
+NON_QUALIFICATION_SECTION_HEADING = re.compile(
+    r"^(?:compensation\s+(?:and|&)\s+benefits|"
+    r"protect yourself from fraudulent recruitment activity|"
+    r"recruitment (?:fraud|scams?)|about working (?:here|at (?:us|our company))|"
+    r"follow us on linkedin)\s*:?\s*$", re.I,
+)
 OPTIONAL_QUALIFICATION = re.compile(
     r"\b(?:preferred|preferably|ideally|bonus|nice to have|(?:a |strong |big )plus|"
     r"not\s+(?:strictly\s+)?(?:required|mandatory))\b", re.I,
@@ -556,8 +562,9 @@ def qualification_check(job):
             continue
         if not started:
             continue
-        if NEXT_HEADING.search(line):
-            break
+        if NEXT_HEADING.search(line) or NON_QUALIFICATION_SECTION_HEADING.fullmatch(line):
+            started = False
+            continue
         if QUALIFICATION_BOILERPLATE.search(line):
             continue
         if len(line) >= 12 and qualification_is_required(line, default_required):

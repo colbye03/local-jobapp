@@ -2,6 +2,21 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
+**Historical development validation: qualification-section boundary follow-up (fit-1.6).** Compensation-and-benefits and
+explicit recruitment-fraud/company-footer headings now end a qualification section. A later explicit
+qualification heading can start another section, preserving mandatory legal or security requirements
+and optional skills. The parser does not claim to recognize every possible employer footer.
+
+On the retained Dataiku posting saved by the deployed fit-1.5 run, required scoring lines changed
+from 22 to 9, removing 13 compensation and recruiting-footer lines; its local replay total changed
+from 76 to 79, while the provisional MAYBE and location/history blockers stayed unchanged. The
+other eight saved postings retained their extracted lines, scores and blockers. A separate replay of
+the retained Dataiku response could not recognize its encoded curly-apostrophe heading in either
+version, so it is not evidence that the footer correction works for that differently decoded input.
+These are development comparisons with an unverified corpus, not verified candidate qualifications
+or an accuracy estimate. During those development checks, no employer fetch, LLM request,
+production rescreen or deployment was performed.
+
 Reference deployment: a GMKtec M6 Ultra mini PC, Ubuntu on WSL, CPU-only inference. Everything below that mentions "live" ran there.
 
 ## Evidence you can reproduce

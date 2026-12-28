@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.5"
+ENGINE_VERSION = "fit-1.6"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -526,6 +526,8 @@ SKILL_LINE_WEIGHT = {"required": 2.0, "preferred": 1.5, "responsibility": 1.0, "
 
 def _heading_kind(line):
     stripped = line.rstrip().rstrip(":").strip()
+    if job_validation.NON_QUALIFICATION_SECTION_HEADING.fullmatch(stripped):
+        return "ignore"
     qualification = job_validation.qualification_heading_kind(stripped)
     if qualification:
         return qualification
