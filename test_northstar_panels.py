@@ -16,10 +16,12 @@ import career_analytics
 import dashboard_auth
 import discovery_metrics
 import feedback_loop
+import job_fit
 import job_dashboard
 import job_product
 import lifecycle_sync
 import northstar_panels
+from test_job_fit import CORPUS
 from test_job_product import job
 
 HEALTH = {"server": "ready", "model": {"file": "qwen-3b.gguf", "size": 2_000_000_000, "sha256": "ab" * 32,
@@ -76,6 +78,27 @@ class PanelTests(unittest.TestCase):
         self.assertIn("Application history is unverified", page)
         self.assertNotIn("Verified from your résumé evidence", page)
         self.assertIn("Verified from your résumé evidence", northstar_panels.fit_breakdown(job))
+
+    def test_keyed_fit_panel_shows_computed_clearance_blocker_without_heavy_breakdown(self):
+        posting = sample_job(
+            2,
+            description=("Eligible to obtain an active Public Trust, Secret or Top Secret clearance is required.\n"
+                         "Required Qualifications\nExperience designing Azure data platforms is required."),
+            validation={"lane": "needs_review", "requirements": {
+                "required": ["Experience designing Azure data platforms is required."],
+                "clearance_prerequisites": [{"kind": "eligibility", "text":
+                    "Eligible to obtain an active Public Trust, Secret or Top Secret clearance is required."}],
+            }},
+            application_status="user_not_applied",
+        )
+        posting["fit"] = job_fit.evaluate(posting, candidate_profile.defaults(), CORPUS)
+        self.assertIn("clearance_unresolved", [item["code"] for item in posting["fit"]["blockers"]])
+        page = northstar_panels.render_fit(posting)
+        self.assertIn("posting states a clearance prerequisite", page)
+        self.assertIn("not necessarily holding one", page)
+        self.assertIn("confirm you meet it before applying", page)
+        self.assertNotIn("a plus", page)
+        self.assertNotIn("Verified from your résumé evidence", page)
 
     def test_unavailable_fit_says_so_instead_of_inventing_a_score(self):
         page = northstar_panels.render_fit({"fit": {"available": False, "recommendation": "NEEDS VERIFICATION",

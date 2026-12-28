@@ -786,6 +786,141 @@ class ValidationTests(unittest.TestCase):
                 self.assertEqual(result["requirements"]["travel_flag"], flagged)
                 self.assertIn("Equity", result["pay"]["other_components"])
 
+    def test_explicit_clearance_eligibility_before_headings_stays_unresolved_and_distinct_from_holding(self):
+        statement = ("*Please note: this role requires the elligibility to obtain an active Public Trust, "
+                     "Secret or Top Secret clearance.")
+        body = (statement + " This role is part of the Professional Services team and requires 25% travel "
+                "to customer sites as needed.\nAnnual base salary is $190,000 to $225,000 USD.\nWhat we look for:\n"
+                "5+ years experience in software engineering, data engineering, or data platforms & analytics\n"
+                "Preferred qualifications:\nExperience with Databricks or equivalent data products")
+        original = employer_job()
+        baseline = job_validation.screen({**original, "description": body.replace(statement, "")})
+        result = job_validation.screen({**original, "description": body})
+        requirements = result["requirements"]
+        self.assertEqual(baseline["lane"], "shortlist")
+        self.assertEqual(baseline["requirements"]["clearance_prerequisites"], [])
+        self.assertEqual(requirements["required"], baseline["requirements"]["required"])
+        self.assertEqual(requirements["clearance_prerequisites"],
+                         [{"kind": "eligibility", "text": statement[1:]}])
+        self.assertEqual(requirements["work_authorization"], statement[1:])
+        self.assertFalse(any("clearance" in line for line in requirements["required"]))
+        self.assertEqual(result["lane"], "needs_review")
+        self.assertTrue(any("not necessarily holding one" in blocker and statement[1:] in blocker
+                            for blocker in result["blockers"]))
+        for text, kind in (
+            ("Applicants must hold an active Secret clearance.", "held"),
+            ("Must be a U.S. citizen and hold an active TS/SCI clearance.", "held"),
+            ("Candidates must be able to obtain and maintain a Secret clearance.", "eligibility"),
+            ("Employment is contingent upon obtaining a security clearance.", "eligibility"),
+            ("Security clearance is required for customer deployments.", "unspecified"),
+            ("Active clearance is required (TS preferred).", "held"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([item["kind"] for item in job_validation.clearance_prerequisites(text)], [kind])
+        self.assertTrue(any("already be held" in job_validation.clearance_blocker(item)
+                            for item in job_validation.clearance_prerequisites("Must hold an active Secret clearance.")))
+
+    def test_optional_negated_conditional_and_public_sector_clearance_language_is_not_a_prerequisite(self):
+        original = employer_job()
+        for text in (
+            "Active Secret clearance is a plus.",
+            "Secret clearance preferred but not required.",
+            "Ability to obtain a Secret clearance is preferred.",
+            "No security clearance is required for this role.",
+            "This role does not require a security clearance.",
+            "Security clearance may be required for some customer engagements.",
+            "We serve public sector customers and support federal agencies.",
+            "Experience with public sector customers is required.",
+            "Our public sector customers require security clearances for on-site work.",
+            "We help customers meet security clearance requirements.",
+            "Clearance-eligible candidates are welcome to apply.",
+        ):
+            with self.subTest(text=text):
+                result = job_validation.screen({**original, "description": original["description"] + "\n" + text})
+                self.assertEqual(result["requirements"]["clearance_prerequisites"], [])
+                self.assertEqual(result["lane"], "shortlist")
+                self.assertFalse(any("clearance prerequisite" in blocker for blocker in result["blockers"]))
+        required = ("Required Qualifications\n- Active TS/SCI clearance\n"
+                    "- Experience supporting customers with security clearance requirements\n"
+                    "- US government security clearance of secret or above\n"
+                    "- Knowledge of clearance processes for customer sites\n"
+                    "- 5+ years of data engineering")
+        listed = job_validation.qualification_check({"description": required})
+        self.assertEqual([(item["kind"], item["text"]) for item in listed["clearance_prerequisites"]], [
+            ("held", "Active TS/SCI clearance"),
+            ("unspecified", "US government security clearance of secret or above")])
+        self.assertEqual(listed["required_count"], 5)
+        optional = job_validation.qualification_check({"description": required.replace(
+            "Required Qualifications", "Preferred Qualifications")})
+        self.assertEqual(optional["clearance_prerequisites"], [])
+        self.assertEqual(job_validation.clearance_prerequisites(
+            "Our customers need Top Secret clearance, so you must hold a Secret clearance.")[0]["kind"], "held")
+        long_clause = job_validation.clearance_prerequisites(
+            "Awareness of " + "technology trends " * 30 + "This position requires an active Secret clearance.")
+        self.assertEqual(len(long_clause), 1)
+        self.assertLessEqual(len(long_clause[0]["text"]), 310)
+        self.assertTrue(long_clause[0]["text"].endswith("requires an active Secret clearance."))
+        self.assertEqual(job_validation.clearance_prerequisites(
+            "Working with federal customers, this role requires an active Secret clearance.")[0]["kind"], "held")
+
+    def test_clearance_conditions_negations_and_experience_phrases_are_not_the_candidates_own_prerequisite(self):
+        for text, required in (
+            ("Ability to obtain a Secret clearance may be required.", False),
+            ("Candidates must obtain a Secret clearance if required.", False),
+            ("If required, candidates must hold an active Secret clearance.", False),
+            ("This role may require an active Secret clearance.", False),
+            ("Active Secret clearance is not required.", True),
+            ("Security clearance: Not required.", True),
+            ("Experience supporting customers with security clearance requirements is required.", True),
+            ("This position requires experience supporting customers with Top Secret clearance.", False),
+            ("Experience obtaining and maintaining security clearances is required.", True),
+            ("Strong understanding of how customers obtain a clearance is required.", False),
+        ):
+            with self.subTest(text=text, required=required):
+                self.assertEqual(job_validation.clearance_prerequisites(text, (text,) if required else ()), [])
+        for text, kind in (
+            ("Applicants must hold a Secret clearance and may be required to travel.", "held"),
+            ("Must hold a Secret clearance, though a TS clearance is not required.", "held"),
+            ("Must have 5+ years of experience and hold an active Secret clearance.", "held"),
+            ("Experience with Azure is required and you must hold an active Secret clearance.", "held"),
+            ("Customers need Top Secret clearance, so you must hold a Secret clearance.", "held"),
+            ("This position requires U.S. citizenship and the ability to obtain and maintain a U.S. "
+             "government security clearance.", "eligibility"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([item["kind"] for item in job_validation.clearance_prerequisites(text)], [kind])
+        bare = "US government security clearance of secret or above"
+        self.assertEqual([item["text"] for item in job_validation.clearance_prerequisites(bare, (bare,))], [bare])
+
+    def test_clearance_kind_and_requirement_are_bound_to_the_mention_they_govern_across_contrasts(self):
+        for text in (
+            "Active Secret clearance is a plus, but AWS experience is required.",
+            "Secret clearance preferred, but five years of experience is required.",
+            "Active Secret clearance is a plus and AWS experience is required.",
+            "Five years of experience is required, though an active Secret clearance is a plus.",
+            "Eligibility to obtain a Secret clearance is a plus; five years of experience is required.",
+        ):
+            for required in (False, True):
+                with self.subTest(text=text, required=required):
+                    self.assertEqual(job_validation.clearance_prerequisites(text, (text,) if required else ()), [])
+        for text, kind in (
+            ("Must hold a Secret clearance, but eligibility to obtain a TS clearance is not required.", "held"),
+            ("Eligibility to obtain a Secret clearance is preferred, but an active TS clearance is required.", "held"),
+            ("Must hold a Secret clearance and eligibility to obtain a TS clearance is not required.", "held"),
+            ("Active Secret clearance is required and Top Secret clearance is preferred.", "held"),
+            ("Secret clearance preferred and an active TS clearance is required.", "held"),
+            ("Must hold a Secret clearance (TS a plus).", "held"),
+            ("Candidates must hold an active Secret clearance, ideally TS.", "held"),
+            ("Must have experience with customer clearance processes and hold an active Secret clearance.", "held"),
+            ("Must have a degree but also hold a Secret clearance.", "held"),
+            ("Candidates must be eligible to obtain a Secret clearance and hold an active TS clearance.",
+             "eligibility"),
+        ):
+            for required in (False, True):
+                with self.subTest(text=text, required=required):
+                    found = job_validation.clearance_prerequisites(text, (text,) if required else ())
+                    self.assertEqual([(item["kind"], item["text"]) for item in found], [(kind, text)])
+
     def test_priority_ranks_texas_remote_and_dfw_hybrid_ahead_of_other_locations_and_higher_pay_ahead(self):
         def priority_of(**changes):
             job = employer_job(**changes)

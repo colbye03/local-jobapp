@@ -730,6 +730,29 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(evaluate(make_job(application_status="user_not_applied"))["recommendation"], "APPLY")
         self.assertEqual(evaluate(make_job(), application_status="possible")["recommendation"], "NEEDS VERIFICATION")
 
+    def test_explicit_clearance_prerequisite_survives_resolved_history_and_is_not_a_score_clamp(self):
+        statement = "Please note: this role requires eligibility to obtain an active Secret clearance."
+        clear = make_job(description=description(extra=statement))
+        optional = make_job(description=description(extra="Active Secret clearance is a plus."))
+        self.assertEqual(clear["validation"]["lane"], "needs_review")
+        self.assertEqual(optional["validation"]["lane"], "shortlist")
+        baseline = evaluate(optional)
+        self.assertEqual(baseline["recommendation"], "APPLY")
+        self.assertNotIn("clearance_unresolved", codes(baseline["blockers"]))
+        for status in ("user_not_applied", "unknown"):
+            with self.subTest(status=status):
+                result = evaluate(clear, application_status=status)
+                self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
+                self.assertEqual(result["provisional"], "APPLY")
+                self.assertFalse(result["priority"])
+                self.assertEqual(result["total"], baseline["total"])
+                self.assertEqual("history_unverified" in codes(result["blockers"]), status == "unknown")
+                self.assertIn("clearance_unresolved", codes(result["blockers"]))
+        blocker = next(item for item in evaluate(clear)["blockers"] if item["code"] == "clearance_unresolved")
+        self.assertIn("not necessarily holding one", blocker["text"])
+        self.assertIn(statement, blocker["text"])
+        self.assertEqual(evaluate(clear, application_status="confirmed")["recommendation"], "ALREADY APPLIED")
+
     def test_unverified_location_or_posting_needs_verification(self):
         aggregator = make_job(source="LinkedIn", employer_posting=False, location="Dallas, TX")
         result = evaluate(aggregator)

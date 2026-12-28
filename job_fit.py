@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.6"
+ENGINE_VERSION = "fit-1.7"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -1299,6 +1299,8 @@ def _apply_gates(ctx, status, style, short):
         ctx.exclude("validation_exclusion", v.get("exclusion") or "The posting failed validation.")
     if status not in {"confirmed", "user_not_applied"}:
         ctx.block("history_unverified", _history_text(status))
+    for item in v["requirements"].get("clearance_prerequisites") or []:
+        ctx.block("clearance_unresolved", job_validation.clearance_blocker(item))
     flag = (job.get("user_review") or {}).get("flag") if isinstance(job.get("user_review"), dict) else None
     if flag:
         ctx.block("user_flagged", f"Your '{_clip(str(flag), 40)}' correction needs review.")

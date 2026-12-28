@@ -158,6 +158,39 @@ TRAVEL = re.compile(
     rf"(?:up to\s+)?{TRAVEL_PERCENTAGE}\s+(?:of (?:your |the )?time\s+)?(?:in[- ]person\s+)?travel)(?!\w)|"
     r"\b(?:no travel (?:is )?required|no travel)\b", re.I,
 )
+CLEARANCE_MENTION = re.compile(r"\bclearances?\b", re.I)
+CLEARANCE_NOT_STATED = re.compile(
+    r"\b(?:no|without|not\s+(?:an?|any))\s+(?:[\w/-]+\s+){0,4}?clearances?\b|"
+    r"\b(?:does|do|will)(?:\s+not|n['\u2019]t)\s+(?:\w+\s+){0,3}?(?:require|need)\b|"
+    r"\bnot\s+(?:strictly\s+)?(?:required|mandatory|necessary|needed)\b|"
+    r"\b(?:may|might|could|can)\s+(?:also\s+)?(?:be\s+)?(?:\w+\s+){0,2}?(?:require|required|need|needed)\b|"
+    r"\b(?:if|when|where)\s+(?:required|needed|applicable|necessary)\b|"
+    r"\b(?:customers?|clients?|agencies|partners?|users?)\s+(?:(?:that|who|which|often|typically|also|sometimes)\s+)*"
+    r"(?:requires?|need\w*)\b", re.I,
+)
+CLEARANCE_MANDATORY = re.compile(
+    r"\b(?:requires?|required|must|mandatory|prerequisite|condition of employment|contingent\s+(?:up)?on)\b", re.I)
+CLEARANCE_ABILITY = re.compile(
+    r"\b(?:(?:able|ability)\s+to\s+(?:obtain|hold|maintain)|el+igib\w+\s+(?:to|for)\s+(?:obtain|hold|maintain|receive))\b",
+    re.I)
+CLEARANCE_ELIGIBILITY = re.compile(
+    r"\bel+igib\w+|\b(?:able|ability|willing\w*)\s+to\s+(?:obtain|get|receive|qualify)|\bobtain(?:ing)?\b", re.I)
+CLEARANCE_HELD = re.compile(r"\b(?:active|current(?:ly)?|existing|valid|hold(?:s|ing)?|possess\w*|maintain\w*)\b", re.I)
+CLEARANCE_EXPERIENCE = re.compile(
+    r"(?:experience|familiarity|knowledge|understanding|expertise|exposure|proficiency|track record|working|"
+    r"work|support\w*)\b", re.I)
+CLEARANCE_CLAUSES = re.compile(r"(?<=[.!?])(?<!U\.S\.)(?<!e\.g\.)(?<!i\.e\.)\s+|;\s*|\s+[|\u2022\u00b7]\s+")
+CLEARANCE_LEADING_CONDITION = re.compile(r"^\W*(?:if|when|where)\s+(?:required|needed|applicable|necessary)\s*,", re.I)
+CLEARANCE_SCOPE_BREAK = re.compile(r"[,;]|\b(?:and|but|or)\b", re.I)
+CLEARANCE_CONTRAST = re.compile(
+    r"\b(?:but(?!\s+also\b)|though|although|however|whereas)\b|,\s*while\b|"
+    r",\s*(?:(?:and|or)\s+)?(?:ideally|preferably|preferred|bonus|nice to have)\b", re.I)
+CLEARANCE_PAIR_BREAK = re.compile(
+    r"[,;]|\b(?:and|or)\b(?!\s+(?:also\s+)?(?:hold|have|possess|obtain|maintain)\b)", re.I)
+CLEARANCE_EXPERIENCE_NOUN = re.compile(
+    r"\b(?:experience|familiarity|knowledge|understanding|expertise|exposure|proficiency|track record)\b", re.I)
+CLEARANCE_OWN_ACTION = re.compile(
+    r"[,;]|\b(?:must|shall|need to|have to)\b|\b(?:and|or)\s+(?:also\s+)?(?:hold|have|possess|obtain|maintain)\b", re.I)
 OTHER_CHECKS = {
     "work_authorization": r"\b(?:security clearance|U\.S\. citizenship|US citizen|visa sponsorship|work authorization)\b",
     "interview": r"\b(?:live coding|coding interview|coding assessment|technical interview|take-home exercise)\b",
@@ -549,6 +582,101 @@ def qualification_is_required(line, default_required=False):
         len(clause.strip()) >= 12 and not OPTIONAL_QUALIFICATION.search(clause) for clause in clauses))
 
 
+def _clearance_segments(clause):
+    """Parts of a clause that each state their own clearance: a contrast ("but", "though", ", ideally")
+    always starts a new part, and so does the first and/or/comma between two clearance mentions, so a
+    marker or kind word is only ever read next to the mention it governs."""
+    mentions = list(CLEARANCE_MENTION.finditer(clause))
+    cuts = {match.start() for match in CLEARANCE_CONTRAST.finditer(clause)}
+    for first, second in zip(mentions, mentions[1:]):
+        if not any(first.end() <= cut < second.start() for cut in cuts):
+            gap = CLEARANCE_PAIR_BREAK.search(clause, first.end(), second.start())
+            if gap:
+                cuts.add(gap.start())
+    edges = [0, *sorted(cuts), len(clause)]
+    return [part for part in (clause[low:high] for low, high in zip(edges, edges[1:]))
+            if CLEARANCE_MENTION.search(part)]
+
+
+def _clearance_piece(text, position):
+    low, high = 0, len(text)
+    for separator in CLEARANCE_SCOPE_BREAK.finditer(text):
+        if separator.end() <= position:
+            low = separator.end()
+        elif separator.start() >= position:
+            high = separator.start()
+            break
+    return text[low:high]
+
+
+def _own_clearance_mentions(clause):
+    """Mentions that state the candidate's own unconditional clearance, not a negated, conditioned,
+    customer-directed or experience-phrase mention."""
+    limits = [match.span() for match in CLEARANCE_NOT_STATED.finditer(clause)]
+    kept = []
+    for mention in CLEARANCE_MENTION.finditer(clause):
+        start, end = mention.span()
+        if any(low < end and start < high
+               or 0 <= start - high <= 40 and not CLEARANCE_SCOPE_BREAK.search(clause[high:start])
+               or 0 <= low - end <= 40 and not CLEARANCE_SCOPE_BREAK.search(clause[end:low])
+               for low, high in limits):
+            continue
+        noun = None
+        for noun in CLEARANCE_EXPERIENCE_NOUN.finditer(clause[:start]):
+            pass
+        if noun and start - noun.end() <= 100 and not CLEARANCE_OWN_ACTION.search(clause[noun.end():start]):
+            continue
+        kept.append(mention)
+    return kept
+
+
+def clearance_prerequisites(description, required=()):
+    """Unconditional clearance statements in the posting; eligibility to obtain one is not holding one."""
+    sectioned_lines = set(required)
+    found = []
+    for raw in str(description or "").splitlines():
+        line = raw.strip().lstrip("- ").rstrip(":")
+        sectioned = line[:400] in sectioned_lines
+        for clause in CLEARANCE_CLAUSES.split(line):
+            if CLEARANCE_LEADING_CONDITION.match(clause):
+                continue
+            kinds = set()
+            for segment in _clearance_segments(clause):
+                mentions = _own_clearance_mentions(segment)
+                if not mentions:
+                    continue
+                piece = _clearance_piece(segment, mentions[0].start())
+                if OPTIONAL_QUALIFICATION.search(piece) and not CLEARANCE_MANDATORY.search(piece):
+                    continue
+                stated = CLEARANCE_NOT_STATED.sub(" ", segment)
+                eligibility, held = CLEARANCE_ELIGIBILITY.search(stated), CLEARANCE_HELD.search(stated)
+                leading = (mentions[0].start() <= 60
+                           and not CLEARANCE_EXPERIENCE.match(segment.lstrip("-*\u2022 ,;")))
+                if (CLEARANCE_MANDATORY.search(stated)
+                        or CLEARANCE_ABILITY.search(stated) and not OPTIONAL_QUALIFICATION.search(stated)
+                        or sectioned and (eligibility or held or leading)):
+                    kinds.add("eligibility" if eligibility else "held" if held else "unspecified")
+            if not kinds:
+                continue
+            text = " ".join(clause.split()).lstrip("-*\u2022 ")
+            if len(text) > 300:
+                anchor = CLEARANCE_MENTION.search(text)
+                text = text[max(0, anchor.start() - 200):anchor.end() + 100].strip()
+            if text and all(item["text"] != text for item in found):
+                found.append({"kind": next(kind for kind in ("eligibility", "held", "unspecified") if kind in kinds),
+                              "text": text})
+    return found[:3]
+
+
+def clearance_blocker(item):
+    quoted = f'The posting states a clearance prerequisite: "{item["text"]}"'
+    return quoted + {
+        "eligibility": " This reads as eligibility to obtain a clearance, not necessarily holding one; "
+                       "confirm you meet it before applying.",
+        "held": " This reads as a clearance that must already be held; confirm it before applying.",
+    }.get(item["kind"], " Confirm whether it needs a clearance already held or only eligibility to obtain one.")
+
+
 def qualification_check(job):
     description = job.get("description", "")
     started = False
@@ -570,13 +698,17 @@ def qualification_check(job):
         if len(line) >= 12 and qualification_is_required(line, default_required):
             requirements.append(line[:400])
     travel = list(TRAVEL.finditer(description))
+    checks = {label: clipped(description, match, 60) if (match := re.search(pattern, description, re.I)) else ""
+              for label, pattern in OTHER_CHECKS.items()}
+    clearance = clearance_prerequisites(description, requirements)
+    if clearance:
+        checks["work_authorization"] = clearance[0]["text"][:200]
     return {
         "required": requirements[:12], "required_count": len(requirements),
         "travel": "; ".join(clipped(description, match, 30) for match in travel)[:500],
         "travel_flag": any(float(n) > 30 for match in travel
                            for n in re.findall(r"\d+(?:\.\d+)?", match.group())),
-        **{label: clipped(description, match, 60) if (match := re.search(pattern, description, re.I)) else ""
-           for label, pattern in OTHER_CHECKS.items()},
+        "clearance_prerequisites": clearance, **checks,
     }
 
 
@@ -609,6 +741,7 @@ def screen(job, review=None, profile=None):
                         f"reach ${profile['compensation']['priority_base']:,} for selective shortlist review.")
     if requirements["travel_flag"]:
         blockers.append("Posting indicates travel over 30%; review individually.")
+    blockers.extend(clearance_blocker(item) for item in requirements["clearance_prerequisites"])
     if not requirements["required"]:
         blockers.append("Could not isolate a required-qualifications section; read the full posting.")
     if job.get("application_status") not in {"confirmed", "user_not_applied"}:
@@ -623,7 +756,8 @@ def screen(job, review=None, profile=None):
                             and (arrangement in {"remote", "hybrid"}
                                  or arrangement == "onsite"
                                  and pay.get("high", 0) >= profile["compensation"]["priority_base"])
-                            and not flag and not requirements["travel_flag"] and requirements["required"])
+                            and not flag and not requirements["travel_flag"] and requirements["required"]
+                            and not requirements["clearance_prerequisites"])
             else "needs_review")
     return {"lane": lane, "location": location, "pay": pay, "requirements": requirements,
             "posting": posting, "exclusion": exclusion, "blockers": blockers,

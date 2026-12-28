@@ -22,6 +22,7 @@ import candidate_profile
 import dashboard_auth
 import greenhouse_questions
 import job_dashboard
+import job_fit
 import job_product
 import job_validation
 import northstar_db
@@ -695,6 +696,24 @@ class ApplicationAgentRouteTests(unittest.TestCase):
         current = ui.current_job(self.f.db, job, self.f.profile, self.f.directory)
         self.assertNotIn("application_posting", current)
         self.assertTrue(agent.eligibility(current, self.f.profile))
+
+    def test_explicit_clearance_prerequisite_keeps_a_history_verified_posting_ineligible(self):
+        corpus = [{"text": "Designed enterprise data architecture and Azure governance for healthcare customers.",
+                   "source": "fictional.docx", "kind": "resume"}]
+
+        def current(statement):
+            job = posting(description=posting()["description"] + statement)
+            job["validation"] = job_validation.screen(job, profile=self.f.profile)
+            job["fit"] = job_fit.evaluate(job, self.f.profile, corpus, job["application_status"])
+            return job
+
+        clear, optional = current(""), current("Active Secret clearance is a plus.\n")
+        required = current("Please note: this role requires eligibility to obtain an active Secret clearance.\n")
+        self.assertEqual(clear["application_status"], "user_not_applied")
+        self.assertEqual([agent.eligibility(job, self.f.profile) for job in (clear, optional)], [[], []])
+        self.assertIn("clearance_unresolved", {item["code"] for item in required["fit"]["blockers"]})
+        self.assertEqual(agent.eligibility(required, self.f.profile),
+                         ["Qualification blockers require resolution; fit score cannot override them."])
 
     def test_matched_application_evidence_cannot_be_lifted_by_the_per_posting_attestation(self):
         self.f.verify()

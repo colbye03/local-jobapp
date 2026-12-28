@@ -17,6 +17,47 @@ These are development comparisons with an unverified corpus, not verified candid
 or an accuracy estimate. During those development checks, no employer fetch, LLM request,
 production rescreen or deployment was performed.
 
+**Historical development validation: clearance-prerequisite correction (fit-1.7).** An explicit, unconditional clearance
+statement is now recorded in `requirements.clearance_prerequisites` wherever it appears in the
+posting, including before any qualification heading (for example "this role requires the eligibility
+to obtain an active Public Trust, Secret or Top Secret clearance"). Each entry keeps the source
+wording and a kind: `eligibility` (eligible or able to obtain one), `held` (an active or current
+clearance) or `unspecified`; eligibility to obtain is not treated as already holding a clearance. The
+statement is shown in the screening "Work authorization / clearance" hint and open checks, becomes a
+`clearance_unresolved` fit blocker, and keeps the posting out of the evidence shortlist. Because that
+blocker does not depend on application history, resolving history alone leaves the posting NEEDS
+VERIFICATION. Scores, categories, thresholds, the extracted required lines, geography, pay, travel and
+history rules are unchanged. Optional ("a plus", "preferred"), negated ("not required", "no clearance
+required"), conditional ("may be required", "if required", "ability to obtain ... may be required"),
+customer-directed ("customers require clearance") and experience wording ("experience supporting
+customers with clearance requirements", "experience obtaining and maintaining clearances") and
+general public-sector wording are not promoted. Each clearance mention is judged on its own: a
+negation or condition only cancels the mention it governs, and the mandatory wording and the kind
+(held or eligibility) are read only from the part of the sentence that mention belongs to. That part
+ends at a contrast ("but", "though", ", ideally") or at the and/or/comma between two clearance
+mentions, so "must hold a Secret clearance, but eligibility to obtain a TS clearance is not required"
+records a held Secret clearance, "eligibility to obtain a Secret clearance is preferred, but an active
+TS clearance is required" records a held TS clearance, and "Secret clearance preferred, but five years
+of experience is required" records nothing. No citizenship, eligibility or qualification is inferred.
+Northstar has no attested clearance field, so the open check is not cleared automatically.
+Detection is keyword-based: a bare required-section line is recognized only when the clearance is
+named at its start and it is not experience wording, and a source line merged with the preceding
+unpunctuated bullet can carry that bullet in its excerpt. Mandatory wording that shares a sentence
+with a clearance mention and is not separated from it by any of those breaks is still read as
+governing it.
+
+An offline same-source, same-corpus replay of the 310 postings saved by the deployed fit-1.5 run
+compared the approved fit-1.6 files with this correction. Eight postings gained a prerequisite (six
+eligibility, one held, one unspecified), including the targeted Databricks 8657488002 posting and one
+Collibra posting with an explicitly held Top Secret clearance and no extracted requirement lines.
+No score, category score, recommendation, provisional class, evidence lane, required line, priority
+flag, exclusion, geography, pay or history changed, and every changed posting added only the
+`clearance_unresolved` blocker. Eight other clearance clauses were deliberately not promoted; all were
+preferred, encouraged or preference wording. Tightening the wording rules after review (conditional,
+negated, experience and contrast phrasings) left this replay byte-identical. This is not an accuracy estimate,
+candidate-fit validation or a production run: no employer fetch, LLM request, production rescreen or
+deployment was performed during those development checks.
+
 Reference deployment: a GMKtec M6 Ultra mini PC, Ubuntu on WSL, CPU-only inference. Everything below that mentions "live" ran there.
 
 ## Evidence you can reproduce
