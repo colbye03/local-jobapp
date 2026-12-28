@@ -42,7 +42,26 @@ jobs:
               print(f"Headless {browser.browser_type.name}: {browser.version}")
           PY
       - name: Run the test suite (no private data, credentials, network or model needed)
+        id: suite
         run: python -m unittest discover -v
+      - name: Repeat health timeout diagnostic on Python 3.14
+        if: ${{ !cancelled() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') && matrix.python-version == '3.14' }}
+        run: |
+          python - <<'PY'
+          import sys
+          import unittest
+          from test_local_inference import LocalInferenceTests
+
+          failures = 0
+          for iteration in range(1, 51):
+              test = LocalInferenceTests("test_health_timeout_does_not_start_a_second_model")
+              result = unittest.TextTestRunner(stream=sys.stdout, verbosity=0).run(test)
+              failures += len(result.failures) + len(result.errors)
+              if not result.wasSuccessful():
+                  print(f"Health timeout diagnostic iteration {iteration} failed", flush=True)
+          print(f"Health timeout diagnostic: 50 iterations, {failures} failures", flush=True)
+          sys.exit(bool(failures))
+          PY
 
   privacy:
     runs-on: ubuntu-latest

@@ -225,11 +225,38 @@ class LocalInferenceTests(unittest.TestCase):
 
     def test_health_timeout_does_not_start_a_second_model(self):
         self.server(header_delay=0.4)
-        with patch.object(local_inference, "_subprocess_complete") as process:
+        phases = {}
+        original_http, original_record = local_inference._http, local_inference._record
+
+        def timed_http(*args, **kwargs):
+            phases["health_start"] = time.monotonic()
+            try:
+                return original_http(*args, **kwargs)
+            finally:
+                phases["health_end"] = time.monotonic()
+
+        def timed_record(*args, **kwargs):
+            phases["record_start"] = time.monotonic()
+            try:
+                return original_record(*args, **kwargs)
+            finally:
+                phases["record_end"] = time.monotonic()
+
+        with patch.object(local_inference, "_subprocess_complete") as process, \
+             patch.object(local_inference, "_http", side_effect=timed_http), \
+             patch.object(local_inference, "_record", side_effect=timed_record):
             start = time.monotonic()
             with self.assertRaises(local_inference.InferenceTimeout):
                 local_inference.complete("health", task="review", timeout=0.15, database=self.database)
-            self.assertLess(time.monotonic() - start, 0.45)
+            try:
+                self.assertLess(time.monotonic() - start, 0.45)
+            except AssertionError as exc:
+                values = " ".join(
+                    f"{name}={phases[name] - start:.6f}s" if name in phases else f"{name}=missing"
+                    for name in ("health_start", "health_end", "record_start", "record_end")
+                )
+                exc.add_note(f"Timeout phases relative to test start: {values}")
+                raise
         process.assert_not_called()
         self.assertEqual(self.rows()[0]["status"], "timeout")
 
