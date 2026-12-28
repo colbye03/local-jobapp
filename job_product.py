@@ -486,6 +486,9 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
     for source_job in jobs:
         job = dict(source_job)
         key = applied_jobs.job_key(job["url"]) or job["url"]
+        if key != job["url"] and (job["url"] in known_keys or job["url"] in (reviews or {})
+                                  or job["url"] in confirmed):
+            key = job["url"]  # keep history saved before this platform had a requisition key
         job.update({
             "job_key": key,
             "new_since_previous_run": key not in known_keys,

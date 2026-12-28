@@ -26,6 +26,9 @@ IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]+$")
 MAX_PART_BYTES = 1024 * 1024
 
 
+WORKDAY_REQUISITION = re.compile(r"_((?:[a-z]{1,6}[-_]?)?\d{2,}(?:[-_]\d+)*)$")
+
+
 def job_key(url):
     try:
         parsed = urlsplit(url)
@@ -37,15 +40,30 @@ def job_key(url):
         parts = [unquote(part).lower() for part in parsed.path.strip("/").split("/") if part]
     except ValueError:
         return None
-    if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+    query = parse_qs(parsed.query)
+    if host in {"boards.greenhouse.io", "job-boards.greenhouse.io",
+                "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io"}:
         if len(parts) == 3 and parts[1] == "jobs" and all(IDENTIFIER.fullmatch(x) for x in (parts[0], parts[2])):
             return f"greenhouse:{parts[0]}:{parts[2]}"
+        if parts == ["embed", "job_app"]:
+            board, token = (query.get("for") or [""])[0].lower(), (query.get("token") or [""])[0]
+            if IDENTIFIER.fullmatch(board) and re.fullmatch(r"[0-9]+", token):
+                return f"greenhouse:{board}:{token}"
     if host in {"databricks.com", "www.databricks.com"} and parts == [
         "company", "careers", "open-positions", "job"
     ]:
-        identifiers = parse_qs(parsed.query).get("gh_jid", [])
+        identifiers = query.get("gh_jid", [])
         if len(identifiers) == 1 and re.fullmatch(r"[0-9]+", identifiers[0]):
             return f"greenhouse:databricks:{identifiers[0]}"
+    if host.endswith((".myworkdayjobs.com", ".myworkdaysite.com")):
+        return _workday_key(host, parts)
+    if host in {"jobs.smartrecruiters.com", "careers.smartrecruiters.com"} and len(parts) in {2, 3}:
+        posting = re.match(r"(\d{9,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?=-|$)", parts[1])
+        if posting and IDENTIFIER.fullmatch(parts[0]) and parts[0] != "oneclick-ui":
+            return f"smartrecruiters:{parts[0]}:{posting[1]}"
+    if host.endswith(".icims.com") and len(parts) >= 2 and parts[0] == "jobs" and re.fullmatch(r"[0-9]+", parts[1]):
+        company = re.sub(r"^(?:us)?(?:careers|jobs|external|internal)-", "", host.split(".")[0])
+        return f"icims:{company}:{parts[1]}" if IDENTIFIER.fullmatch(company) else None
     if host in {"amazon.jobs", "www.amazon.jobs"} and len(parts) == 4 and parts[:2] == ["en", "jobs"]:
         if re.fullmatch(r"[0-9]+", parts[2]) and IDENTIFIER.fullmatch(parts[3]):
             return f"amazon:{parts[2]}"
@@ -55,7 +73,8 @@ def job_key(url):
     if host == "jobs.apple.com" and len(parts) == 4 and parts[:2] == ["en-us", "details"]:
         if IDENTIFIER.fullmatch(parts[2]) and IDENTIFIER.fullmatch(parts[3]):
             return f"apple:{parts[2]}"
-    if host == "jobs.lever.co" and len(parts) == 2 and all(IDENTIFIER.fullmatch(x) for x in parts):
+    if host in {"jobs.lever.co", "jobs.eu.lever.co"} and (len(parts) == 2 or parts[2:] == ["apply"]) \
+            and all(IDENTIFIER.fullmatch(x) for x in parts[:2]):
         return f"lever:{parts[0]}:{parts[1]}"
     if host == "apply.careers.microsoft.com" and len(parts) == 3 and parts[:2] == ["careers", "job"]:
         if re.fullmatch(r"[0-9]{6,20}", parts[2]):
@@ -66,7 +85,46 @@ def job_key(url):
     if host in {"remotive.com", "www.remotive.com"}:
         if len(parts) == 3 and parts[0] == "remote-jobs" and all(IDENTIFIER.fullmatch(x) for x in parts[1:]):
             return "remotive:" + ":".join(parts[1:])
+    identifiers = query.get("gh_jid", [])
+    if len(identifiers) == 1 and re.fullmatch(r"[0-9]{4,}", identifiers[0]):
+        return f"ghjid:{identifiers[0]}"  # an employer page embedding Greenhouse, whose ids are global
     return None
+
+
+def _workday_key(host, parts):
+    marker = next((index for index, part in enumerate(parts) if part in {"job", "details"}), None)
+    if marker is None:
+        return None
+    if host.endswith(".myworkdaysite.com"):
+        tenant = parts[parts.index("recruiting") + 1] if "recruiting" in parts[:marker - 1] else ""
+    else:
+        tenant = host.split(".")[0]
+    found = [match[1] for part in parts[marker + 1:] if (match := WORKDAY_REQUISITION.search(part))]
+    if not found or not IDENTIFIER.fullmatch(tenant):
+        return None
+    repeat = re.fullmatch(r"(.*\d{3,})-\d{1,2}", found[-1])  # "-1" marks a second posting of one requisition
+    return f"workday:{tenant}:{repeat[1] if repeat else found[-1]}"
+
+
+def is_key_for(url, key):
+    """True when key is this posting's requisition key, or the URL it was saved under before it had one."""
+    canonical = job_key(url)
+    return bool(canonical) and key in (canonical, url)
+
+
+def greenhouse_number(key):
+    match = re.fullmatch(r"(?:greenhouse:[^:]+|ghjid):([0-9]+)", key or "")
+    return match[1] if match else ""
+
+
+def is_recorded(job, confirmed):
+    """True when any key that names this posting is among the confirmed application keys."""
+    url = job.get("url") or ""
+    keys = {job_key(url), job.get("job_key"), url} - {None, ""}
+    if keys & set(confirmed):
+        return True
+    numbers = {greenhouse_number(key) for key in keys} - {""}
+    return bool(numbers) and any(greenhouse_number(key) in numbers for key in confirmed)
 
 
 class LinkParser(HTMLParser):
@@ -299,7 +357,7 @@ def confirm(message_id, job, candidates, ledger):
     if not any(item["message_id"] == message_id and possible_match(item, job)
                for item in candidates.get("candidates", [])):
         raise ValueError("That job does not match the selected application email.")
-    if key in recorded_keys(ledger):
+    if is_recorded(job, recorded_keys(ledger)):
         raise ValueError("That job is already recorded as confirmed.")
     ledger.setdefault("confirmed", []).append({
         "job_key": key,

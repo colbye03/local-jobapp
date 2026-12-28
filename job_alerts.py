@@ -152,8 +152,10 @@ def canonical_secondary_link(url):
                 return source, f"https://{host}{parsed.path}"
         key = applied_jobs.job_key(f"https://{host}{parsed.path}" + (f"?{parsed.query}" if parsed.query else ""))
         if key:
-            query = f"?gh_jid={key.rsplit(':', 1)[1]}" if host.endswith("databricks.com") else ""
-            return ATS_NAMES.get(key.split(":", 1)[0], "Employer careers"), f"https://{host}{parsed.path}{query}"
+            keep = host.endswith("databricks.com") or key.startswith("ghjid:")
+            query = f"?gh_jid={key.rsplit(':', 1)[1]}" if keep else ""
+            label = "Greenhouse" if key.startswith("ghjid:") else ATS_NAMES.get(key.split(":", 1)[0])
+            return label or "Employer careers", f"https://{host}{parsed.path}{query}"
     except ValueError:
         pass
     return None

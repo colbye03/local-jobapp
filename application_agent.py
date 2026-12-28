@@ -473,7 +473,8 @@ def identity(job):
     if not company or not url:
         raise AgentError("Verified employer and canonical posting identity are required.")
     known_posting = applied_jobs.job_key(url)
-    if known_posting:
+    # Newer requisition keys are not used here, so identities already saved for those platforms stay stable.
+    if known_posting and not known_posting.startswith(("workday:", "smartrecruiters:", "icims:", "ghjid:")):
         return digest({"employer": company, "posting": known_posting})
     # Preserve requisition query parameters; discard only known tracking parameters.
     query = urlencode(sorted((key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)

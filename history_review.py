@@ -42,7 +42,7 @@ def queue(jobs):
                 or job.get("validation", {}).get("exclusion")):
             continue
         url, key = job.get("url"), job.get("job_key")
-        if not isinstance(url, str) or not isinstance(key, str) or applied_jobs.job_key(url) != key:
+        if not isinstance(url, str) or not isinstance(key, str) or not applied_jobs.is_key_for(url, key):
             continue
         total = fit.get("total")
         ranked.append(((provisional != "APPLY", -(total if isinstance(total, int) else -1), position), job))
@@ -59,7 +59,7 @@ def evidence(key, latest, database, reviews_path):
     job = next((row for row in report["jobs"] if row.get("job_key") == key), None)
     if job is None:
         raise LookupError("That job is no longer in the latest saved search.")
-    if not isinstance(key, str) or applied_jobs.job_key(job.get("url", "")) != key:
+    if not isinstance(key, str) or not applied_jobs.is_key_for(job.get("url", ""), key):
         raise ValueError("Evidence requires a recognized exact employer requisition.")
     problems = []
     entries = employer_registry.load(problems=problems)
@@ -67,7 +67,8 @@ def evidence(key, latest, database, reviews_path):
         applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
     reviews = applied_jobs.read_json(reviews_path, {})
     candidates = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
-    confirmed = key in applied_jobs.recorded_keys(ledger) or applied_jobs.review_confirms_application(reviews.get(key))
+    confirmed = applied_jobs.is_recorded(job, applied_jobs.recorded_keys(ledger)) \
+        or applied_jobs.review_confirms_application(reviews.get(key))
     matches = applied_jobs.candidate_matches_with_aliases(candidates.get("candidates", []), job, entries)
     roles = applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)
     return {

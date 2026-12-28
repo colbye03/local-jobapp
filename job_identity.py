@@ -242,6 +242,9 @@ def strong_keys(job):
         known = _posting_key(value)
         if known:
             keys.append(f"ats|{known}")
+            number = applied_jobs.greenhouse_number(known)
+            if number:
+                keys.append(f"ats|greenhouse-id:{number}")
         normal = normalise_url(value)
         if normal:
             keys.append(f"url|{normal}")

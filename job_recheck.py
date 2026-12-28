@@ -37,7 +37,7 @@ def read_public(url):
 
 def reread(job, fetch=read_public):
     key = applied_jobs.job_key(job["url"])
-    if not key or key != job["job_key"]:
+    if not applied_jobs.is_key_for(job["url"], job["job_key"]):
         raise ValueError("No exact employer requisition is available for a direct recheck.")
     parts = key.split(":")
     source = parts[0]
@@ -112,7 +112,7 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
         job = next((row for row in report["jobs"] if row["job_key"] == key), None)
         if job is None:
             raise LookupError("That job is no longer in the latest saved search.")
-        if action in {"applied", "not_applied"} and applied_jobs.job_key(job["url"]) != key:
+        if action in {"applied", "not_applied"} and not applied_jobs.is_key_for(job["url"], key):
             raise ValueError("Application status needs a recognized exact employer requisition.")
         reviews = applied_jobs.read_json(reviews_path, {})
         ledger = job_product.ledger_with_lifecycle(
@@ -120,7 +120,7 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
         entries, problems = job_product.history_aliases()
         if action == "not_applied":
-            if (key in applied_jobs.recorded_keys(ledger)
+            if (applied_jobs.is_recorded(job, applied_jobs.recorded_keys(ledger))
                     or applied_jobs.review_confirms_application(reviews.get(key))):
                 raise ValueError("This requisition has a confirmed application; a not-applied review cannot override it.")
             if job_search_agent.application_status(
@@ -172,7 +172,7 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
         for record in report["jobs"]:
             if (record is job or "validation" not in record
                     or (record.get("application_status") != "confirmed"
-                        and (record["job_key"] in confirmed
+                        and (applied_jobs.is_recorded(record, confirmed)
                              or applied_jobs.review_confirms_application(reviews.get(record["job_key"]))))):
                 job_product.apply_screening(record, candidate_data, ledger, reviews.get(record["job_key"], {}),
                                             now if record is job and (updated_posting or action == "recheck"

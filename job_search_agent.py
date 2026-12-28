@@ -523,8 +523,7 @@ def salary_evidence(description):
 
 
 def application_status(job, candidates, confirmed, role_evidence=()):
-    key = applied_jobs.job_key(job["url"])
-    if key and key in confirmed:
+    if applied_jobs.is_recorded(job, confirmed):
         return "confirmed"
     if matching_role_evidence(job, role_evidence):
         return "possible"
