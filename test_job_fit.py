@@ -1185,6 +1185,17 @@ class GeographicRestrictionDecisionTests(unittest.TestCase):
                 self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
                 self.assertIn("conflicting Texas location evidence", " ".join(codes_and_text(result)))
 
+    def test_a_modifying_party_word_does_not_hide_a_restriction_and_a_party_subject_does_not_create_one(self):
+        for statement in ("Our account managers must reside in Brelmont Province.",
+                          "Partner engineers must live in Tessmark Territory.",
+                          "Partner engineers must live in Germany."):
+            with self.subTest(statement):
+                self.assertEqual(evaluate(self.job(statement))["recommendation"], "NEEDS VERIFICATION")
+        for statement in ("Our customers must live in Florida to be eligible for the service.",
+                          "Members of our loyalty programme must reside in Tessmark Territory to redeem rewards."):
+            with self.subTest(statement):
+                self.assertEqual(evaluate(self.job(statement))["recommendation"], "APPLY")
+
     def test_a_saved_validation_from_older_rules_cannot_carry_positive_geography_into_a_new_decision(self):
         job = self.job("Applicants must be residents of Florida.")
         stale = dict(make_job(location="Remote - Texas")["validation"])

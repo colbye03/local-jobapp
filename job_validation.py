@@ -9,7 +9,7 @@ import re
 import candidate_profile
 
 # Bump when screening evidence semantics change so saved validations are recomputed, not reused.
-RULES_VERSION = "validation-1.10"
+RULES_VERSION = "validation-1.11"
 MIN_BASE = 170_000
 TARGET_BASE = 190_000
 PRIORITY_BASE = 200_000
@@ -256,7 +256,7 @@ def _remote_for_state(text, state):
 
 def _thing_scoped(text, match):
     sentence = re.split(r"[.!?;\n]", text[:match.start()])[-1]
-    return _thing_subject(sentence)
+    return _benign_subject(sentence)
 
 
 def _state_restrictions(text):
@@ -681,12 +681,30 @@ _THING_WORDS = (
     r"software|solutions?|features?|offerings?|programs?|polic(?:y|ies)|training|holidays?|leave|pension|content|data|support|"
     r"documentation|discounts?|pricing|prices?|licen[sc]es?|warrant\w+|taxe?s?|apps?|websites?|newsletters?|courses?|"
     r"webinars?|promotions?|catalogs?|shipments?|tools?|games?|subscriptions?|memberships?)")
-_THING_TAIL = re.compile(rf"\b{_THING_WORDS}\b(?:\s+[\w-]+){{0,2}}\s*$", re.I)
-_NOT_THE_ROLE = re.compile(
-    rf"\b{_THING_WORDS}\b|"
-    r"\b(?:customers?|clients?|partners?|vendors?|suppliers?|users?|members?|patients?|students?|subscribers?|"
+_PARTY_WORDS = (
+    r"(?:customers?|clients?|partners?|vendors?|suppliers?|users?|members?|patients?|students?|subscribers?|"
     r"tenants?|buyers?|prospects?|accounts?|stakeholders|colleagues|teammates|teams?|subsidiar(?:y|ies)|affiliates?|"
-    r"branches)\b(?:\s+\w+){0,3}\s*$", re.I)
+    r"branches)")
+# A noun names the subject only when it is the head of the noun phrase: nothing but auxiliaries, adverbs or a short
+# "of/in/who ..." complement may follow it. "partner engineers" and "software engineers" are headed by the person.
+_HEAD_TAIL = (r"(?:\s+(?:is|are|was|were|be|been|being|will|would|can|could|may|might|shall|should|must|do|does|did|"
+              r"has|have|had|not|never|currently|generally|typically|usually|normally|also|all|both|each|only|themselves))*"
+              r"(?:\s+(?:of|for|in|at|on|with|from|within|across|under|via|who|whom|whose|which)\b"
+              r"(?:\s+[\w'\u2019-]+){0,5})?\s*$")
+_BENIGN_HEAD = re.compile(rf"\b(?:{_THING_WORDS}|{_PARTY_WORDS})\b{_HEAD_TAIL}", re.I)
+_AGENT_HEAD = re.compile(rf"\b[\w-]{{3,}}(?:er|or|ist|ant|ian|ee)s?\b{_HEAD_TAIL}", re.I)
+# The subject of the clause itself ("benefits may vary for employees based outside ..."): a person named inside a later
+# "for/to ..." complement does not make a clause about a thing or party into a statement about who may hold the role,
+# whereas a person who is the object of an action ("asked us not to engage contractors based in ...") still does.
+_IN_COMPLEMENT = re.compile(
+    r"\b(?:for|to|of|among|between|with|from|about)\s+(?:(?:all|any|our|your|the|its|their|such|other|these|those)\s+)*"
+    r"(?:[\w'\u2019-]+\s+){0,2}$", re.I)
+_CLAUSE_BREAK = re.compile(r"[.;:!?\n]|,\s*(?:and|but|or|while|whereas|so)\b|\b(?:and|but|while|whereas)\b", re.I)
+_CLAUSE_SUBJECT = re.compile(
+    rf"^\W*(?:(?:the|our|your|their|all|any|these|those|some|each|such|other|additional|standard)\s+)*"
+    rf"(?:[\w'\u2019-]+\s+){{0,2}}?\b(?:{_THING_WORDS}|{_PARTY_WORDS})\s+"
+    r"(?:may|can|will|would|could|should|shall|must|might|do|does|did|is|are|was|were|has|have|had|vary|varies|differ|"
+    r"differs|apply|applies|include|includes|depend|depends|change|changes)\b", re.I)
 _BOUND_TO_THE_ROLE = re.compile(
     r"\b(?:roles?|positions?|jobs?|opportunit(?:y|ies)|openings?|vacanc(?:y|ies)|postings?|listings?|hir(?:e|es|ed|ing)|"
     r"recruit\w*|employ(?:ment|s|ing)?|appl(?:y|ies|ying|ications?|icants?)|candidates?|residents?|you|your|"
@@ -815,17 +833,16 @@ _PERSON_HEAD = re.compile(
     r"candidates|applicants|hires)\b(?:\s+[\w-]+){0,6}\s*$", re.I)
 
 
-def _thing_subject(subject):
-    """True when the clause's subject is a product, service, benefit or other thing rather than the role or a person."""
-    tail = _THING_TAIL.search(subject[-80:])
-    return bool(tail) and not _ROLE_WORD.search(tail.group()) and not _PERSON_SUBJECT.search(subject)
-
-
 def _benign_subject(subject):
     """The clause is about a customer, product, benefit or other party or thing, not the role or a person hired."""
-    return bool(_NOT_THE_ROLE.search(subject[-80:])) and not (
-        _PERSON_SUBJECT.search(subject) or _PERSON_HEAD.search(subject[-100:])
-        or _HIRING_OBJECT.search(subject[-80:]) or _ACTOR_PERFORMS.search(subject[-120:]))
+    tail = subject[-100:]
+    head = _BENIGN_HEAD.search(tail)
+    person = _AGENT_HEAD.search(tail)
+    adjacent = bool(head) and not _ROLE_WORD.search(head.group()) and not (person and person.start() < head.start())
+    topic = bool(_CLAUSE_SUBJECT.match(_CLAUSE_BREAK.split(subject)[-1]) and _IN_COMPLEMENT.search(tail))
+    return (adjacent or topic) and not (
+        _PERSON_SUBJECT.search(subject) or _PERSON_HEAD.search(tail) or _HIRING_OBJECT.search(subject[-80:])
+        or _ACTOR_PERFORMS.search(subject[-120:]))
 
 
 def _geo_bound(subject):
@@ -833,7 +850,8 @@ def _geo_bound(subject):
         return True
     if _benign_subject(subject):
         return False
-    return bool(_BOUND_TO_THE_ROLE.search(subject) or _UNSUBJECTED_FRAGMENT.fullmatch(subject))
+    return bool(_AGENT_HEAD.search(subject[-100:]) or _BOUND_TO_THE_ROLE.search(subject)
+                or _UNSUBJECTED_FRAGMENT.fullmatch(subject))
 
 
 def _group_direction(clause, group):
@@ -854,7 +872,7 @@ def _group_direction(clause, group):
             continue
         subject = clause[:offset + match.start()]
         if intrinsic == "hire":
-            if not _thing_subject(subject):
+            if not _benign_subject(subject):
                 return direction
         elif intrinsic or _geo_bound(subject):
             return direction

@@ -1068,6 +1068,37 @@ class GeographicRestrictionTests(unittest.TestCase):
             with self.subTest(statement):
                 self.assertTrue(job_validation.unresolved_location_requirement(statement))
 
+    def test_a_party_or_thing_word_that_only_modifies_the_hired_role_does_not_suppress_the_restriction(self):
+        for statement in ("Our account managers must reside in Brelmont Province.",
+                          "Partner engineers must live in Tessmark Territory.",
+                          "Affiliate recruiters must reside in Brelmont Province.",
+                          "Platform engineers must live in the Kellvar region.",
+                          "Software engineers must reside in Brelmont Province.",
+                          "Product managers must live in Tessmark Territory.",
+                          "Partner engineers must live in Germany.",
+                          "Software engineers must live in Germany.",
+                          "Account managers must reside in Ohio."):
+            with self.subTest(statement):
+                self.assertNotEqual(self.location(statement)["eligibility"], "verified_eligible")
+                self.assertNotEqual(self.location(statement, "Remote")["eligibility"], "verified_eligible")
+
+    def test_a_party_or_thing_that_heads_the_subject_stays_benign_for_known_and_unknown_places(self):
+        for statement in ("Our customers must live in Florida to be eligible for the service.",
+                          "Our clients must be located in Ohio to receive on-site support.",
+                          "Customers of our platform must live in Ohio to be eligible.",
+                          "Members of our loyalty programme must reside in Tessmark Territory to redeem rewards.",
+                          "Members of our community must live in Ohio to vote.",
+                          "Franchise partners must reside in Brelmont Province.",
+                          "Our customers who work with our engineers must reside in Brelmont Province.",
+                          "Our product users must reside in Brelmont Province to qualify.",
+                          "Our products are only available to residents of Brelmont Province.",
+                          "Our subsidiaries must be based in Germany.",
+                          "The below is a description of our benefits for employees in the United States, and "
+                          "benefits may vary for employees based outside the U.S.",
+                          "Benefits may vary for employees based outside the United States."):
+            with self.subTest(statement):
+                self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
+
     def test_a_regional_headline_that_may_contain_the_home_state_is_a_conflict_not_an_exclusion(self):
         statement = "This role is open to residents of Arizona only."
         self.assertEqual(self.location(statement, "Remote - Southwest")["eligibility"], "conflicting_evidence")

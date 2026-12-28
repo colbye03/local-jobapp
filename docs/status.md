@@ -2,7 +2,7 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
-**Historical development validation: geographic-restriction correction (validation-1.10 / fit-1.10, staging only).** An
+**Historical development validation: geographic-restriction correction (validation-1.11 / fit-1.11, staging only).** An
 independent review showed that explicit role restrictions in the description ("only available to residents of Florida",
 "unable to hire candidates in Texas", "a remote role based in Germany", "Remote within Germany only") still produced an
 APPLY recommendation under a Texas-remote headline. `job_validation.location_check` now reads geographic restrictions
@@ -11,8 +11,15 @@ cities, countries, regions, major foreign cities and demonyms before a person no
 cue that is bound to the role or candidate governs them (residency, "only", hiring refusal, based-in, work
 authorization, payroll or entity limits, on-site or relocation duty). Customers, partners, products, benefits,
 offices, headquarters, travel, pay-zone and salary-scope notes, soft "ideally" preferences and negated statements ("you do
-not need to be based in Ireland") are not restrictions, and a clause whose subject is a product or other thing is scoped
-out by the same rule for the legacy state regexes. Findings are negative evidence only and never verify eligibility. A
+not need to be based in Ireland") are not restrictions. One shared subject rule decides whether a clause is about the
+role or about someone or something else, for the new analyzer, the unresolved fallback and the legacy state regexes
+alike: a customer, partner, subsidiary, product or other party or thing scopes the clause out only when it is the head of
+the subject noun phrase ("our customers", "members of our loyalty programme"), or is the subject of the clause itself
+while a person appears only in a "for/of ..." complement ("benefits may vary for employees based outside the U.S."), so a
+modifier ("partner engineers", "our account managers", "software engineers") no longer hides the person who would hold
+the role. Person and agent nouns
+are recognized by form, so unusual occupations are not enumerated, but a party noun that is not on the party list, or an
+occupation that does not end in an agent suffix, can still be misjudged. Findings are negative evidence only and never verify eligibility. A
 restriction that leaves the candidate's home state out is a conflict (NEEDS VERIFICATION, with the restriction text kept)
 when the headline already claims Texas, a regional headline that may contain Texas, or a U.S.-remote headline; without
 such a headline it is a hard exclusion. A stated allowed list that names the home state, or the whole United States, no
@@ -44,7 +51,9 @@ postings became hard exclusions, and Grafana ("Located on the West Coast"), Coll
 three OpenAI ("based in our SF or NYC office"), two Snowflake and one Databricks posting became conflicts to verify. Each
 was read and judged a real restriction. Remaining limits: indirect or anaphoric statements ("those states", the country
 of a registered entity), implied on-site duty without a place anchor, FAQ answers, licensure-driven limits, unlisted
-cities, provinces and demonyms, and time-zone or "Sun Belt" style regions are not detected; detection is keyword and
+cities, provinces and demonyms, and time-zone or "Sun Belt" style regions are not detected. An unlisted place is also missed
+when no cue is bound to the role ("We require you to live in <unlisted canton>", "Candidates residing outside <unlisted
+territory> will not be considered"); detection is keyword and
 grammar based and has no semantic understanding. The remaining restriction misses are kept in
 `test_geographic_restrictions.py` as documented limitations.
 
