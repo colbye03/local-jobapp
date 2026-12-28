@@ -882,9 +882,26 @@ _LEVELS = (
     ("staff", re.compile(r"\bstaff\b", re.I)),
     ("lead", re.compile(r"\b(?:lead|leader)\b", re.I)),
     ("senior", re.compile(r"\b(?:senior|sr\b\.?|iii)\b", re.I)),
-    ("junior", re.compile(r"\b(?:junior|jr\b\.?|associate|entry[- ]level|intern|graduate|trainee)\b", re.I)),
+    ("junior", re.compile(r"\b(?:junior|jr\b\.?|associate(?!\s+(?:director|principal|partner|vice\s+president|vp|chief|"
+                          r"fellow))|entry[- ]level|intern(?:ship)?|graduate|trainee|apprentice|early[- ]career|"
+                          r"new[- ]grad)\b|\b(?:engineer|architect|consultant|developer|analyst|scientist)\s+(?:I|1)\b"
+                          r"(?![\s/&-]*(?:II|III|IV|V\b|\d))", re.I)),
     ("mid", re.compile(r"\b(?:ii|mid[- ]level|level 2)\b", re.I)),
 )
+# Job functions outside the target families. An architect, engineer or similar head noun keeps a title in scope.
+_OTHER_FUNCTION = re.compile(
+    r"\b(?:(?:product|program(?:me)?|project|portfolio|release|delivery)\s+(?:manage(?:r|ment)|coordinator|lead)|"
+    r"product\s+owner|scrum\s+master|account\s+(?:executive|manager|director)|"
+    r"(?:sales|business\s+development)\s+(?:representative|development\s+representative|rep|manager|director)|"
+    r"recruit(?:er|ing|ment)|talent\s+(?:acquisition|partner)|sourcer|marketing|communications|"
+    r"customer\s+success\s+manager|(?:ux|ui|product|graphic|visual|interaction)\s+design(?:er)?|"
+    r"accountant|accounting|financial\s+analyst|fp&a|paralegal|counsel|attorney|"
+    r"human\s+resources|people\s+partner|(?:executive|administrative)\s+assistant)\b", re.I)
+_TARGET_FUNCTION = re.compile(
+    r"\b(?:architect|engineer|consultant|scientist|developer|specialist|strategist|advisor|evangelist|"
+    r"technologist)\b", re.I)
+_GENERIC_SEGMENT = re.compile(
+    r"\W*(?:(?:senior|sr\.?|staff|principal|lead|group|associate|junior|jr\.?|global|director|manager|head)\W*)+", re.I)
 _MANAGES = re.compile(r"\b(?:direct reports?|people management|manage (?:a |the )?team of|line management|"
                       r"hire and (?:manage|develop))\b", re.I)
 _TECH_LEAD = re.compile(r"\b(?:technical (?:lead\w*|direction|strategy|guidance)|mentor\w*|thought leader\w*|"
@@ -895,6 +912,18 @@ _YEARS = re.compile(r"\b\d{1,2}\s*\+?\s*(?:-\s*\d{1,2}\s*)?years?\b[^.\n]{0,60}"
 
 def title_level(title):
     return next((level for level, pattern in _LEVELS if pattern.search(title)), "unspecified")
+
+
+def other_function(title):
+    """The out-of-scope job function a title names, or None."""
+    segments = [part for part in re.split(r"[,(|:]|\s+[-–—]\s+", str(title or "")) if part.strip()]
+    if not segments:
+        return None
+    head = segments[0]
+    if len(segments) > 1 and _GENERIC_SEGMENT.fullmatch(head):
+        head = f"{head} {segments[1]}"
+    found = _OTHER_FUNCTION.search(head)
+    return found.group() if found and not _TARGET_FUNCTION.search(head) else None
 
 
 def _score_seniority(ctx):
@@ -1304,6 +1333,11 @@ def _apply_gates(ctx, status, style, short):
                                                 "verified; confirm before applying.")
         else:
             ctx.exclude("disqualifying_phrase", f"The posting contains a disqualifying phrase: '{found.group()}'.")
+    function = other_function(ctx.title)
+    if function:
+        ctx.exclude("role_out_of_scope", f"The title is a {function.lower()} role, outside your target job families.")
+    if title_level(ctx.title) == "junior" and "junior" not in profile["seniority"]["preferred_levels"]:
+        ctx.exclude("level_below_scope", "The title is an entry or junior level role.")
     if v.get("lane") == "excluded" and not ctx.exclusions and status != "confirmed":
         ctx.exclude("validation_exclusion", v.get("exclusion") or "The posting failed validation.")
     if status not in {"confirmed", "user_not_applied"}:
