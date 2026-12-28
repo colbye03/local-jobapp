@@ -101,6 +101,9 @@ The dashboard is an installable Progressive Web App with a phone layout (bottom 
 
 `backup_northstar.py` captures code, both SQLite databases (consistent snapshots), JSON state, résumés, the installed systemd units and the model identity into one hash-verified, owner-only archive, daily at 03:30 Central. See [`docs/backup-and-recovery.md`](docs/backup-and-recovery.md) for restoring a complete installation.
 
+To stop `search-history.sqlite3` growing by megabytes per run, each search run shortens saved reports older than
+7 days (never the newest 8) to each job's identity, verdict and pay plus each source's outcome. No run is deleted.
+
 ## Measure recommendation accuracy
 
 `python eval_labels.py sample` draws 120 saved postings, spread across APPLY, MAYBE, needs-review and SKIP, into the

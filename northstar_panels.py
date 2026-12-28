@@ -247,6 +247,23 @@ def render_inference(health):
         + '</div>')
 
 
+def render_run_alert(ops):
+    """A short warning for the top of the page when the last search failed or a scheduled one never ran."""
+    if not isinstance(ops, dict) or ops.get("unavailable"):
+        return ""
+    problems = []
+    last = ops.get("last_cycle") or {}
+    if last.get("status") in ("failed", "interrupted"):
+        problems.append(f"The last search run {esc(last['status'])} ({esc(local_time(last.get('started_at')))})")
+    missed = [item for item in ops.get("missed_runs") or [] if not item.get("recovered_by")]
+    if missed:
+        problems.append(f"{len(missed)} scheduled run(s) did not happen")
+    if not problems:
+        return ""
+    return (f'<div class="notice attention" role="alert"><strong>{"; ".join(problems)}.</strong> '
+            '<a href="#agents">Details</a></div>')
+
+
 def render_operations(ops, health):
     if not isinstance(ops, dict) or ops.get("unavailable") or "sources" not in ops:
         banner = ('<div class="notice"><strong>Operations data is not available yet.</strong> It appears after the '

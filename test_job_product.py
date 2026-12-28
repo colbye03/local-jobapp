@@ -256,6 +256,31 @@ class ProductTests(unittest.TestCase):
         self.assertEqual([lead["url"] for lead in report["job_alerts"]],
                          ["https://www.linkedin.com/jobs/view/1", "https://www.metacareers.com/jobs/123456/"])
 
+    def test_old_reports_are_summarised_without_deleting_runs_or_recent_detail(self):
+        job_entry = {**job(), "job_key": "greenhouse:example:123", "description": "long text " * 500,
+                     "recommendation": "MAYBE", "fit": {"total": 70, "provisional": None},
+                     "validation": {"pay": {"low": 180000, "high": 220000}}}
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "history.sqlite3"
+            with closing(job_product.open_database(database)) as connection, connection:
+                for number, day in enumerate((1, 2, 20), 1):
+                    report = {"run_id": number, "source_coverage": {"Remotive": {"status": "searched", "matches": 3}},
+                              "jobs": [job_entry]}
+                    connection.execute("INSERT INTO runs VALUES(?, ?, ?, 'partial', ?)",
+                                       (number, f"2026-01-{day:02}T14:00:00+00:00", "end", json.dumps(report)))
+            now = "2026-01-21T00:00:00+00:00"
+            with patch.object(job_product, "FULL_REPORT_RUNS", 1):
+                self.assertEqual(job_product.compact_history(database, now), 2)
+                self.assertEqual(job_product.compact_history(database, now), 0)
+            with closing(sqlite3.connect(database)) as connection:
+                reports = [json.loads(row[0]) for row in connection.execute("SELECT report FROM runs ORDER BY id")]
+            old, recent = reports[0], reports[2]
+            self.assertEqual(old["jobs"][0]["job_key"], "greenhouse:example:123")
+            self.assertEqual((old["jobs"][0]["recommendation"], old["jobs"][0]["pay"]), ("MAYBE", [180000, 220000]))
+            self.assertNotIn("description", old["jobs"][0])
+            self.assertEqual(old["source_coverage"]["Remotive"]["status"], "searched")
+            self.assertIn("description", recent["jobs"][0])
+
     def test_refreshing_imported_resume_evidence_updates_readable_report(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -107,6 +107,18 @@ class PanelTests(unittest.TestCase):
         self.assertNotIn("/100", page)
         self.assertIn("No fit score", northstar_panels.render_fit({}))
 
+    def test_run_alert_appears_only_for_a_failed_or_unrecovered_run(self):
+        self.assertEqual(northstar_panels.render_run_alert({"unavailable": True}), "")
+        recovered = {"last_cycle": {"status": "partial"},
+                     "missed_runs": [{"recovered_by": {"status": "succeeded"}}]}
+        self.assertEqual(northstar_panels.render_run_alert(recovered), "")
+        alert = northstar_panels.render_run_alert(
+            {"last_cycle": {"status": "failed", "started_at": "2026-01-05T14:00:00+00:00"},
+             "missed_runs": [{"recovered_by": None}]})
+        self.assertIn('role="alert"', alert)
+        self.assertIn("The last search run failed", alert)
+        self.assertIn("1 scheduled run(s) did not happen", alert)
+
     def test_operations_shows_missed_runs_stale_sources_and_failures_without_trusting_text(self):
         ops = {"sources": [{"source": "AWS <b>", "last_status": "failure", "last_success_at": "2026-12-23T14:00:00+00:00",
                             "freshness": {"state": "stale", "age_seconds": 100000}, "window_start": None,

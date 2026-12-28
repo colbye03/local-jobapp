@@ -89,6 +89,41 @@ def open_database(path):
     return connection
 
 
+FULL_REPORT_DAYS, FULL_REPORT_RUNS = 7, 8
+
+
+def compact_report(report):
+    """What old history keeps: each job's identity and verdict, and each source's outcome."""
+    jobs = []
+    for job in report.get("jobs", []):
+        fit = job.get("fit") or {}
+        pay = (job.get("validation") or {}).get("pay") or {}
+        jobs.append({**{key: job.get(key) for key in ("job_key", "title", "company", "location", "url", "source",
+                                                      "recommendation", "new_since_previous_run")},
+                     "provisional": fit.get("provisional"), "fit_total": fit.get("total"),
+                     "pay": [pay.get("low"), pay.get("high")]})
+    coverage = {name: {key: item[key] for key in ("status", "matches", "kind") if key in item}
+                for name, item in (report.get("source_coverage") or {}).items()}
+    return {**{key: report.get(key) for key in ("format_version", "run_id", "started_at", "completed_at", "status",
+                                                "run_scope", "counts")},
+            "compacted": True, "source_coverage": coverage, "jobs": jobs}
+
+
+def compact_history(database, current_time=None):
+    """Summarise old saved reports so the database stops growing by megabytes per run. No row is deleted."""
+    cutoff = (datetime.fromisoformat(current_time or now()) - timedelta(days=FULL_REPORT_DAYS)).isoformat()
+    with closing(open_database(database)) as connection, connection:
+        old = connection.execute(
+            "SELECT id FROM runs WHERE started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT ?) "
+            "AND json_valid(report) AND json_extract(report, '$.compacted') IS NULL",
+            (cutoff, FULL_REPORT_RUNS)).fetchall()
+        for (run_id,) in old:
+            report = json.loads(connection.execute("SELECT report FROM runs WHERE id=?", (run_id,)).fetchone()[0])
+            connection.execute("UPDATE runs SET report=? WHERE id=?",
+                               (json.dumps(compact_report(report), ensure_ascii=False), run_id))
+    return len(old)
+
+
 def review_fingerprint(job):
     try:
         stat = model_review.MODEL.stat()
@@ -780,6 +815,10 @@ def run(database=DATABASE, latest=LATEST, lock=LOCK, employers_only=False, water
         job_search_agent.progress("phase:finalize")
         record_registry_health(coverage)
         sync_lifecycle(report, ledger, reviews, database)
+        try:
+            compact_history(database)
+        except (sqlite3.Error, ValueError) as exc:
+            print(f"Old report compaction skipped ({type(exc).__name__}).", file=sys.stderr)
         try:
             local_inference.sweep_stale_prompt_files(ROOT)
         except OSError as exc:

@@ -507,7 +507,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <button class="button quiet" id="sign-out" type="button">Sign out</button><span id="sign-out-result" aria-live="polite"></span>
 </div></header>
 <div class="content"><main class="main-content">
-<section id="overview" class="hero"><div class="hero-heading"><div>
+<section id="overview" class="hero">{extras.get("run_alert", "")}<div class="hero-heading"><div>
 <h1>Search desk</h1>
 <p class="lead"><strong>{preferred}</strong> shortlisted Texas-remote or DFW-hybrid postings in the latest search.</p>
 </div><span class="scope">Dallas–Fort Worth &nbsp;·&nbsp; Texas remote</span></div>
@@ -981,6 +981,7 @@ def panel_extras(report, db=None):
         print(f"Inference health unavailable: {type(exc).__name__}", file=sys.stderr)
         health = None
     extras["operations"] = northstar_panels.render_operations(operations, health)
+    extras["run_alert"] = northstar_panels.render_run_alert(operations)
     try:
         extras["pipeline"] = northstar_panels.render_pipeline(
             lifecycle.list_applications(db, limit=500), career_analytics.funnel(db))
