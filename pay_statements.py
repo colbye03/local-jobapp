@@ -29,7 +29,8 @@ _AMOUNT = re.compile(
 _MULTIPLIERS = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "billion": 1e9}
 _RANGE_JOIN = re.compile(
     r"^\s*(?:\*\s*)?(?:(?:per\s+(?:year|annum)|annually|/\s*(?:yr|year))\s*)?"
-    r"(?P<sep>-{1,2}|–|—|−|~|to|through|up\s+to|and)\s*(?:USD\s*)?$", re.I)
+    r"(?P<sep>-{1,2}|–|—|−|~|to|through|up\s+to|and\s+(?:goes|can\s+go|extends|rises|ranges)\s+up\s+to|and)"
+    r"\s*(?:USD\s*)?$", re.I)
 _FOREIGN = re.compile(r"\b(?:CAD|AUD|NZD|GBP|EUR|INR|SGD|CHF|HKD|JPY)\b|CA\$|C\$|A\$|AU\$|NZ\$|S\$|HK\$|£|€|₹|¥")
 
 _EXCLUSION_ASIDE = re.compile(

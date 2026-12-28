@@ -549,6 +549,16 @@ class ValidationTests(unittest.TestCase):
                 result = job_validation.location_check(employer_job(location="Remote - US", description=description))
                 self.assertNotEqual(result["status"], "verified")
 
+    def test_in_state_residence_outside_the_metro_is_not_verified(self):
+        for description, verified in (
+            ("This is a home-based position; you must live in Houston and visit customers there.", False),
+            ("This is a remote role. Candidates must live in Dallas or Houston.", True),
+            ("While some teammates work from our Austin office, this role is fully remote for anyone in the US.", True),
+        ):
+            with self.subTest(description=description):
+                result = job_validation.location_check(employer_job(location="Remote - US", description=description))
+                self.assertEqual(result["status"] == "verified", verified)
+
     def test_monthly_and_hourly_rates_are_annualized_without_excluding_hourly_roles(self):
         for description, low, high, basis in (
             ("Base pay is $17,500 to $19,000 per month.", 210000, 228000, "monthly"),

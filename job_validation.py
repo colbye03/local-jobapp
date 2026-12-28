@@ -239,24 +239,33 @@ def _state_pattern(state):
 
 
 _REMOTE_CUE = re.compile(
-    r"\bremote(?:ly)?\b|\bfrom\s+(?:your\s+(?:own\s+)?)?home\b|\bhome[\s-]based\b|\btelecommut\w*|"
-    r"\blive\s+(?:wherever|anywhere)\b", re.I)
+    r"\bremote(?:ly)?\b|\bfrom[\s-]+(?:your\s+(?:own\s+)?)?home\b|\bhome[\s-]based\b|\btelecommut\w*|"
+    r"\blive\s+(?:wherever|anywhere)\b|\bvirtual\s+(?:role|position|job)\b|\bdistributed[\s-]first\b|"
+    r"\b(?:job|role|work|position|performed|done|worked)\s+from\s+any\b", re.I)
 _US_NAME = r"(?:United\s+States(?:\s+of\s+America)?|(?-i:USA?)(?![\w]))"
 _US_SCOPE = re.compile(
     rf"\bany(?:where|place)\s+(?:(?:in|within|across)\s+)?(?:the\s+)?(?:(?:continental|contiguous)\s+)?"
     rf"(?:{_US_NAME}|country\b)"
-    rf"|\bany\s+(?:(?:US|U\.S\.)\s+)?state\b|\bnationwide\b|\ball\s+50\s+(?:US\s+)?states\b"
+    rf"|\bany\s+(?:location\s+(?:in|within)\s+(?:the\s+)?{_US_NAME}|(?:(?:US|U\.S\.)\s+)?state\b)"
+    rf"|\bnationwide\b|\bevery\s+state\b|\b(?:all|any\s+of\s+(?:the\s+)?)\s*(?:50\s+)?(?:US\s+)?states\b"
     rf"|\b(?:in|from|within|across|throughout)\s+(?:the\s+)?(?:(?:continental|contiguous)\s+)?{_US_NAME}"
     rf"|\bwherever\s+you\s+(?:like|are|want|choose)\s+in\s+(?:the\s+)?{_US_NAME}"
     rf"|(?<![\w]){_US_NAME}[\s-]*(?:based\b|remote\b)|\bremote[\s-]+{_US_NAME}", re.I)
 _ROLE_BINDING = re.compile(
     r"\b(?:role|position|job|opportunity|opening|candidates?|applicants?|you|your|residents?|hiring|eligible|"
-    r"open\s+to|people)\b|\b(?:fully|100%)\s*-?\s*remote\b|^\W*remote\b|"
+    r"open\s+to|people)\b|\b(?:fully|100%)\s*-?\s*remote\b|^\W*remote\b|\bmust\s+(?:reside|live|be\s+based)\b|"
     r"\bremote(?:ly)?\s+(?:from|in|within|across)\b|\bwork(?:ing)?\s+remotely\b", re.I)
 _ROLE_IS_REMOTE = re.compile(
-    r"\b(?:this|the)\s+(?:role|position|job|opportunity|opening)\s+is\s+(?:a\s+)?(?:(?:fully|100%)\s+)?remote\b|"
-    r"\b(?:this|it)\s+is\s+a\s+(?:(?:fully|100%)\s+)?remote\s+(?:US\s+)?(?:role|position|job|opportunity)\b|"
-    r"^\W*(?:fully|100%)\s+remote\b", re.I)
+    r"\b(?:this|the)\s+(?:role|position|job|opportunity|opening)\s+is\s+(?:a\s+)?(?:(?:fully|100%)\s+)?"
+    r"(?:remote|home[\s-]based)\b|"
+    r"\b(?:this|it)\s+is\s+a\s+(?:(?:fully|100%)\s+)?(?:remote|home[\s-]based)\s+(?:US\s+)?"
+    r"(?:role|position|job|opportunity)\b|^\W*(?:fully|100%)\s+remote\b", re.I)
+_REMOTE_FIELD = re.compile(
+    r"(?mi)^\W*(?:work\s+(?:arrangement|model|type|style|location)|location\s+type|remote\s+status)\s*:\s*"
+    r"(?:(?:fully|100%)\s+)?remote\s*$")
+_NO_REQUIREMENT = re.compile(
+    r"\bno\s+(?:office|relocation|commut\w*)\s+(?:requirement|required|necessary|needed)\b|"
+    r"\b(?:relocation|office\s+attendance)\s+is\s+not\s+required\b", re.I)
 _SCOPE_BLOCK = re.compile(
     r"\b(?:not|no|never|cannot|can't|won't|unable|ineligible|except|excluding|excludes?|hybrid|on[\s-]?site|"
     r"in[\s-](?:the[\s-])?office|days?\s+(?:a|per|each)\s+week)\b", re.I)
@@ -267,26 +276,37 @@ _STATES_LIMITED = re.compile(
     r"\b(?:eligible|approved|registered|certain|select|specific|limited|many|most|some|several|listed)\s+"
     r"(?:(?:US|list\s+of)\s+)?states?\b|\bstates?\s+(?:where|in\s+which)\b|\beligible\s+state\s+list\b", re.I)
 _ELIGIBLE_LIST = re.compile(
-    rf"\b(?:open|available)\s+to\s+(?:residents|candidates|applicants|people)\s+"
-    rf"(?:of|in|from|who\s+(?:live|reside)\s+in)\s+(?P<states>{_STATE_LIST})", re.I)
+    rf"(?:\b(?:open|available)\s+to\s+(?:residents|candidates|applicants|people)\s+"
+    rf"(?:of|in|from|who\s+(?:live|reside)\s+in)|\byou\s+(?:may|can)\s+(?:live|reside|be\s+based)\s+in|"
+    rf"\beligible\s+states?(?:\s+for\s+[^:.\n]{{0,40}})?\s*:)\s*(?P<states>{_STATE_LIST})", re.I)
 
 
 def affirmative_remote(description, home_state, us_headline):
     """The sentence saying the role itself is remote and open to the home state, or ""."""
     text = re.sub(r"\bU\.\s?S\.(?:\s?A\.)?", "US", str(description or ""))
-    if _STATES_LIMITED.search(text):
+    listed = [match for match in _ELIGIBLE_LIST.finditer(text) if home_state in _state_names(match.group("states"))]
+    if listed:
+        if us_headline:
+            return listed[0].group().strip()
+    elif _STATES_LIMITED.search(text):
         return ""
+    if us_headline and (field := _REMOTE_FIELD.search(text)):
+        return field.group().strip()
     home = _state_pattern(home_state)
     home_scope = re.compile(
         rf"(?i:\b(?:anywhere\s+(?:in|within)|live[sd]?\s+in|living\s+in|resid(?:e|es|ing)\s+in|based\s+in|"
         rf"(?:candidates?|applicants?|people|employees|residents?)\s+(?:in|from|of)|including)\s+"
         rf"(?:the\s+state\s+of\s+)?){home}|{home}(?i:[\s-]+(?:residents?|candidates?|applicants?)\b)")
-    for clause in re.split(r"[.!?](?=\s|$)|[;:\n]|\s+but\s+|\s+however,?\s+", text):
+    for clause in re.split(r"[.!?](?=\s|$)|[;:\n]|\s+but\s+|\s+however,?\s+|,\s+(?=(?:this|the)\s+(?:role|position|job)\b)"
+                           r"|\s+or\s+(?=(?:fully\s+)?remote\b)", text, flags=re.I):
+        if listed and _STATES_LIMITED.search(clause):
+            continue
+        clause = _NO_REQUIREMENT.sub(" ", clause)
+        clause = re.sub(rf"\b(?:except|excluding)\s+(?:for\s+)?(?P<states>{_STATE_LIST})",
+                        lambda match: match[0] if home_state in _state_names(match["states"]) else " ", clause,
+                        flags=re.I)
         if _SCOPE_BLOCK.search(clause):
             continue
-        listed = _ELIGIBLE_LIST.search(clause)
-        if us_headline and listed and home_state in _state_names(listed.group("states")):
-            return clause.strip()
         if us_headline and _ROLE_IS_REMOTE.search(clause):
             return clause.strip()
         if not (_REMOTE_CUE.search(clause) and _ROLE_BINDING.search(clause)):
@@ -294,6 +314,23 @@ def affirmative_remote(description, home_state, us_headline):
         scope = _US_SCOPE.search(clause) or home_scope.search(clause)
         if scope and not _SCOPE_BENIGN.search(clause[:scope.start()]):
             return clause.strip()
+    return ""
+
+
+_HOME_RESIDENCE = re.compile(
+    r"\b(?<!not )(?:must|shall|required\s+to|needs?\s+to|ha(?:ve|s)\s+to)\s+(?:currently\s+)?"
+    r"(?:live|reside|be\s+(?:based|located))\s+(?:in|within|near|around|inside)\s+(?P<rest>[^.;\n]{1,80})", re.I)
+
+
+def _distant_residence(description, home_state, metro):
+    """A requirement to live in a home-state city outside the candidate's metro area, or ""."""
+    cities = [city for city in _US_CITIES.get(home_state, ()) if not metro.search(city)]
+    if not cities:
+        return ""
+    distant = re.compile(rf"\b(?:{'|'.join(map(re.escape, cities))})\b")
+    for match in _HOME_RESIDENCE.finditer(str(description or "")):
+        if distant.search(match["rest"]) and not metro.search(match["rest"]):
+            return match.group()[:240]
     return ""
 
 
@@ -1244,8 +1281,9 @@ def location_check(job, profile=None):
         return result
     cities = _metro_cities(profile, _home_state(profile))
     metro = re.compile(rf"\b(?:{'|'.join(re.escape(city) for city in sorted(cities, key=len, reverse=True))})\b", re.I)
-    required = attendance.outside_attendance(job.get("description", ""), metro, _place_mentions,
-                                             result.get("arrangement") == "remote", _benign_subject)
+    required = (attendance.outside_attendance(job.get("description", ""), metro, _place_mentions,
+                                              result.get("arrangement") == "remote", _benign_subject)
+                or _distant_residence(job.get("description", ""), _home_state(profile), metro))
     if not required:
         return result
     return {"status": "unclear", "eligibility": "conflicting_evidence",
@@ -1332,8 +1370,8 @@ def _stated_location_check(job, profile):
                         if home_state in _state_names(match.group("states"))), None)
     us_remote_claim = (re.search(r"\bremote\b", location, re.I) and
                        re.search(r"\b(?:United States|U\.?S\.?A?)\b", location, re.I))
-    us_headline = bool(us_remote_claim or (workplace == "remote" and re.search(
-        r"(?i:\bUnited States\b|\bU\.S\.?)|\bUSA?\b", location)))
+    us_named = re.search(r"(?i:\bUnited States\b|\bU\.S\.?)|\bUSA?\b", location)
+    us_headline = bool(us_remote_claim or (us_named and (workplace == "remote" or _REMOTE_FIELD.search(description))))
     stated_remote = affirmative_remote(description, home_state, us_headline)
     positive = bool(remote or nationwide or job.get("plain_us_remote") or allowed_home
                     or affirmative or local_parts or stated_remote)

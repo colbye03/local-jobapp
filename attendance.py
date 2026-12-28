@@ -66,7 +66,7 @@ _OFFICE_NAME = re.compile(
 _GENERIC_NAMES = frozenset({"our", "the", "a", "an", "corporate", "main", "local", "home", "company", "new", "global",
                             "central", "your", "this", "nearest", "regional", "client", "customer", "partner"})
 _CLAUSES = re.compile(r"[\r\n]+|(?<=[.!?])(?<!U\.S\.)\s+(?=[A-Z])|;\s*|\s+[\u2022\u00b7|]\s+|"
-                      r",\s+(?=(?i:but|however|although)\b)")
+                      r",\s+(?=(?i:but|however|although|this\s+(?:role|position|job))\b)")
 
 
 def outside_attendance(description, home_metro, named_places, remote, other_party):
