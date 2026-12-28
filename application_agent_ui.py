@@ -63,10 +63,11 @@ CAPABILITIES = {
     "authorized_transports": [], "real_submission": False, "live_form_completion": False,
     "factual_review": {"acknowledgement_required": True, "contradiction_blocks_approval": True,
                        "semantic_verification": False,
-                       "scope": "Keyword review of the headline, tailored résumé slots and free-text answers "
-                                "against verified facts; only a specific people-management claim against an explicit "
-                                "verified no-direct-reports fact blocks (titles, team sizes and unknown scope are "
-                                "review-only); it never proves a statement is true."},
+                       "scope": "Keyword review of the headline, tailored résumé slots and answers against verified "
+                                "facts. Factual and unrecognized answers need an exact verified candidate fact except "
+                                "for narrowly recognized subjective responses; a "
+                                "specific people-management claim conflicting with verified no-direct-reports facts "
+                                "also blocks. This does not prove a statement is true or detect every claim."},
     "form_completion": "Local verified-answer preparation only; no live employer form filling.",
     "autonomous_submission": False,
     "limitation": "No real employer submission integration is installed. Greenhouse, Lever, Ashby and "
@@ -452,7 +453,9 @@ if (agentRoot) {
     const review = draft.review || {items: []};
     if (!review.items.length) return '';
     const labels = {headline: 'Headline title taken from the posting', unverified_claim: 'Claim no verified fact mentions',
-      user_attested_answer: 'Your free-text answer (not verified)', contradiction: 'Contradicts a verified fact'};
+      unverified_qualification: 'Qualification answer needs verified candidate evidence',
+      unverified_candidate_answer: 'Answer needs verified candidate evidence',
+      user_attested_answer: 'Free-text answer (not verified)', contradiction: 'Contradicts a verified fact'};
     const list = review.items.map(entry => '<li data-review-kind="' + agentEscape(entry.kind) + '"><strong>' +
       agentEscape(labels[entry.kind] || entry.kind) + '</strong> - ' + agentEscape(entry.label) + ': <q>' + agentEscape(entry.text) + '</q>' +
       (entry.previous ? ' <span class="muted">(master headline: ' + agentEscape(entry.previous) + ')</span>' : '') +
@@ -495,7 +498,7 @@ if (agentRoot) {
         <ul>${(draft.blockers||[]).map(item=>'<li>'+agentEscape(item)+'</li>').join('')}</ul>
         <details><summary>Review candidate, template, job evidence and exact answers</summary>
         <pre>${agentEscape(JSON.stringify(s,null,2))}</pre></details>
-        <p class="muted">To intentionally leave an optional question blank, answer it with {"declined":true,"evidence":"...","reviewed":true}. Required questions cannot be declined.</p>
+        <p class="muted">To intentionally leave an optional question blank, answer it with {"declined":true,"evidence":"...","reviewed":true}. Required questions cannot be declined. Legal attestations remain unresolved and block approval even if reviewed.</p>
         <label>Answers (JSON with value, evidence, reviewed) <textarea class="agent-answers" rows="8" spellcheck="false">${agentEscape(JSON.stringify(s.answers,null,2))}</textarea></label>
         <button type="button" class="button" data-agent-action="edit"${disabled}>Save edits (invalidates approval)</button>
         ${reviewHtml(draft)}

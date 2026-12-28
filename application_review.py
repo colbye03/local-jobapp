@@ -8,9 +8,9 @@ This is a keyword review, not proof that any statement is true. It does three na
   ("a 20-engineer team", which an individual contributor can support) or "led a team" is not proof of direct
   reports, so those stay review items, and so does anything when the verified facts are merely unknown,
   unverified or ambiguous (not verified is not the same as none);
-* the posting-derived headline title, résumé claims no verified fact mentions, and the user's own free-text
-  answers are *presented* so the user can review and acknowledge them for this exact snapshot;
-* free-text answers stay user-attested: they are shown, never rewritten or judged true.
+* detected qualification answers require an exact verified candidate qualification fact, not employer text;
+* the posting-derived headline title, résumé claims no verified fact mentions, and free-text answers are
+  presented for the user to review and acknowledge for this exact snapshot.
 
 Only the tailorable résumé slots (including the headline) and the answers are read. Protected text (name,
 employers, titles, dates, education) is covered by the explicit master/template approval instead.
@@ -21,9 +21,11 @@ import hashlib
 import json
 import re
 
-VERSION = 2
-NOTE = ("Keyword matches only: they do not prove a statement is true or false. Free-text answers are your own "
-        "attestation. Acknowledging this review records that you checked these items for this exact snapshot.")
+VERSION = 5
+NOTE = ("Keyword matches do not prove a statement is true or false. Detected qualification answers need a matching "
+        "verified candidate fact; other factual or unrecognized answers also need candidate evidence. "
+        "Matching is not proof of truth. Acknowledging this review records that you checked "
+        "these items for this exact snapshot.")
 
 # Explicit verified negatives. Anything unknown, unverified, mixed or unrecognised is NOT a negative.
 UNKNOWN = re.compile(
@@ -66,6 +68,35 @@ CLAIMS = (
 )
 CLAUSE_BREAK = re.compile(r"[.;:!?\n,]|\b(?:but|however|although|though|and)\b", re.I)
 NEGATION = re.compile(r"\b(?:no|not|never|without|zero|none|cannot)\b|n't\b", re.I)
+QUALIFICATION = re.compile(
+    r"\b(?:certif(?:ication|ications|icate|icates|ied)|credentials?|licen[cs](?:e|es|ed|ure)|"
+    r"degrees?|diplomas?|qualifications?|qualified|experience|experienced|expertise|skills?|clearances?|"
+    r"employment|employers?|employed|worked|managed|managing|supervised|supervising|oversaw|led|leadership|"
+    r"direct\s+reports?|(?:work|career)\s+history|professional\s+background|(?:how\s+many|number\s+of)\s+years?|"
+    r"security[-\s]+(?:cleared|vetting)|top[-\s]+secret|ts\s*/\s*sci|public[-\s]+trust|"
+    r"proficien\w*|years?\s+(?:of|in|working))\b", re.I)
+QUALIFICATION_FACT = re.compile(
+    r"(?:^|_)(?:certifications?|certificates?|credentials?|licen[cs]es?|education|degrees?|diplomas?|"
+    r"qualifications?|experience|expertise|skills?|career|employment|work|leadership|management|reports?|"
+    r"projects?|achievements?|accomplishments?|tools?|roles?|background|"
+    r"clearances?|vetting)(?:_|$)")
+DECLINE_ANSWER = {"decline to answer", "prefer not to answer", "prefer not to say"}
+AMBIGUOUS_ANSWER = re.compile(
+    r"^(?:yes(?:,\s*i (?:have|do|am))?|no(?:,\s*i (?:haven't|do not|am not))?|true|false|"
+    r"(?:\d+(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"(?:\s+years?)?)[.!]?$", re.I)
+SUBJECTIVE_QUESTION = re.compile(
+    r"^(?:why (?:this|the) (?:role|job|position|opportunity)|"
+    r"why (?:are you interested in|do you want) (?:this|the) (?:role|job|position|opportunity)|"
+    r"what interests you about (?:this|the) (?:role|job|position|opportunity)|"
+    r"what is your preferred work arrangement)\??$", re.I)
+SUBJECTIVE_ANSWER = re.compile(
+    r"^(?:(?:this|the) (?:role|job|position|opportunity) interests me|"
+    r"i(?: am|'m) (?:interested|excited|enthusiastic) (?:in|about) "
+    r"(?:this|the) (?:role|job|position|opportunity)"
+    r"(?: because it (?:aligns with my (?:interests|goals)|appeals to me))?|"
+    r"i enjoy (?:solving (?:challenging |complex |interesting |technical )?(?:problems|challenges)|"
+    r"learning new things)|remote|hybrid|on[- ]site)[.!]?$", re.I)
 
 
 def normalize(value):
@@ -155,6 +186,39 @@ def flag_basis(found, state, basis):
     return "No verified candidate fact mentions this; confirm it is true."
 
 
+def unresolved_qualification(question, answer, facts):
+    """Require factual or unrecognized answers to match verified candidate facts verbatim.
+
+    Only narrowly recognized subjective question-and-answer pairs are exempt. Employer text and
+    self-supplied answer evidence are not candidate facts; matching does not prove semantic relevance.
+    """
+    if answer.get("declined") or "value" not in answer:
+        return False
+    values = answer["value"] if isinstance(answer["value"], list) else [answer["value"]]
+    if all(normalize(value) in DECLINE_ANSWER for value in values):
+        return False
+    label = question.get("label", "")
+    qualification = (QUALIFICATION.search(label) or
+                     any(QUALIFICATION.search(str(value)) for value in values))
+    if (question.get("kind") == "ordinary" and not qualification and len(values) == 1
+            and SUBJECTIVE_QUESTION.fullmatch(label.strip())
+            and SUBJECTIVE_ANSWER.fullmatch(str(values[0]).strip())):
+        return False
+    candidates = {key: normalize(entry.get("value")) for key, entry in facts.items()
+                  if isinstance(entry, dict) and QUALIFICATION_FACT.search(key)}
+    field = question.get("field", "")
+    mapped = facts.get(field) or {}
+    if isinstance(mapped, dict) and normalize(mapped.get("value")):
+        candidates[field] = normalize(mapped["value"])
+    for value in values:
+        value = normalize(value)
+        if not value or UNKNOWN.search(value) or value not in candidates.values():
+            return True
+        if AMBIGUOUS_ANSWER.fullmatch(value) and candidates.get(field) != value:
+            return True
+    return False
+
+
 def item(kind, severity, where, label, text, **extra):
     body = {"kind": kind, "severity": severity, "where": where, "label": label, "text": text, **extra}
     body["id"] = fingerprint({key: body[key] for key in ("kind", "where", "text")})[:16]
@@ -192,20 +256,34 @@ def build(snapshot, draft_digest):
     answers = snapshot.get("answers") or {}
     for question in snapshot.get("questions") or []:
         answer = answers.get(question["id"])
+        if not isinstance(answer, dict):
+            continue
         value = answer.get("value") if isinstance(answer, dict) else None
+        where, label = f"answer:{question['id']}", f"Answer: {question.get('label', question['id'])}"
+        if unresolved_qualification(question, answer, facts):
+            qualification = (QUALIFICATION.search(question.get("label", "")) or
+                             any(QUALIFICATION.search(str(part)) for part in
+                                 (value if isinstance(value, list) else [value])))
+            items.append(item(
+                "unverified_qualification" if qualification else "unverified_candidate_answer",
+                "unresolved", where, label,
+                ", ".join(value) if isinstance(value, list) else str(value or ""),
+                message=f"Unresolved {'qualification' if qualification else 'candidate'} answer: "
+                        f"{question.get('label', question['id'])}. "
+                        "Verify the exact answer as a candidate fact with its source, then prepare again. "
+                        "Employer requirements and answer review are not candidate evidence."))
         if not isinstance(value, str) or question.get("options"):
             continue
         fact = facts.get(question.get("field")) if question.get("field") else None
         if fact and value == fact.get("value"):
             continue
-        where, label = f"answer:{question['id']}", f"Answer: {question.get('label', question['id'])}"
         contradictions, flags = inspect(value, known, basis)
         if contradictions:
             items.append(contradiction(where, label, value, contradictions, basis))
-        note = "Your own free-text answer; Northstar does not verify it."
+        note = "Free-text answer for your review; Northstar has not established that it is true."
         items.append(item("user_attested_answer", "review", where, label, value, claims=flags,
                           basis=note + (" " + flag_basis(flags, state, scope) if flags else "")))
-    items.sort(key=lambda entry: entry["severity"] != "contradiction")
+    items.sort(key=lambda entry: entry["severity"] not in ("contradiction", "unresolved"))
     reviewed = {"version": VERSION, "draft": draft_digest, "items": items}
     return {"version": VERSION, "digest": fingerprint(reviewed), "items": items,
             "contradictions": [entry for entry in items if entry["severity"] == "contradiction"],
@@ -214,4 +292,4 @@ def build(snapshot, draft_digest):
 
 
 def blockers(review):
-    return [entry["message"] for entry in review["contradictions"]]
+    return [entry["message"] for entry in review["items"] if entry["severity"] in ("contradiction", "unresolved")]

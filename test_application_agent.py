@@ -253,7 +253,8 @@ class ApplicationAgentTests(unittest.TestCase):
             self.f.approve([edited])
         answers["legal"]["reviewed"] = True
         reviewed = agent.edit(self.f.db, edited["id"], edited["digest"], answers)
-        self.assertEqual(self.f.approve([reviewed])[0]["state"], "approved")
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            self.f.approve([reviewed])
 
     def test_conflicting_or_unverified_answer_cannot_replace_candidate_fact(self):
         draft = self.f.prepare()
@@ -898,15 +899,31 @@ CONSENTS = ("requires_consent", "requires_processing_consent", "requires_retenti
 
 
 def complete_answers(draft):
-    return {**draft["snapshot"]["answers"],
-            "questions:first_name": explicit("Pat"), "questions:last_name": explicit("Example"),
-            "questions:question_100": explicit("Synthetic reviewed motivation."),
-            "questions:question_101": explicit("Yes"), "questions:cover_letter": DECLINE,
-            "questions:question_103": DECLINE, "questions:question_104": DECLINE,
-            "location_questions:location": explicit("Remote, Texas"),
-            "location_questions:latitude": explicit("30.0"), "location_questions:longitude": explicit("-97.0"),
-            "compliance:gender": DECLINE, "demographic_questions:7": DECLINE,
-            **{f"data_compliance:gdpr:{name}": explicit("I consent") for name in CONSENTS}}
+    answers = {**draft["snapshot"]["answers"],
+               "questions:first_name": explicit("Pat"), "questions:last_name": explicit("Example"),
+               "questions:question_100": explicit("This role interests me."),
+               "questions:question_101": explicit("Yes"), "questions:cover_letter": DECLINE,
+               "questions:question_103": DECLINE, "questions:question_104": DECLINE,
+               "location_questions:location": explicit("Remote, Texas"),
+               "location_questions:latitude": explicit("30.0"), "location_questions:longitude": explicit("-97.0"),
+               "compliance:gender": DECLINE, "demographic_questions:7": DECLINE,
+               **{f"data_compliance:gdpr:{name}": explicit("I consent") for name in CONSENTS}}
+    ids = {question["id"] for question in draft["snapshot"]["questions"]}
+    return {key: value for key, value in answers.items() if key in ids}
+
+
+def approvable_fetcher(fixture, fetcher=None):
+    fetcher = fetcher or FakeFetcher()
+    fetcher.response["data_compliance"] = None
+    fetcher.response["location_questions"] = None
+    fetcher.response["questions"] = [q for q in fetcher.response["questions"]
+                                    if q["fields"][0]["name"] != "question_101"]
+    with agent.session(fixture.db) as connection:
+        facts = agent.evidence(connection, "candidate")["facts"]
+    facts = {**facts, "first_name": {"value": "Pat", "evidence": "Synthetic identity record"},
+             "last_name": {"value": "Example", "evidence": "Synthetic identity record"}}
+    agent.verify_candidate(fixture.db, facts, directory=fixture.directory, review_attestation=ATTESTATION)
+    return fetcher
 
 
 class GreenhouseQuestionFlowTests(unittest.TestCase):
@@ -916,6 +933,7 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
         self.f.verify()
 
     def prepared(self, fetcher=None):
+        fetcher = approvable_fetcher(self.f, fetcher)
         source = self.f.fetch(fetcher)
         draft = self.f.prepare_from_source(source)
         return source, agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
@@ -974,8 +992,11 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(agent.AgentError, "Unresolved question"):
             self.f.approve([draft])
         edited = agent.edit(self.f.db, draft["id"], draft["digest"], complete_answers(draft))
-        self.assertEqual(agent.question_blockers(edited["snapshot"]), [])
-        self.assertEqual(self.f.approve([edited])[0]["state"], "approved")
+        blockers = agent.question_blockers(edited["snapshot"])
+        self.assertEqual(len(blockers), 3)
+        self.assertTrue(all(item.startswith("Legal attestation remains unresolved:") for item in blockers))
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            self.f.approve([edited])
         meta = edited["snapshot"]["questions_source"]
         self.assertEqual((meta["url"], meta["board_token"], meta["job_id"]), (EXPECTED_URL, "exampleco", "4012345"))
 
@@ -988,6 +1009,9 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
         self.assertEqual(mapped, {"questions:email": "email"})
 
     def test_resume_file_or_text_is_one_alternative_not_two_requirements(self):
+        agent.verify_candidate(self.f.db, {**FACTS, "career_statement": {
+            "value": "Synthetic letter text.", "evidence": "Synthetic career record"}},
+            directory=self.f.directory, review_attestation=ATTESTATION)
         response = greenhouse_response(questions=[
             text_field("Email", "email"),
             {"required": True, "label": "Resume", "fields": [{"name": "resume", "type": "input_file"},
@@ -1026,6 +1050,9 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
         self.assertEqual(ok["snapshot"]["answers"]["questions:question_102"]["value"], ["Azure", "Fabric"])
 
     def test_changed_employer_questions_invalidate_approval_and_new_revision_preserves_history(self):
+        agent.verify_candidate(self.f.db, {**FACTS, "security_clearance": {
+            "value": "Synthetic clearance answer", "evidence": "Synthetic clearance record"}},
+            directory=self.f.directory, review_attestation=ATTESTATION)
         fetcher = FakeFetcher()
         source, edited = self.prepared(fetcher)
         approved = self.f.approve([edited])[0]
@@ -1146,7 +1173,7 @@ class GreenhouseQuestionFlowTests(unittest.TestCase):
 
     def test_authorized_transport_must_return_the_same_source_questions(self):
         transport = SyntheticTransport()
-        source = self.f.fetch()
+        source = self.f.fetch(approvable_fetcher(self.f))
         draft = agent.prepare(self.f.db, self.f.job, self.f.profile, None, directory=self.f.directory,
                               renderer=two_pages, track="architecture", method=transport.name,
                               questions_attestation=ATTESTATION,
@@ -1534,6 +1561,208 @@ LEADERSHIP = {"id": "leadership", "label": "Describe your leadership experience"
 NOTES = {"id": "notes", "label": "Anything else", "required": False}
 
 
+class QualificationEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(description=posting()["description"] +
+                         "\nRequired: Azure Solutions Architect Expert certification and 8 years of Azure experience."
+                         "\nPreferred: 10 years of Kubernetes and managing a team of 50 engineers.")
+        self.addCleanup(self.f.temp.cleanup)
+        self.f.verify()
+
+    def answer(self, question, value, reviewed=True):
+        draft = self.f.prepare(questions=QUESTIONS + [question])
+        return agent.edit(self.f.db, draft["id"], draft["digest"], {
+            **draft["snapshot"]["answers"],
+            question["id"]: {"value": value, "evidence": "Reviewed employer requirement", "reviewed": reviewed}})
+
+    def test_posting_credential_and_review_are_not_candidate_evidence(self):
+        question = {"id": "cert", "label": "List your relevant certifications.", "required": True}
+        draft = self.answer(question, "Azure Solutions Architect Expert")
+        self.assertEqual(draft["snapshot"]["questions"][-1]["kind"], "ordinary")
+        review = application_review.build(draft["snapshot"], draft["digest"])
+        self.assertTrue(any(item["kind"] == "unverified_qualification" for item in review["items"]))
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved qualification answer"):
+            self.f.approve([draft])
+        self.assertEqual(agent.get_draft(self.f.db, draft["id"])["state"], "review")
+
+        facts = {**FACTS, "certifications": {"value": "Azure Solutions Architect Expert",
+                                           "evidence": "Synthetic candidate credential record"}}
+        agent.verify_candidate(self.f.db, facts, directory=self.f.directory, review_attestation=ATTESTATION)
+        self.assertIn("Candidate/template verification changed; prepare again.", self.f.blockers(draft))
+        fresh = self.answer(question, "Azure Solutions Architect Expert")
+        self.assertEqual(self.f.approve([fresh])[0]["state"], "approved")
+
+    def test_years_and_choices_need_matching_candidate_qualification_facts(self):
+        for label, answer in (("How many years of Azure experience?", "8"),
+                              ("Do you have the required qualifications?", "Yes")):
+            with self.subTest(label=label):
+                question = {"id": "qualification", "label": label, "required": True}
+                if answer == "Yes":
+                    question["options"] = ["Yes", "No"]
+                draft = self.answer(question, answer)
+                self.assertTrue(any("Unresolved qualification answer" in block for block in self.f.blockers(draft)))
+                with self.assertRaisesRegex(agent.AgentError, "Unresolved qualification answer"):
+                    self.f.approve([draft])
+
+    def test_an_unrelated_fact_or_unknown_is_not_qualification_evidence(self):
+        question = {"id": "cert", "label": "Which certifications do you have?", "required": True}
+        for key, value in (("employer_requirement", "Azure Solutions Architect Expert"),
+                           ("certifications", "unknown")):
+            with self.subTest(key=key):
+                agent.verify_candidate(self.f.db, {**FACTS, key: {"value": value, "evidence": "Synthetic source"}},
+                                       directory=self.f.directory, review_attestation=ATTESTATION)
+                draft = self.answer(question, value)
+                self.assertTrue(any("Unresolved qualification answer" in block for block in self.f.blockers(draft)))
+
+    def test_unknown_management_fact_does_not_establish_direct_reports(self):
+        unknown = {"value": "No verified information about direct reports", "evidence": "Synthetic record"}
+        agent.verify_candidate(self.f.db, {**FACTS, "management_scope": unknown},
+                               directory=self.f.directory, review_attestation=ATTESTATION)
+        question = {"id": "scope", "label": "Describe your direct reports", "field": "management_scope"}
+        draft = self.f.prepare(questions=QUESTIONS + [question])
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved qualification answer"):
+            self.f.approve([draft])
+
+    def test_security_clearance_requires_candidate_evidence_not_review_or_posting(self):
+        for label, answer in (
+                ("What active security clearance do you hold?", "I hold an active Top Secret clearance."),
+                ("Which security clearance do you currently hold?", "Secret clearance."),
+                ("Are you security-cleared?", "Yes"),
+                ("What level of public trust do you hold?", "Public Trust")):
+            with self.subTest(label=label):
+                draft = self.answer({"id": "clearance", "label": label, "required": True}, answer)
+                with self.assertRaisesRegex(agent.AgentError, "Unresolved qualification answer"):
+                    self.f.approve([draft])
+        facts = {**FACTS, "security_clearance": {"value": "I hold an active Top Secret clearance.",
+                                                  "evidence": "Synthetic candidate clearance record"}}
+        agent.verify_candidate(self.f.db, facts, directory=self.f.directory, review_attestation=ATTESTATION)
+        draft = self.answer({"id": "clearance", "label": "What active security clearance do you hold?",
+                             "required": True}, "I hold an active Top Secret clearance.")
+        self.assertEqual(self.f.approve([draft])[0]["state"], "approved")
+
+    def test_work_and_management_claims_require_candidate_evidence(self):
+        examples = (
+            ("How many years have you worked with Kubernetes?", "Ten years."),
+            ("Have you managed a team of 50 engineers?", "Yes, I have."),
+            ("Describe your previous employment.", "I worked at Globex as a principal engineer."),
+        )
+        for label, answer in examples:
+            with self.subTest(label=label):
+                draft = self.answer({"id": "experience", "label": label, "required": True}, answer)
+                with self.assertRaisesRegex(agent.AgentError, "Unresolved qualification answer"):
+                    self.f.approve([draft])
+        facts = {**FACTS, "employment": {"value": examples[-1][1], "evidence": "Synthetic employment record"}}
+        agent.verify_candidate(self.f.db, facts, directory=self.f.directory, review_attestation=ATTESTATION)
+        draft = self.answer({"id": "experience", "label": examples[-1][0], "required": True}, examples[-1][1])
+        self.assertEqual(self.f.approve([draft])[0]["state"], "approved")
+
+    def test_unrecognized_factual_answers_require_candidate_provenance(self):
+        examples = (
+            ("Tell us about your background.", "Built streaming systems for Globex."),
+            ("Which tools have you used?", "Oracle RAC and SAP HANA."),
+            ("Describe a relevant project.", "Delivered a payment platform for Initech."),
+            ("What was your most recent role?", "Vice President of Engineering at Globex."),
+            ("Give an example of a measurable accomplishment.", "Reduced infrastructure spending by 40 percent."),
+            ("Have you used Snowflake?", "Yes."),
+        )
+        for label, answer in examples:
+            with self.subTest(label=label):
+                draft = self.answer({"id": "q", "label": label, "required": True}, answer)
+                with self.assertRaisesRegex(agent.AgentError, "Unresolved (qualification|candidate) answer"):
+                    self.f.approve([draft])
+        facts = {**FACTS, "project": {"value": examples[2][1], "evidence": "Synthetic candidate record"}}
+        agent.verify_candidate(self.f.db, facts, directory=self.f.directory, review_attestation=ATTESTATION)
+        supported = self.answer({"id": "q", "label": examples[2][0], "required": True}, examples[2][1])
+        self.assertEqual(self.f.approve([supported])[0]["state"], "approved")
+        facts = {**FACTS, "skills": {"value": "Yes.", "evidence": "Synthetic unrelated fact"}}
+        agent.verify_candidate(self.f.db, facts, directory=self.f.directory, review_attestation=ATTESTATION)
+        ambiguous = self.answer({"id": "q", "label": "Have you used Snowflake?", "required": True}, "Yes.")
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved candidate answer"):
+            self.f.approve([ambiguous])
+
+    def test_only_narrow_subjective_answers_are_exempt_from_fact_matching(self):
+        question = {"id": "motivation", "label": "Why this role?", "required": True}
+        subjective = self.answer(question, "This role interests me.")
+        self.assertEqual(self.f.approve([subjective])[0]["state"], "approved")
+        for answer in ("This role interests me. I built a platform for Globex.",
+                       "I am interested in this role because I worked at Globex."):
+            with self.subTest(answer=answer):
+                draft = self.answer(question, answer)
+                with self.assertRaisesRegex(agent.AgentError, "Unresolved (qualification|candidate) answer"):
+                    self.f.approve([draft])
+
+    def test_existing_approval_cannot_release_an_unverified_factual_answer(self):
+        question = {"id": "q", "label": "Tell us about your background.", "required": True}
+        draft = self.answer(question, "Built streaming systems for Globex.")
+        with agent.session(self.f.db) as connection, agent.transaction(connection):
+            connection.execute("INSERT INTO application_agent_approvals(draft_id,revision,digest,created_at) "
+                               "VALUES(?,?,?,?)", (draft["id"], draft["revision"], draft["digest"],
+                                                   northstar_db.now()))
+            connection.execute("UPDATE application_agent_drafts SET state='approved' WHERE id=?", (draft["id"],))
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved candidate answer"):
+            agent.handoff(self.f.db, draft["id"], draft["digest"], self.f.job, self.f.profile,
+                          directory=self.f.directory)
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved candidate answer"):
+            self.f.dispatch(draft, manual=True)
+
+    def test_ambiguous_values_need_a_question_field_mapping(self):
+        agent.verify_candidate(self.f.db, {**FACTS, "years_experience": {"value": "8",
+                                                                        "evidence": "Synthetic source"}},
+                               directory=self.f.directory, review_attestation=ATTESTATION)
+        question = {"id": "years", "label": "How many years of experience?", "required": True}
+        draft = self.answer(question, "8")
+        self.assertTrue(any("Unresolved qualification answer" in block for block in self.f.blockers(draft)))
+        mapped = self.answer({**question, "field": "years_experience"}, "8")
+        self.assertEqual(self.f.approve([mapped])[0]["state"], "approved")
+
+    def test_legal_proposals_require_explicit_review_even_with_candidate_facts(self):
+        question = {"id": "legal", "label": "I certify that all information is accurate.", "required": True}
+        draft = self.answer(question, "I certify that all information is accurate.", reviewed=False)
+        self.assertEqual(draft["snapshot"]["questions"][-1]["kind"], "legal")
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved question"):
+            self.f.approve([draft])
+        reviewed = agent.edit(self.f.db, draft["id"], draft["digest"], {
+            **draft["snapshot"]["answers"],
+            "legal": {"value": "I certify that all information is accurate.",
+                      "evidence": "Synthetic user review", "reviewed": True}})
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            self.f.approve([reviewed])
+
+    def test_previously_approved_legal_attestation_cannot_be_handed_off_or_dispatched(self):
+        question = {"id": "legal", "label": "I agree to the legal terms", "required": True}
+        draft = self.answer(question, "I agree", reviewed=True)
+        with agent.session(self.f.db) as connection, agent.transaction(connection):
+            connection.execute("INSERT INTO application_agent_approvals(draft_id,revision,digest,created_at) "
+                               "VALUES(?,?,?,?)", (draft["id"], draft["revision"], draft["digest"],
+                                                   northstar_db.now()))
+            connection.execute("UPDATE application_agent_drafts SET state='approved' WHERE id=?", (draft["id"],))
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            agent.handoff(self.f.db, draft["id"], draft["digest"], self.f.job, self.f.profile,
+                          directory=self.f.directory)
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            self.f.dispatch(draft, manual=True)
+
+    def test_optional_declined_legal_attestation_and_bulk_approval_remain_blocked(self):
+        question = {"id": "legal", "label": "I agree to the legal terms", "required": False}
+        legal = self.f.prepare(questions=QUESTIONS + [question])
+        legal = agent.edit(self.f.db, legal["id"], legal["digest"], {
+            **legal["snapshot"]["answers"], "legal": DECLINE})
+        second_job = posting(2)
+        ordinary = self.f.prepare(job=second_job)
+        jobs = {self.f.job["job_key"]: self.f.job, second_job["job_key"]: second_job}
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            self.f.approve([ordinary, legal], jobs=jobs)
+        self.assertEqual(agent.get_draft(self.f.db, ordinary["id"])["state"], "review")
+        self.assertEqual(agent.get_draft(self.f.db, legal["id"])["state"], "review")
+
+    def test_attestation_wording_in_answer_remains_unresolved_even_for_neutral_question(self):
+        question = {"id": "confirmation", "label": "Please confirm your information", "required": True}
+        draft = self.answer(question, "I hereby affirm all details are true.", reviewed=True)
+        self.assertEqual(draft["snapshot"]["questions"][-1]["kind"], "ordinary")
+        with self.assertRaisesRegex(agent.AgentError, "Legal attestation remains unresolved"):
+            self.f.approve([draft])
+
+
 class ResumeReviewGateTests(unittest.TestCase):
     def start(self, scope=None, manager=False, **overrides):
         fixture = Fixture(**(MANAGER_POSTING if manager else {}), **overrides)
@@ -1586,6 +1815,9 @@ class ResumeReviewGateTests(unittest.TestCase):
 
     def test_posting_headline_needs_an_acknowledgement_bound_to_the_exact_snapshot(self):
         f = self.start()
+        agent.verify_candidate(f.db, {**FACTS, "career_note": {
+            "value": "Synthetic reviewed note.", "evidence": "Synthetic candidate record"}},
+            directory=f.directory, review_attestation=ATTESTATION)
         draft = f.prepare(questions=QUESTIONS + [NOTES])
         review = self.review(draft)
         headline = [entry for entry in review["items"] if entry["kind"] == "headline"]
@@ -1611,43 +1843,47 @@ class ResumeReviewGateTests(unittest.TestCase):
         self.assertEqual((recorded["digest"], recorded["acknowledged"]), (self.review(edited)["digest"], True))
         self.assertEqual({entry["kind"] for entry in recorded["items"]}, {"headline", "user_attested_answer"})
 
-    def test_unverified_free_text_is_presented_but_stays_the_users_own_attestation(self):
+    def test_unverified_qualification_free_text_remains_unresolved(self):
         f = self.start()
         statement = ("I led and supported a 20-engineer team and improved pipeline reliability with Azure "
                      "certification readiness.")
         draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
         edited = self.edit(f, draft, leadership=explicit(statement))
         review = self.review(edited)
-        entry = next(item for item in review["items"] if item["where"] == "answer:leadership")
+        entry = next(item for item in review["items"] if item["kind"] == "user_attested_answer"
+                     and item["where"] == "answer:leadership")
         self.assertEqual((entry["kind"], entry["text"]), ("user_attested_answer", statement))
         self.assertTrue({"20-engineer", "certification"} <= {claim["text"].lower() for claim in entry["claims"]})
         self.assertEqual(review["contradictions"], [])
         self.assertFalse({"answer:name", "answer:email"} & {item["where"] for item in review["items"]})
-        self.assertEqual(f.blockers(edited), [])
-        with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
-            f.approve([edited], acknowledge=False)
-        approved = f.approve([edited])[0]
-        packet = agent.handoff(f.db, approved["id"], approved["digest"], f.job, f.profile, directory=f.directory)
-        self.assertEqual({field["id"]: field["value"] for field in packet["fields"]}["leadership"], statement)
+        self.assertTrue(any("Unresolved qualification answer" in blocker for blocker in f.blockers(edited)))
+        with self.assertRaisesRegex(agent.AgentError, "Unresolved qualification answer"):
+            f.approve([edited])
 
     def test_free_text_contradicting_a_verified_fact_blocks_but_negated_wording_does_not(self):
         f = self.start(NO_REPORTS)
+        statement = "I have no direct reports; I mentor engineers and lead design reviews."
+        agent.verify_candidate(f.db, {**FACTS, "management_scope": NO_REPORTS,
+                                      "leadership": {"value": statement, "evidence": "Reviewed source"}},
+                               directory=f.directory, review_attestation=ATTESTATION)
         draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
         self.assertEqual(self.review(draft)["contradictions"], [])
         claim = self.edit(f, draft, leadership=explicit("I managed a team of 20 engineers."))
         self.assertTrue(any("contradicts" in item for item in f.blockers(claim)))
         with self.assertRaisesRegex(agent.AgentError, "contradicts the verified candidate fact"):
             f.approve([claim])
-        honest = self.edit(f, claim, leadership=explicit(
-            "I have no direct reports; I mentor engineers and lead design reviews."))
+        honest = self.edit(f, claim, leadership=explicit(statement))
         self.assertEqual(f.blockers(honest), [])
         self.assertEqual(f.approve([honest])[0]["state"], "approved")
 
     def test_valid_ic_target_title_and_team_collaboration_are_review_items_not_blocks(self):
         f = self.start(NO_REPORTS, title="Director of Engineering")
+        statement = "As a senior individual contributor I supported a 20-engineer team on architecture reviews."
+        agent.verify_candidate(f.db, {**FACTS, "management_scope": NO_REPORTS,
+                                      "leadership": {"value": statement, "evidence": "Reviewed source"}},
+                               directory=f.directory, review_attestation=ATTESTATION)
         draft = f.prepare(questions=QUESTIONS + [LEADERSHIP])
-        edited = self.edit(f, draft, leadership=explicit(
-            "As a senior individual contributor I supported a 20-engineer team on architecture reviews."))
+        edited = self.edit(f, draft, leadership=explicit(statement))
         review = self.review(edited)
         # Nothing here is a proven contradiction: a target title and a supported team size are not direct reports.
         self.assertEqual(review["contradictions"], [])
@@ -1659,8 +1895,8 @@ class ResumeReviewGateTests(unittest.TestCase):
         self.assertIn("not proof of direct reports", title["basis"])
         self.assertTrue(any(entry["kind"] == "headline" for entry in review["items"]))
         answer = next(entry for entry in review["items"] if entry["where"] == "answer:leadership")
-        self.assertIn("team_size", {claim["kind"] for claim in answer["claims"]})
-        self.assertTrue(all(claim["strength"] == "weak" for claim in answer["claims"]))
+        self.assertIn("team_size", {claim["kind"] for claim in application_review.claims(statement)})
+        self.assertEqual(answer["claims"], [])
         with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
             f.approve([edited], acknowledge=False)
         self.assertEqual(f.approve([edited])[0]["state"], "approved")
@@ -1679,7 +1915,7 @@ class ResumeReviewGateTests(unittest.TestCase):
 
     def test_unknown_or_missing_scope_facts_do_not_hard_block_but_the_claim_needs_review(self):
         unknown = {"value": "No verified information about direct reports", "evidence": "Synthetic verified fact"}
-        for scope, questions, state in ((unknown, SCOPE_QUESTIONS, "not_established"), (None, QUESTIONS, "absent")):
+        for scope, questions, state in ((unknown, QUESTIONS, "not_established"), (None, QUESTIONS, "absent")):
             with self.subTest(state=state):
                 f = self.start(scope, manager=True)
                 draft = f.prepare(questions=questions)

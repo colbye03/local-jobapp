@@ -8,8 +8,8 @@ import application_agent_ui as ui
 import application_lifecycle as lifecycle
 import job_results
 import resume_engine
-from test_application_agent import (ATTESTATION, GREENHOUSE_JOB, QUESTIONS, Fixture, complete_answers, fixture_dashboard,
-                                    reviewed_selection)
+from test_application_agent import (ATTESTATION, GREENHOUSE_JOB, QUESTIONS, Fixture, approvable_fetcher, complete_answers,
+                                    fixture_dashboard, reviewed_selection)
 from test_greenhouse_questions import FakeFetcher
 
 
@@ -179,6 +179,7 @@ class QuestionSourceResultIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.fetcher.urls), 2)
 
     def test_rediscovery_alias_invalidates_a_source_backed_approval_and_never_allows_a_second_fetch_or_application(self):
+        self.fetcher = approvable_fetcher(self.f, self.fetcher)
         self.action({"action": "verify_posting", "job_key": self.key_name, "available": True,
                      "not_applied": True, "evidence": ATTESTATION})
         source = self.fetch()["question_sources"][0]

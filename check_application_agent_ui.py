@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import application_agent as agent
 import greenhouse_questions
 from test_application_agent import (ATTESTATION, FACTS, GREENHOUSE_JOB, MANAGER_POSTING, MANAGER_RESUME, NO_REPORTS,
                                     QUESTIONS, SCOPE_QUESTIONS, Fixture, complete_answers, explicit, fixture_dashboard)
@@ -95,7 +96,7 @@ def manual_flow(browser, screenshot=None):
             context, page, root, errors = open_panel(browser, client, port)
             verify_basics(page, root, fixture)
             root.get_by_text("Prepare a saved posting from a manual question inventory", exact=True).click()
-            questions = QUESTIONS + [{"id": "legal", "label": "I certify all answers are accurate", "required": True}]
+            questions = QUESTIONS + [{"id": "motivation", "label": "Why this role?", "required": True}]
             submit(page, "application-agent-prepare", {"job_key": fixture.job["job_key"],
                                                        "questions": json.dumps(questions), "attestation": ATTESTATION})
             card = page.locator("[data-agent-id]").first
@@ -110,7 +111,7 @@ def manual_flow(browser, screenshot=None):
             card.get_by_role("button", name="Approve this snapshot", exact=True).click()
             wait_message(page, "question")
             answers = json.loads(card.locator(".agent-answers").input_value())
-            answers["legal"] = {"value": "I certify", "evidence": ATTESTATION, "reviewed": True}
+            answers["motivation"] = {"value": "This role interests me.", "evidence": ATTESTATION, "reviewed": True}
             card.locator(".agent-answers").fill(json.dumps(answers))
             card.get_by_role("button", name="Save edits (invalidates approval)", exact=True).click()
             wait_state(page, "revision 2")
@@ -170,6 +171,59 @@ def manual_flow(browser, screenshot=None):
         fixture.temp.cleanup()
 
 
+def legal_pause_flow(browser):
+    fixture = Fixture()
+    try:
+        fixture.verify()
+        question = {"id": "legal", "label": "I certify all answers are accurate", "required": True}
+        draft = fixture.prepare(questions=QUESTIONS + [question])
+        agent.edit(fixture.db, draft["id"], draft["digest"], {
+            **draft["snapshot"]["answers"],
+            "legal": {"value": "I certify", "evidence": ATTESTATION, "reviewed": True}})
+        with fixture_dashboard(fixture) as (client, port, _):
+            context, page, root, errors = open_panel(browser, client, port)
+            card = page.locator("[data-agent-id]").first
+            assert "Legal attestation remains unresolved" in card.inner_text()
+            acknowledge(card)
+            card.get_by_role("button", name="Approve this snapshot", exact=True).click()
+            wait_message(page, "Legal attestation remains unresolved")
+            assert "review" in card.locator("> p").first.inner_text()
+            assert not errors, errors
+            context.close()
+    finally:
+        fixture.temp.cleanup()
+
+
+def qualification_flow(browser):
+    fixture = Fixture()
+    try:
+        fixture.verify()
+        question = {"id": "cert", "label": "List your relevant certifications.", "required": True}
+        background = {"id": "background", "label": "Tell us about your background.", "required": True}
+        draft = fixture.prepare(questions=QUESTIONS + [question, background])
+        agent.edit(fixture.db, draft["id"], draft["digest"], {
+            **draft["snapshot"]["answers"],
+            "cert": {"value": "Azure Solutions Architect Expert", "evidence": ATTESTATION, "reviewed": True},
+            "background": {"value": "Built streaming systems for Globex.", "evidence": ATTESTATION,
+                           "reviewed": True}})
+        with fixture_dashboard(fixture) as (client, port, _):
+            context, page, root, errors = open_panel(browser, client, port)
+            card = page.locator("[data-agent-id]").first
+            assert card.locator("li[data-review-kind=unverified_qualification]").count() == 1
+            assert card.locator("li[data-review-kind=unverified_candidate_answer]").count() == 1
+            assert "Unresolved qualification answer" in card.inner_text()
+            assert "Unresolved candidate answer" in card.inner_text()
+            acknowledge(card)
+            card.get_by_role("button", name="Approve this snapshot", exact=True).click()
+            wait_message(page, "Unresolved qualification answer")
+            page.set_viewport_size({"width": 390, "height": 900})
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            assert not errors, errors
+            context.close()
+    finally:
+        fixture.temp.cleanup()
+
+
 def contradiction_flow(browser, screenshot=None):
     fixture = Fixture(**MANAGER_POSTING)
     build_docx(fixture.directory / "examples" / "resume-2.docx", **MANAGER_RESUME)
@@ -222,7 +276,11 @@ def greenhouse_flow(browser, screenshot):
         with fixture_dashboard(fixture) as (client, port, _), patch.object(
                 greenhouse_questions, "fetch_over_https", fetcher):
             context, page, root, errors = open_panel(browser, client, port)
-            verify_basics(page, root, fixture)
+            facts = {**FACTS, "first_name": {"value": "Pat", "evidence": "Synthetic identity record"},
+                     "last_name": {"value": "Example", "evidence": "Synthetic identity record"},
+                     "skills_azure": {"value": "Azure", "evidence": "Synthetic candidate record"},
+                     "skills_fabric": {"value": "Fabric; <Example> & Co", "evidence": "Synthetic candidate record"}}
+            verify_basics(page, root, fixture, facts)
             root.get_by_text("Fetch official application questions (Greenhouse, read-only)", exact=True).click()
             submit(page, "application-agent-fetch", {"job_key": fixture.job["job_key"]})
             assert fetcher.urls == ["https://boards-api.greenhouse.io/v1/boards/exampleco/jobs/4012345?questions=true"]
@@ -261,6 +319,13 @@ def greenhouse_flow(browser, screenshot):
             assert not evidence.locator("dl").is_visible()
             if screenshot:
                 source.screenshot(path=str(screenshot.with_name(screenshot.stem + "-source-card-desktop.png")))
+            # Continue the separate approval/handoff scenario with a synthetic form that has no legal attestations.
+            fetcher.response["data_compliance"] = None
+            fetcher.response["location_questions"] = None
+            fetcher.response["questions"] = [q for q in fetcher.response["questions"]
+                                            if q["fields"][0]["name"] != "question_101"]
+            submit(page, "application-agent-fetch", {"job_key": fixture.job["job_key"]})
+            source = page.locator("#application-agent-sources [data-source-id]").first
             prepare = source.get_by_role("button", name="Prepare from this reviewed question set", exact=True)
             prepare.click()
             wait_message(page, "Review every fetched question")
@@ -270,8 +335,7 @@ def greenhouse_flow(browser, screenshot):
             page.wait_for_function(UPDATED)
             card = page.locator("[data-agent-id]").first
             card_text = card.inner_text()
-            assert "Questions read from Greenhouse" in card_text and "Unresolved question: First Name" in card_text
-            assert "Explicit review needed for sensitive question: Latitude" in card_text
+            assert "Questions read from Greenhouse" in card_text and "Unresolved question: Why this role?" in card_text
             acknowledge(card)
             card.get_by_role("button", name="Approve this snapshot", exact=True).click()
             wait_message(page, "question")
@@ -377,6 +441,8 @@ def main():
         browser = launch(playwright)
         try:
             manual_flow(browser, args.screenshot)
+            legal_pause_flow(browser)
+            qualification_flow(browser)
             contradiction_flow(browser, args.screenshot)
             greenhouse_flow(browser, args.screenshot)
         finally:
@@ -387,6 +453,7 @@ def main():
     print("Résumé/answer review gate: posting headline and free-text answers presented with an acknowledgement that "
           "an edit clears; a résumé contradicting a verified no-direct-reports fact blocks individual and bulk "
           "approval even when acknowledged; 390px layout passed.")
+    print("An unverified synthetic certification remains visible and blocks approval after acknowledgement.")
     print("Greenhouse read-only question discovery (synthetic fake source): fetch, per-question review, unsupported/"
           "sensitive/hidden/consent pauses, prepare-from-reviewed-set, approval, schema-change invalidation, "
           "attested refresh to a new revision and 390px layout passed.")

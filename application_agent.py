@@ -337,7 +337,12 @@ SENSITIVE = re.compile(
     r"citizen\w*|visa|sponsor\w*|work authoriz\w*|authori[sz]ed to work|right to work|employment eligibility|"
     r"security clearance|background check|drug (?:test|screen)\w*|lgbt\w*|transgender|pronouns?|marital|pregnan\w*|"
     r"criminal|convict\w*|social security|ssn)\b", re.I)
-LEGAL = re.compile(r"\b(certif\w*|attest\w*|agree|consent|acknowledge|signature|terms|truth\w*|accurate)\b", re.I)
+LEGAL = re.compile(
+    r"\b(certif(?:y|ies|ying)|certified(?=\s+(?:that|the)\b)|certification(?=\s+that\b)|"
+    r"attest\w*|agree|consent|acknowledge|signature|terms|truth\w*|accurate)\b", re.I)
+LEGAL_ANSWER = re.compile(
+    r"\b(?:(?:i|we)\s+(?:hereby\s+)?(?:certify|attest|agree|consent|acknowledge|declare|affirm)\b|"
+    r"under penalty of perjury|legally binding)\b", re.I)
 
 
 def questions_schema(questions, *, trusted_source=False):
@@ -690,6 +695,10 @@ def question_blockers(snapshot):
         answer = answers.get(question["id"])
         label, kind = question["label"], question["kind"]
         explicit = kind != "ordinary" or bool(question.get("unsupported"))
+        value = answer.get("value") if answer else None
+        values = value if isinstance(value, list) else [value]
+        if kind == "legal" or any(isinstance(item, str) and LEGAL_ANSWER.search(item) for item in values):
+            blockers.append(f"Legal attestation remains unresolved: {label}")
         if answer and not answer["reviewed"]:
             blockers.append(f"Unresolved question: {label}")
         group = question.get("any_of")

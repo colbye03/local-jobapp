@@ -42,9 +42,12 @@ fill, authenticate to or submit anything.
    employer form manually and attest to its completeness. Required questions are identified
    explicitly; ordinary supported fields are populated only from verified candidate facts.
    Unknown or unsupported questions remain unresolved. Sensitive, legal, consent, demographic and
-   hidden location questions are never automatically answered and require explicit review of
-   their exact answer and evidence, including optional disclosures (an optional question may be
-   explicitly declined with a reviewed `{"declined": true, ...}` answer; required ones cannot).
+   hidden location questions are never automatically answered. Sensitive disclosures require explicit review
+   of their exact answer and evidence (an optional question may be explicitly declined with a reviewed
+   `{"declined": true, ...}` answer; required ones cannot). **Legal attestations remain unresolved and block
+   approval, hand-off and dispatch even when reviewed or declined.** A prior approval does not override this gate.
+   The gate covers questions classified as legal and detected legal-attestation wording in answers; these are
+   keyword checks, not a guarantee of detecting every attestation.
 5. Prepare a tailored résumé. The existing résumé engine is used without changing its factual,
    formatting or two-page validation. It copies source text rather than generating career
    claims. Failed or unvalidated rendering cannot produce a submission-ready draft.
@@ -72,10 +75,12 @@ Copying is not the same as being consistent with your verified facts, and the he
 | `contradiction` | A **specific, non-negated** people-management claim in the headline, a résumé slot or a free-text answer: "had/with/managed 5 direct reports" or "20 direct reports", or a managerial verb plus a people object ("managed a team", "managed 20 engineers", "supervised staff"), **while a verified `management_scope` or `direct_reports` fact explicitly says there are none** ("no direct reports", "individual contributor", "non-managerial", count 0/none/zero). Negation is local to the three words before the claim, so "I have no direct reports but managed 20 engineers" is still blocked, while "I have no direct reports" and "never managed a team" are not claims. | **Blocks** approval, hand-off and dispatch. Acknowledging cannot clear it: correct the verified facts (the draft becomes stale) or the content, then prepare again. |
 | `headline` | The headline's job title comes from the employer's posting and differs from the master headline. | Shown (with the master headline); needs acknowledgement. A target title such as "Director of Engineering" is not evidence you ever had direct reports and is never a contradiction by itself. |
 | `unverified_claim` | Changed résumé wording that no verified fact mentions: a **title** (manager, director, VP), a **team size** ("a 20-engineer team", "team of 20", which an individual contributor can support), "led a team", a credential, or a specific management claim while the verified scope is unknown or absent. | Shown with a scope-aware explanation; needs acknowledgement. Review-only, never a proven contradiction. |
-| `user_attested_answer` | Every free-text answer not backed by a verified field, with matched claim keywords highlighted. | Shown; needs acknowledgement. Never rewritten or judged; it stays your own attestation. |
+| `unverified_qualification` | A detected qualification question or free-text qualification answer does not exactly match a verified candidate qualification fact. This includes option selections as well as free text. | **Blocks** approval, hand-off and dispatch. Verify the exact answer with its candidate source and prepare a fresh snapshot; the employer posting and the answer's own evidence or review are not candidate facts. |
+| `unverified_candidate_answer` | Any other factual or unrecognized answer lacks a matching verified candidate fact. | **Blocks** approval, hand-off and dispatch. Generic answer review or employer text cannot establish candidate provenance. |
+| `user_attested_answer` | Every free-text answer not backed by a verified field, with matched claim keywords highlighted. | Shown; needs acknowledgement. It is not automatically verified or attributed to the candidate. |
 
 What the verified facts establish about direct reports is reported as `review.verified_scope`
-`{state, basis}` (additive; `application_review.VERSION` is 2):
+`{state, basis}` (additive; `application_review.VERSION` is 5):
 
 | `state` | Meaning | Hard-block eligible |
 |---|---|---|
@@ -89,12 +94,22 @@ Approval needs `{id, digest, review}` whenever `review.requires_acknowledgement`
 entry records `review: {version, digest, acknowledged, items: [{id, kind, where}]}`. A snapshot with
 nothing to review (for instance a headline equal to the master's) keeps the bare `{id, digest}` form.
 
+The answer gate requires every factual or unrecognized answer or selected option to match the complete value of a
+verified candidate fact, case-insensitively. A question explicitly mapped to a verified field can use that field;
+otherwise it must match a qualification-related field such as `certifications`, `skills`, `experience`, `project`,
+`career_statement` or `leadership`. Short ambiguous values such as `Yes`, `No` and counts require an explicit
+question-to-fact mapping. Only a narrow set of recognized motivation/preference question-and-answer pairs is exempt;
+other subjective wording may be blocked. Verify the exact value and source in **Verified candidate information**,
+then prepare again; a changed fact invalidates existing snapshots. Exact matching may block true paraphrases, and
+neither matching nor user verification proves truth or semantic relevance. Declined optional answers are exempt from
+this fact gate. Sensitive questions still require explicit user review; legal attestations remain blocked regardless.
+
 This is a keyword check, not semantic verification, and the panel says so. It does not prove a statement
 true or false, does not read protected résumé text (name, employers, titles, dates, education, which the
 explicit master/template approval covers), recognises only the `management_scope` and `direct_reports`
-fact names, and does not detect contradictions with other verified facts. "Managed a team" can describe
+fact names for direct-report contradictions, and does not detect contradictions with other verified facts. "Managed a team" can describe
 project coordination and a team size can describe collaboration, so the hard block is deliberately narrow
-(a specific claim against an explicit negative) and everything weaker, including a posting-derived title,
+(a specific claim against an explicit negative) and weaker résumé wording, including a posting-derived title,
 a team size and "led a team", is only presented for acknowledgement. Wording the patterns do not recognise
 is neither blocked nor flagged. When your verified facts are silent, unknown or ambiguous on scope, a
 specific people-management claim is presented for acknowledgement instead of blocked. If a block is wrong
@@ -264,7 +279,8 @@ operating mode. Result visibility remains owned by result management.
 Rules include `minimum_fit`, approved `employers`, `job_families`, `locations`, `minimum_base`,
 `daily_limit` and `total_limit`. Empty employer/family/location allowlists deny permission.
 Limits conservatively count all reserved attempts, including failed and uncertain outcomes.
-High fit cannot override a verified blocker. Sensitive/legal questions require assisted review.
+High fit cannot override a verified blocker. Sensitive questions require assisted review; legal
+attestations remain unresolved and block dispatch.
 
 Saving rules invalidates previous autonomy consent and independent-validation evidence.
 Autonomous mode fails closed without both explicit user consent and independent-validation
