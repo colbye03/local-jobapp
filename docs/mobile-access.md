@@ -312,5 +312,8 @@ python check_northstar_mobile.py out/                                   # screen
 
 The browser tests need `pip install playwright` and an installed Edge or Chrome; they are skipped otherwise, so CI
 without a browser still passes. All of them use synthetic data and a throwaway loopback server.
+The profile editor loads from `/api/profile` after hash navigation. Browser layout checks wait for the visible
+`.profile-form`, not just the visible section or selected tab; a held-response regression verifies this readiness
+boundary without relaxing the nonempty-field or 16 px font assertions.
 Phone code lives in `mobile_ui.py`; installation metadata and the service worker in `pwa.py`; the private-host policy
 in `private_access.py`.

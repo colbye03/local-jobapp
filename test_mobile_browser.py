@@ -70,6 +70,8 @@ class BrowserCase(unittest.TestCase):
         page.evaluate(f"location.hash = '{view}'")
         self.shown(page, view)
         self.until(page, "document.querySelector('.m-tab[aria-current], #m-more-tab[aria-current]')")
+        if view == "profile":
+            page.locator("#profile-editor .profile-form").wait_for(state="visible")
 
 
 class Layout(BrowserCase):
@@ -177,6 +179,26 @@ class Layout(BrowserCase):
 
 
 class Navigation(BrowserCase):
+    def test_profile_navigation_waits_for_the_lazy_editor(self):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        _, page = self.open("iphone-15")
+        pending = []
+        page.route("**/api/profile", lambda route: pending.append(route))
+        page.set_default_timeout(250)
+        with self.assertRaises(PlaywrightTimeoutError):
+            self.show(page, "profile")
+        self.assertTrue(page.locator("#profile").is_visible())
+        self.assertEqual(page.locator("#profile-editor .profile-form").count(), 0)
+        self.assertEqual(len(pending), 1)
+
+        page.set_default_timeout(8000)
+        pending[0].continue_()
+        self.show(page, "profile")
+        self.assertTrue(page.locator("#profile-editor .profile-form").is_visible())
+        self.assertEqual(len(pending), 1, "returning to the loading view must not fetch twice")
+        self.assertEqual(self.errors, [])
+
     def test_tabs_switch_views_and_report_the_current_one(self):
         _, page = self.open("iphone-15")
         for view, title in (("watchlist", "Watchlist"), ("pipeline", "Application pipeline"), ("chat", "Chat & corrections"),
