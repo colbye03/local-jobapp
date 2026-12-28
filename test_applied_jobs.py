@@ -67,6 +67,37 @@ class ApplicationTests(unittest.TestCase):
         self.assertFalse(applied.possible_match(email, {**job, "company": "Another"}))
         self.assertFalse(applied.possible_match(email, {**job, "title": "Staff Data Engineer"}))
 
+    def test_alias_matches_are_only_possible_and_ambiguous_aliases_do_not_expand(self):
+        email = {"from": "Acme Recruiting", "subject": "Data Engineer application", "job_keys": []}
+        job = {"url": "https://boards.greenhouse.io/example/jobs/123",
+               "title": "Data Engineer", "company": "Acme Holdings"}
+        entries = [{"name": "Acme Holdings", "aliases": ["Acme"]}]
+        self.assertTrue(applied.possible_match_with_aliases(email, job, entries))
+        entries.append({"name": "Acme Holdings", "aliases": ["Other"]})
+        self.assertFalse(applied.possible_match_with_aliases(email, job, entries))
+
+    def test_explicit_requisition_id_needs_the_employer_and_never_accepts_partial_ids(self):
+        job = {"url": "https://boards.greenhouse.io/example/jobs/12345",
+               "title": "Data Engineer", "company": "Example Holdings"}
+        entries = [{"name": "Example Holdings", "aliases": ["Example"]}]
+        email = {"from": "Example Recruiting", "subject": "Requisition ID: 12345", "job_keys": []}
+        self.assertTrue(applied.possible_match_with_aliases(email, job, entries))
+        self.assertFalse(applied.possible_match_with_aliases({**email, "from": "Other"}, job, entries))
+        self.assertFalse(applied.possible_match_with_aliases({**email, "subject": "Requisition ID: 123456"}, job, entries))
+        self.assertFalse(applied.possible_match_with_aliases({**email, "subject": "Your order 12345"}, job, entries))
+
+    def test_employer_requisition_id_can_differ_from_ats_identifier(self):
+        job = {"url": "https://jobs.lever.co/example/5b64498e-505f-43ee-b34c-a06a5d6b7f1a",
+               "requisition_id": "R12345", "title": "Principal Engineer", "company": "Example Holdings"}
+        entries = [{"name": "Example Holdings", "aliases": ["Example"]}]
+        email = {"from": "Example Recruiting", "subject": "Requisition ID: R12345", "job_keys": []}
+        self.assertTrue(applied.possible_match_with_aliases(email, job, entries))
+        self.assertTrue(applied.possible_requisition_match(email, {**job, "company": "Example"}))
+        self.assertFalse(applied.possible_match_with_aliases({**email, "from": "Other"}, job, entries))
+        self.assertFalse(applied.possible_match_with_aliases({**email, "subject": "Requisition ID: R123456"}, job, entries))
+        self.assertFalse(applied.possible_match_with_aliases({**email, "subject": "Requisition ID: R12"},
+                                                             {**job, "requisition_id": "R12"}, entries))
+
     def test_collection_resumes_after_interruption(self):
         class Messages:
             def __init__(self):

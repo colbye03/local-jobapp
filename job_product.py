@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 import applied_jobs
 import candidate_profile
 import discovery_metrics
+import employer_registry
 import gmail_reader
 import job_alerts
 import job_fit
@@ -339,7 +340,15 @@ def ledger_with_lifecycle(ledger, database):
                                      *({"job_key": key} for key in sorted(missing))]}
 
 
-def apply_screening(job, candidate_data, ledger, review, checked_at, context=None):
+def history_aliases():
+    problems = []
+    entries = employer_registry.load(problems=problems)
+    if problems:
+        print("Employer alias registry is incomplete; negative application history remains unverified.", file=sys.stderr)
+    return entries, problems
+
+
+def apply_screening(job, candidate_data, ledger, review, checked_at, context=None, aliases=None):
     context = context or fit_context()
     application = job_search_agent.application_status(
         job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
@@ -347,8 +356,13 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
     )
     if applied_jobs.review_confirms_application(review):
         application = "confirmed"
-    elif application == "unknown" and review.get("application") == "user_not_applied":
-        application = review["application"]
+    elif application == "unknown":
+        entries, problems = aliases if aliases is not None else history_aliases()
+        if (applied_jobs.candidate_matches_with_aliases(candidate_data.get("candidates", []), job, entries)
+                or applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)):
+            application = "possible"
+        elif not problems and review.get("application") == "user_not_applied":
+            application = review["application"]
     job["application_status"] = application
     job["validation"] = job_validation.screen(job, review, context[0])
     pay = job["validation"]["pay"]
@@ -464,6 +478,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
     role_evidence = ledger.get("role_evidence", [])
     results = []
     context = fit_context()
+    aliases = history_aliases()
     for source_job in jobs:
         job = dict(source_job)
         key = applied_jobs.job_key(job["url"]) or job["url"]
@@ -471,7 +486,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
             "job_key": key,
             "new_since_previous_run": key not in known_keys,
         })
-        apply_screening(job, candidate_data, ledger, (reviews or {}).get(key, {}), finished, context)
+        apply_screening(job, candidate_data, ledger, (reviews or {}).get(key, {}), finished, context, aliases)
         results.append(job)
     successful = sum(
         item.get("kind") != "family"
@@ -578,8 +593,9 @@ def rescreen_saved(latest=LATEST, database=DATABASE, lock=LOCK):
         reviews = applied_jobs.read_json(REVIEWS, {})
         checked_at = now()
         context = fit_context()
+        aliases = history_aliases()
         for job in report["jobs"]:
-            apply_screening(job, candidate_data, ledger, reviews.get(job["job_key"], {}), checked_at, context)
+            apply_screening(job, candidate_data, ledger, reviews.get(job["job_key"], {}), checked_at, context, aliases)
         report["rescreened_at"] = checked_at
         update_screening_summary(report, context)
         if isinstance(report.get("discovery"), dict) and report["discovery"].get("metrics"):

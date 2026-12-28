@@ -118,6 +118,7 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
         ledger = job_product.ledger_with_lifecycle(
             applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
         candidate_data = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
+        entries, problems = job_product.history_aliases()
         if action == "not_applied":
             if (key in applied_jobs.recorded_keys(ledger)
                     or applied_jobs.review_confirms_application(reviews.get(key))):
@@ -126,6 +127,11 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
                     job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
                     ledger.get("role_evidence", [])) == "possible":
                 raise ValueError("There is possible application evidence for this requisition; review it before proceeding.")
+            if problems:
+                raise ValueError("Employer aliases could not be read reliably; application history remains unresolved.")
+            if (applied_jobs.candidate_matches_with_aliases(candidate_data.get("candidates", []), job, entries)
+                    or applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)):
+                raise ValueError("There is possible application evidence for an employer alias; review it before proceeding.")
         review = reviews.setdefault(key, {})
         previous = review.get("note", "")
         now = job_product.now()
@@ -171,7 +177,8 @@ def update_job(key, action, note, latest=job_product.LATEST, database=job_produc
                 job_product.apply_screening(record, candidate_data, ledger, reviews.get(record["job_key"], {}),
                                             now if record is job and (updated_posting or action == "recheck"
                                                                       or action in FLAGS)
-                                            else record.get("screened_at", report["completed_at"]))
+                                            else record.get("screened_at", report["completed_at"]),
+                                            aliases=(entries, problems))
         job_product.update_screening_summary(report)
         gmail_reader.write_private_json(reviews_path, reviews)
         job_product.save_report_update(report, latest, database)

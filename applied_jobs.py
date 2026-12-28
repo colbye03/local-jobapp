@@ -217,6 +217,81 @@ def possible_match(item, job):
     return False
 
 
+def employer_names(company, entries):
+    """Names of one unambiguous registry employer; aliases are hints, not identity proof."""
+    import employer_registry
+
+    wanted = employer_registry.name_key(company)
+    matches = [entry for entry in entries if wanted and wanted in {
+        employer_registry.name_key(name) for name in [entry.get("name", ""), *entry.get("aliases", [])]
+    }]
+    if len(matches) != 1:
+        return [company]
+    return list(dict.fromkeys([company, matches[0].get("name", ""), *matches[0].get("aliases", [])]))
+
+
+def possible_match_with_aliases(item, job, entries):
+    return bool(candidate_matches_with_aliases([item], job, entries))
+
+
+def requisition_pattern(job):
+    key = job_key(job["url"])
+    explicit = job.get("requisition_id")
+    if not isinstance(explicit, (str, int)) or isinstance(explicit, bool):
+        explicit = ""
+    identifiers = {key.rsplit(":", 1)[-1] if key else "", str(explicit).strip()}
+    identifiers = sorted({value for value in identifiers
+                          if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{3,99}", value)
+                          and any(char.isdigit() for char in value)}, key=len, reverse=True)
+    if not identifiers:
+        return None
+    return re.compile(r"\b(?:job\s*(?:id|number|#)|(?:requisition|req)\s*(?:id|number|#)?)"
+                      r"\s*[:#-]?\s*(?:" + "|".join(re.escape(value) for value in identifiers)
+                      + r")(?![a-z0-9_-])", re.I)
+
+
+def possible_requisition_match(item, job):
+    pattern = requisition_pattern(job)
+    company = normalized(job["company"])
+    if not pattern or len(company.replace(" ", "")) < 4:
+        return False
+    for version in [item, *item.get("prior_match_evidence", [])]:
+        text = " ".join(str(version.get(field, "")) for field in ("from", "subject", "snippet"))
+        if f" {company} " in " " + normalized(text) + " " and pattern.search(text):
+            return True
+    return False
+
+
+def candidate_matches_with_aliases(candidates, job, entries):
+    key = job_key(job["url"])
+    pattern = requisition_pattern(job)
+    title = normalized(job["title"])
+    names = {normalized(name) for name in employer_names(job["company"], entries) if name}
+    names = {name for name in names if len(name.replace(" ", "")) >= 4}
+    matches = []
+    for item in candidates:
+        if key and key in item.get("job_keys", []):
+            matches.append(item)
+            continue
+        for version in [item, *item.get("prior_match_evidence", [])]:
+            text = " ".join(str(version.get(field, "")) for field in ("from", "subject", "snippet"))
+            evidence = " " + normalized(text) + " "
+            if (any(f" {name} " in evidence for name in names)
+                    and ((len(title.split()) >= 2 and f" {title} " in evidence)
+                         or (pattern and pattern.search(text)))):
+                matches.append(item)
+                break
+    return matches
+
+
+def matching_role_evidence_with_aliases(job, role_evidence, entries):
+    companies = {normalized(name) for name in employer_names(job["company"], entries) if name}
+    title = normalized(job["title"])
+    return [item for item in role_evidence
+            if normalized(item.get("company", "")) in companies and title
+            and normalized(item.get("title", "")) == title]
+
+
 def confirm(message_id, job, candidates, ledger):
     key = job_key(job["url"])
     if not key:

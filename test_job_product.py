@@ -307,6 +307,36 @@ class FitIntegrationTests(unittest.TestCase):
                 self.assertEqual(result["recommendation"], "NEEDS VERIFICATION")
                 self.assertIn("history_unverified", {item["code"] for item in result["fit"]["blockers"]})
 
+    def test_alias_evidence_and_unreadable_registry_cannot_preserve_a_negative_review(self):
+        posting = self.posting(1)
+        posting.update(company="Acme Holdings", title="Data Engineer", job_key="greenhouse:databricks:1")
+        context = (candidate_profile.defaults(), test_job_fit.CORPUS, None)
+        entries = [{"name": "Acme Holdings", "aliases": ["Acme"]}]
+        email = {"from": "Acme Recruiting", "subject": "Data Engineer application"}
+        cases = [
+            ({"candidates": [email]}, {"confirmed": []}, (entries, []), "possible"),
+            ({"candidates": [{"from": "Acme", "subject": "Requisition ID: 12345"}]}, {"confirmed": []},
+             (entries, []), "possible"),
+            ({"candidates": [{"from": "Acme", "subject": "Requisition ID: R12345"}]}, {"confirmed": []},
+             (entries, []), "possible"),
+            ({"candidates": []}, {"confirmed": [], "role_evidence": [
+                {"company": "Acme", "title": "Data Engineer"}]}, (entries, []), "possible"),
+            ({"candidates": []}, {"confirmed": []}, ([], ["unreadable registry"]), "unknown"),
+        ]
+        for candidates, ledger, aliases, expected in cases:
+            with self.subTest(expected=expected, candidates=candidates, ledger=ledger):
+                result = dict(posting)
+                if candidates.get("candidates") and "12345" in candidates["candidates"][0].get("subject", ""):
+                    if "R12345" in candidates["candidates"][0]["subject"]:
+                        result["requisition_id"] = "R12345"
+                    else:
+                        result["url"] = "https://boards.greenhouse.io/databricks/jobs/12345"
+                        result["job_key"] = "greenhouse:databricks:12345"
+                job_product.apply_screening(result, candidates, ledger, {"application": "user_not_applied"},
+                                            "now", context, aliases)
+                self.assertEqual(result["application_status"], expected)
+                self.assertNotEqual(result["recommendation"], "APPLY")
+
     def test_saved_rescreen_uses_lifecycle_application_events_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

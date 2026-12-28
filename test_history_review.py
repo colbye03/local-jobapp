@@ -6,7 +6,9 @@ a recorder, so no review file, ledger or employer is touched.
 
 import json
 import re
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import applied_jobs
@@ -48,7 +50,7 @@ class Selection(unittest.TestCase):
         wrong_key = posting(12, job_key="greenhouse:example:999")
         unrelated = [
             other_blocker, no_history_blocker, wrong_key,
-            posting(13, application_status="possible"), posting(14, application_status="confirmed"),
+            posting(14, application_status="confirmed"),
             posting(15, application_status="user_not_applied"), posting(16, provisional=None),
             posting(17, provisional="SKIP"), posting(18, result_visibility="dismissed"),
             posting(19, result_visibility="archived"), posting(20, result_in_latest=False),
@@ -61,8 +63,13 @@ class Selection(unittest.TestCase):
         self.assertEqual(ranked, [wanted[i]["job_key"] for i in (0, 1, 2, 3, 4)])
 
     def test_nothing_to_review_renders_nothing(self):
-        self.assertEqual(history_review.section([posting(1, application_status="possible")], https_only), "")
+        self.assertEqual(history_review.section([posting(1, application_status="confirmed")], https_only), "")
         self.assertEqual(history_review.section([], https_only), "")
+
+    def test_possible_history_is_reviewable_but_not_automatically_cleared(self):
+        row = posting(13, application_status="possible")
+        self.assertEqual(history_review.queue([row]), [row])
+        self.assertIn("absent evidence does not mean you did not apply", history_review.section([row], https_only))
 
 
 class Rendering(unittest.TestCase):
@@ -135,6 +142,74 @@ class Page(unittest.TestCase):
         with running_dashboard(report=sample_report()) as fixture:
             page = fixture.page(fixture.sign_in())
         self.assertNotIn("history-review", page.replace(history_review.STYLE, "").replace(history_review.SCRIPT, ""))
+
+    def test_evidence_endpoint_requires_session_and_csrf_and_never_caches(self):
+        with running_dashboard(report=queue_report(2)) as fixture, \
+             patch.object(job_product, "DATABASE", fixture.root / "search.sqlite3"), \
+             patch.object(applied_jobs, "CANDIDATES", fixture.root / "candidates.json"):
+            payload = json.dumps({"job_key": fixture.keys[0]})
+            headers = {**fixture.origin, "Content-Type": "application/json"}
+            self.assertEqual(fixture.request("POST", "/api/history-evidence", headers, payload)[0], 401)
+            cookie = fixture.sign_in()
+            self.assertEqual(fixture.request("POST", "/api/history-evidence", {**headers, **cookie}, payload)[0], 403)
+            token = fixture.csrf(fixture.page(cookie))
+            code, response_headers, body = fixture.request(
+                "POST", "/api/history-evidence", {**headers, **cookie, "X-CSRF-Token": token}, payload)
+            self.assertEqual(code, 200)
+            self.assertEqual(response_headers["cache-control"], "no-store")
+            data = json.loads(body)
+            self.assertFalse(data["candidate_store_available"])
+            self.assertFalse(data["confirmed"])
+
+
+class Evidence(unittest.TestCase):
+    def test_exact_and_alias_matches_are_bounded_and_absence_is_not_a_negative(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, ledger, candidates, reviews = (root / name for name in
+                                                    ("latest.json", "ledger.json", "candidates.json", "reviews.json"))
+            job = posting(1, title="Data Engineer", company="Example Corporation")
+            latest.write_text(json.dumps({"jobs": [job]}), encoding="utf-8")
+            key = job["job_key"]
+            ledger.write_text(json.dumps({"confirmed": [], "role_evidence": [
+                {"company": "Example", "title": "Data Engineer", "evidence_message_id": "role"}]}), encoding="utf-8")
+            candidates.write_text(json.dumps({"candidates": [
+                {"message_id": str(i), "job_keys": [key] if i == 0 else [],
+                 "from": "Example Recruiting", "subject": "Data Engineer application", "snippet": "<script>"}
+                for i in range(12)], "truncated_queries": ["possible_application"]}), encoding="utf-8")
+            entries = [{"name": "Example Corporation", "aliases": ["Example"]}]
+            with patch.object(applied_jobs, "LEDGER", ledger), patch.object(applied_jobs, "CANDIDATES", candidates), \
+                 patch.object(history_review.employer_registry, "load", return_value=entries):
+                result = history_review.evidence(key, latest, root / "search.sqlite3", reviews)
+            self.assertFalse(result["confirmed"])
+            self.assertEqual(result["match_count"], 12)
+            self.assertEqual(len(result["matches"]), 10)
+            self.assertTrue(result["matches"][0]["exact_link"])
+            self.assertEqual(result["role_count"], 1)
+            self.assertTrue(result["coverage_incomplete"])
+            self.assertFalse(reviews.exists())
+
+    def test_distinct_employer_requisition_id_is_shown_as_possible_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, ledger, candidates, reviews = (root / name for name in
+                                                    ("latest.json", "ledger.json", "candidates.json", "reviews.json"))
+            url = "https://jobs.lever.co/example/5b64498e-505f-43ee-b34c-a06a5d6b7f1a"
+            job = posting(1, url=url, job_key=applied_jobs.job_key(url), company="Example Holdings",
+                          title="Principal Engineer", requisition_id="R12345")
+            latest.write_text(json.dumps({"jobs": [job]}), encoding="utf-8")
+            ledger.write_text('{"confirmed": []}', encoding="utf-8")
+            candidates.write_text(json.dumps({"candidates": [
+                {"message_id": "receipt", "from": "Example Recruiting", "subject": "Requisition ID: R12345"}]}),
+                encoding="utf-8")
+            entries = [{"name": "Example Holdings", "aliases": ["Example"]}]
+            with patch.object(applied_jobs, "LEDGER", ledger), patch.object(applied_jobs, "CANDIDATES", candidates), \
+                 patch.object(history_review.employer_registry, "load", return_value=entries):
+                result = history_review.evidence(job["job_key"], latest, root / "search.sqlite3", reviews)
+            self.assertFalse(result["confirmed"])
+            self.assertEqual(result["match_count"], 1)
+            self.assertFalse(result["matches"][0]["exact_link"])
+            self.assertTrue(result["matches"][0]["requisition_match"])
 
 
 class PhoneCase(BrowserCase):
@@ -232,6 +307,26 @@ class PhoneBehaviour(PhoneCase):
         self.assertEqual(page.locator("#history-review .history-row[hidden]").count(), 0)
         self.assertEqual(page.locator("#history-review .history-row:not([hidden])").count(), 14)
         self.assertFalse(page.locator("#history-more").is_visible())
+
+    def test_evidence_is_text_and_record_applied_requires_own_attestation(self):
+        data = {"confirmed": False, "candidate_store_available": True, "ledger_available": True,
+                "lifecycle_available": True, "coverage_incomplete": False, "alias_warnings": False,
+                "match_count": 1, "role_count": 0, "roles": [],
+                "matches": [{"exact_link": True, "incomplete_body": False, "date": "", "from": "",
+                             "subject": "<script>alert(1)</script>", "snippet": "", "message_id": "m1", "prior": []}]}
+        with patch.object(history_review, "evidence", return_value=data):
+            page = self.opened("iphone-15")
+            row = page.locator("#history-review .history-row").first
+            row.locator(".history-evidence-load").click()
+            self.until(page, "document.querySelector('.history-evidence-result').textContent.includes('Message ID: m1')")
+            self.assertIn("<script>alert(1)</script>", row.locator(".history-evidence-result").inner_text())
+            self.assertEqual(row.locator(".history-evidence-result script").count(), 0)
+            button = row.locator(".history-applied")
+            self.assertTrue(button.is_disabled())
+            row.locator(".history-applied-check").check()
+            button.click()
+            self.until(page, "document.querySelector('.history-row').dataset.done === 'true'")
+            self.assertEqual(self.calls[0][1:], ("applied", "Confirmed applied from the history review queue."))
 
     def test_nothing_is_stored_on_the_phone(self):
         page = self.opened("iphone-15")

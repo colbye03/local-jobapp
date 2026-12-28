@@ -1620,6 +1620,27 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     print(f"Dashboard could not complete {path}: {type(exc).__name__}: {exc}", file=sys.stderr)
                     self.respond_json(503, {"error": "The change could not be saved locally."})
                 return
+            if path == "/api/history-evidence":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected one saved job.")
+                    self.respond_json(200, history_review.evidence(
+                        data.get("job_key"), latest, job_product.DATABASE, job_product.REVIEWS))
+                except ValueError as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except (KeyError, TypeError) as exc:
+                    print(f"Dashboard could not read application evidence: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "Application evidence could not be read locally."})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"Dashboard could not read application evidence: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "Application evidence could not be read locally."})
+                return
             if path == "/api/review":
                 if self.headers.get_content_type() != "application/json":
                     self.respond_json(415, {"error": "JSON is required."})
@@ -1639,6 +1660,8 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                         except (lifecycle.LifecycleError, LookupError, OSError, sqlite3.Error) as exc:
                             print(f"Lifecycle could not record the application: {type(exc).__name__}: {exc}",
                                   file=sys.stderr)
+                            result["message"] = ("The application review was saved, but the lifecycle record "
+                                                 "could not be updated. Check application history.")
                     self.respond_json(200, result)
                 except ValueError as exc:
                     self.respond_json(400, {"error": str(exc)})

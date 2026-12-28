@@ -109,15 +109,22 @@ Résumé links (Word, PDF preview, Compare with master) are 44 px buttons on pho
 
 ### Confirming application history on the phone
 
-When saved postings are waiting only on application history, the Search view shows a collapsed **Confirm application
-history** panel above the lists. It ranks them (provisional APPLY first, then fit score), and shows ten at a time.
+When saved postings are waiting only on unknown or possible application history, the Search view shows a collapsed
+**Confirm application history** panel above the lists. It ranks them (provisional APPLY first, then fit score), and shows ten at a time.
 The ranking is **provisional saved evidence, not eligibility**; a row says when it was scored by an older engine.
 
+* **Check saved evidence** reads the local ledger, lifecycle and saved Gmail candidate index for that posting; it does
+  not contact Gmail. It shows at most ten message matches and ten role-level records, plus counts and incomplete-data
+  warnings. Exact posting links, labeled requisition IDs with employer names, aliases, titles and role-level matches
+  are leads, not proof; check the
+  original record. Missing or unmatched evidence is never proof that you did not apply.
 * For each posting: open the employer's posting, tick *I checked my own application history for this exact
   requisition and I have not applied*, then tap **Confirm not applied**. The button stays disabled until the box is
   ticked, and every confirmation is a separate tap. There is no confirm-all.
 * It calls the existing review action, so the server still refuses when it finds a confirmed or possible earlier
   application, and the phone shows that message and clears the tick. Nothing is applied, emailed or submitted.
+* If your own records establish you applied for that exact requisition, use the separate **Record applied**
+  attestation. This records your confirmation; it does not send an application.
 * Recommendations update after you reload. The panel stores nothing on the phone.
 
 ### Application review on the phone

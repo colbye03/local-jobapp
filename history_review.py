@@ -1,16 +1,19 @@
 """Ranked queue of saved postings whose only open check is application history.
 
 Presentation only. A row appears when the saved search says it would rank APPLY or MAYBE, its application history is
-unknown, and "history unverified" is its only blocker. The rows are provisional saved evidence, not eligibility.
-Each confirmation is an explicit, individual "I have not applied" statement sent to the existing /api/review action,
-which keeps its own server-side checks (confirmed ledger, lifecycle records, possible matches, exact requisition).
-Nothing here clears unknown or possible history, confirms in bulk, applies, emails or submits.
+unknown or possible, and "history unverified" is its only blocker. The rows are provisional saved evidence, not eligibility.
+Each confirmation is an explicit individual statement sent to the existing /api/review action, which keeps its own
+server-side checks (confirmed ledger, lifecycle records, possible matches, exact requisition). Possible matches are
+never cleared as negative. Nothing here confirms in bulk, applies, emails or submits.
 """
 
 import html
 
 import applied_jobs
+import employer_registry
 import job_fit
+import job_product
+import lifecycle_sync
 
 LIMIT = 100
 SHOWN_FIRST = 10
@@ -22,7 +25,7 @@ def esc(value):
 
 
 def queue(jobs):
-    """Eligible saved rows, ranked: provisional APPLY first, then fit score, then the saved order."""
+    """Reviewable saved rows, ranked: provisional APPLY first, then fit score, then the saved order."""
     ranked = []
     for position, job in enumerate(jobs):
         fit = job.get("fit")
@@ -30,7 +33,7 @@ def queue(jobs):
             continue
         provisional = fit.get("provisional")
         blockers = fit.get("blockers")
-        if (provisional not in ("APPLY", "MAYBE") or job.get("application_status") != "unknown"
+        if (provisional not in ("APPLY", "MAYBE") or job.get("application_status") not in ("unknown", "possible")
                 or not isinstance(blockers, list)
                 or {item.get("code") for item in blockers if isinstance(item, dict)} != {"history_unverified"}):
             continue
@@ -44,6 +47,57 @@ def queue(jobs):
         ranked.append(((provisional != "APPLY", -(total if isinstance(total, int) else -1), position), job))
     ranked.sort(key=lambda item: item[0])
     return [job for _, job in ranked]
+
+
+def evidence(key, latest, database, reviews_path):
+    """Read bounded excerpts for a saved exact requisition; never change history or contact Gmail."""
+    import json
+
+    with latest.open(encoding="utf-8") as stream:
+        report = json.load(stream)
+    job = next((row for row in report["jobs"] if row.get("job_key") == key), None)
+    if job is None:
+        raise LookupError("That job is no longer in the latest saved search.")
+    if not isinstance(key, str) or applied_jobs.job_key(job.get("url", "")) != key:
+        raise ValueError("Evidence requires a recognized exact employer requisition.")
+    problems = []
+    entries = employer_registry.load(problems=problems)
+    ledger = job_product.ledger_with_lifecycle(
+        applied_jobs.read_json(applied_jobs.LEDGER, {"confirmed": []}), database)
+    reviews = applied_jobs.read_json(reviews_path, {})
+    candidates = applied_jobs.read_json(applied_jobs.CANDIDATES, {"candidates": []})
+    confirmed = key in applied_jobs.recorded_keys(ledger) or applied_jobs.review_confirms_application(reviews.get(key))
+    matches = applied_jobs.candidate_matches_with_aliases(candidates.get("candidates", []), job, entries)
+    roles = applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)
+    return {
+        "confirmed": confirmed,
+        "candidate_store_available": applied_jobs.CANDIDATES.exists(),
+        "ledger_available": applied_jobs.LEDGER.exists(),
+        "lifecycle_available": lifecycle_sync.database_path(database).exists(),
+        "alias_warnings": bool(problems),
+        "match_count": len(matches),
+        "matches": [{"message_id": str(item.get("message_id", ""))[:200],
+                     "date": str(item.get("date", ""))[:200],
+                     "from": str(item.get("from", ""))[:300],
+                     "subject": str(item.get("subject", ""))[:500],
+                     "snippet": str(item.get("snippet", ""))[:500],
+                     "exact_link": key in item.get("job_keys", []),
+                     "requisition_match": any(applied_jobs.possible_requisition_match(
+                         item, {**job, "company": name})
+                         for name in applied_jobs.employer_names(job["company"], entries) if name),
+                     "incomplete_body": bool(item.get("incomplete_body")),
+                     "prior_count": len(item.get("prior_match_evidence", [])),
+                     "prior": [{"from": str(version.get("from", ""))[:300],
+                                "subject": str(version.get("subject", ""))[:500],
+                                "snippet": str(version.get("snippet", ""))[:500]}
+                               for version in item.get("prior_match_evidence", [])[:3]]}
+                    for item in matches[:10]],
+        "role_count": len(roles),
+        "roles": [{"date": str(item.get("applied_date", ""))[:200],
+                   "message_id": str(item.get("evidence_message_id", ""))[:200]} for item in roles[:10]],
+        "coverage_incomplete": bool(candidates.get("truncated_queries")
+                                    or candidates.get("messages_with_skipped_parts")),
+    }
 
 
 def row(rank, job, safe_url, hidden):
@@ -68,9 +122,13 @@ def row(rank, job, safe_url, hidden):
         f'<p class="history-evidence">Saved evidence from {esc(str(job.get("screened_at") or "")[:10] or "an earlier search")}'
         f' · requisition {esc(key)} {stale}</p>'
         f'<div class="history-actions">{link}'
+        f'<button type="button" class="button history-evidence-load">Check saved evidence</button>'
+        f'<div class="history-evidence-result" role="status"></div>'
         f'<label><input type="checkbox" class="history-check"> I checked my own application history for this exact '
         f'requisition and I have not applied.</label>'
-        f'<button type="button" class="button history-confirm" disabled>Confirm not applied</button></div>'
+        f'<button type="button" class="button history-confirm" disabled>Confirm not applied</button>'
+        f'<label><input type="checkbox" class="history-applied-check"> I verified that I applied for this exact requisition.</label>'
+        f'<button type="button" class="button history-applied" disabled>Record applied</button></div>'
         f'<p class="history-status" role="status"></p></li>'
     )
 
@@ -92,7 +150,9 @@ def section(jobs, safe_url, saved_label=""):
         'recommendation to apply yet.</p>'
         '<p>Confirm a posting only after you checked your own email, employer portals and records for that exact '
         'requisition. Each confirmation is saved individually. Northstar still checks its own ledger and lifecycle '
-        'records and refuses the change when it finds a confirmed or possible earlier application. Nothing is '
+        'records and refuses the change when it finds a confirmed or possible earlier application. Check saved evidence '
+        'reads local records only; a match is not proof and absent evidence does not mean you did not apply. '
+        'Record applied only after verifying the exact requisition. Nothing is '
         'applied, emailed or submitted.</p>'
         f'<ol class="history-list">{"".join(row(i, job, safe_url, i > SHOWN_FIRST) for i, job in enumerate(shown, 1))}</ol>'
         + (f'<p><button type="button" class="button" id="history-more">Show {more} more</button></p>' if more > 0 else '')
@@ -120,6 +180,7 @@ STYLE = """
 .history-actions{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin-top:10px}
 .history-actions label{flex:1 1 260px;display:flex;gap:10px;align-items:flex-start}
 .history-actions input{margin-top:3px}
+.history-evidence-result{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere}
 .history-status{margin:0;min-height:0;overflow-wrap:anywhere}
 .history-status:not(:empty){margin-top:10px}
 @media (max-width:850px){
@@ -147,17 +208,46 @@ SCRIPT = """
   panel.addEventListener('change',event=>{
     const box=event.target.closest('.history-check');
     if(box)box.closest('.history-row').querySelector('.history-confirm').disabled=!box.checked;
+    const applied=event.target.closest('.history-applied-check');
+    if(applied)applied.closest('.history-row').querySelector('.history-applied').disabled=!applied.checked;
   });
   panel.addEventListener('click',async event=>{
-    const button=event.target.closest('.history-confirm');
+    const load=event.target.closest('.history-evidence-load');
+    if(load){
+      const row=load.closest('.history-row'), out=row.querySelector('.history-evidence-result');
+      load.disabled=true;out.textContent='Checking saved evidence…';
+      try{
+        const d=await postJSON('/api/history-evidence',{job_key:row.dataset.historyKey});
+        const lines=[d.confirmed?'Confirmed application exists in local history.':'No confirmed exact application found in the records checked.',
+          'Email matches: '+d.match_count+'; role-level records: '+d.role_count+'. Matches require manual verification.'];
+        if(!d.candidate_store_available||!d.ledger_available||!d.lifecycle_available||d.coverage_incomplete||d.alias_warnings)
+          lines.push('Some local evidence or coverage is unavailable or incomplete; history remains unresolved.');
+        d.matches.forEach(m=>{
+          lines.push((m.exact_link?'Exact posting link':m.requisition_match?'Possible requisition ID and employer match':'Possible title and employer match')+
+            (m.incomplete_body?' (body incomplete)':'')+'\\n'+[m.date,m.from,m.subject,m.snippet,'Message ID: '+m.message_id].filter(Boolean).join(' · '));
+          m.prior.forEach(p=>lines.push('Earlier saved message metadata: '+[p.from,p.subject,p.snippet].filter(Boolean).join(' · ')));
+          if(m.prior_count>3)lines.push('Only the first 3 earlier metadata versions are shown.');
+        });
+        d.roles.forEach(r=>lines.push('Role-level record (requisition unverified): '+r.date+' · Message ID: '+r.message_id));
+        if(d.match_count>10||d.role_count>10)lines.push('Only the first 10 matches of each type are shown.');
+        lines.push('Missing evidence is not evidence that you did not apply.');
+        out.textContent=lines.join('\\n\\n');
+      }catch(error){out.textContent='Evidence unavailable: '+error.message;}
+      load.disabled=false;return;
+    }
+    const button=event.target.closest('.history-confirm, .history-applied');
     if(!button||button.disabled)return;
-    const row=button.closest('.history-row'), box=row.querySelector('.history-check'), out=row.querySelector('.history-status');
+    const row=button.closest('.history-row'), positive=button.classList.contains('history-applied'),
+      box=row.querySelector(positive?'.history-applied-check':'.history-check'), out=row.querySelector('.history-status');
     if(!box.checked)return;
     button.disabled=true;box.disabled=true;out.textContent='Saving…';out.className='history-status';
     try{
-      const d=await postJSON('/api/review',{job_key:row.dataset.historyKey,action:'not_applied',note:%(note)s});
+      const d=await postJSON('/api/review',{job_key:row.dataset.historyKey,action:positive?'applied':'not_applied',
+        note:positive?'Confirmed applied from the history review queue.':%(note)s});
       row.dataset.done='true';
-      out.textContent='Saved: you confirmed you have not applied. The saved recommendation updates after you reload.';
+      row.querySelectorAll('input, button').forEach(control=>{control.disabled=true;});
+      out.textContent=positive?'Saved: you confirmed you applied for this requisition. '+d.message+' Reload to update recommendations.':
+        'Saved: you confirmed you have not applied. The saved recommendation updates after you reload.';
       out.className='history-status success';
       saved+=1;
       summary.textContent=saved+(saved===1?' confirmation':' confirmations')+' saved in this session.';
