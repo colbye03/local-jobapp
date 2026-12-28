@@ -20,7 +20,7 @@ import candidate_profile
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-1.11"
+ENGINE_VERSION = "fit-1.12"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES

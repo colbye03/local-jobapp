@@ -726,7 +726,30 @@ class ApplicationAgentRouteTests(unittest.TestCase):
         self.assertEqual(agent.eligibility(stale, self.f.profile),
                          ["The saved screening or fit predates the current rules; screen and score the posting again."])
         for statement in ("This role is only available to residents of Florida.", "We are unable to hire candidates in Texas.",
-                          "Remote within Germany only.", "Work location must be within Ireland."):
+                          "Remote within Germany only.", "Work location must be within Ireland.",
+                          "Candidates must be within a two-hour commute of Boston.",
+                          "Candidates must be within a 90-minute drive of Boston.",
+                          "Candidates must be within commuting distance of Boston.",
+                          "We require you to live in Orlund Canton.",
+                          "Candidates residing outside Tessmark Territory will not be considered.",
+                          "You must reside no more than 50 miles from our New York office.",
+                          "Only candidates within 60 miles of our San Francisco office are eligible.",
+                          "Only applicants living within 90 minutes of the New York office will be considered.",
+                          "The successful candidate will be based within two hours of our Denver headquarters.",
+                          "Applicants who reside outside Tessmark Territory are ineligible.",
+                          "The employee must work remotely from Orlund Canton.",
+                          "Employment is limited to people living in Orlund Canton.",
+                          "Eligible applicants live in either Maine or Vermont.",
+                          "Your one-way commute to the Larkhaven office must be no more than 45 minutes.",
+                          "Residence in the European Union is a condition of employment.",
+                          "Applicants must be local to the Atlanta office.",
+                          "Applicants must be willing to relocate to Boston before starting.",
+                          "Only applicants based in Orlund Canton will be considered.",
+                          "We can only hire candidates who live in Orlund Canton.",
+                          "Residing outside Tessmark Territory disqualifies applicants.",
+                          "Current residence must be within easy reach of our San Francisco headquarters.",
+                          "Individuals living outside Orlund Canton are not eligible.",
+                          "You must have your permanent home address in Tessmark Territory."):
             edited = copy.deepcopy(self.f.job)
             edited["description"] += "\n" + statement
             legacy = copy.deepcopy(edited)
@@ -754,6 +777,52 @@ class ApplicationAgentRouteTests(unittest.TestCase):
                 self.assertEqual(agent.eligibility(self.f.job, profile),
                                  ["The candidate profile is invalid; correct it before applying."])
                 profile = copy.deepcopy(self.f.profile)
+
+    def test_fresh_commute_restrictions_block_preparation_and_approval(self):
+        self.f.verify()
+        draft = self.f.prepare()
+        for statement in (
+            "Candidates must be within a two-hour commute of Boston.",
+            "Candidates must be within a 90-minute drive of Boston.",
+            "Candidates must be within commuting distance of Boston.",
+            "We require you to live in Orlund Canton.",
+            "Candidates residing outside Tessmark Territory will not be considered.",
+            "You must reside no more than 50 miles from our New York office.",
+            "Only candidates within 60 miles of our San Francisco office are eligible.",
+            "Only applicants living within 90 minutes of the New York office will be considered.",
+            "The successful candidate will be based within two hours of our Denver headquarters.",
+            "Applicants who reside outside Tessmark Territory are ineligible.",
+            "The employee must work remotely from Orlund Canton.",
+            "Employment is limited to people living in Orlund Canton.",
+            "Eligible applicants live in either Maine or Vermont.",
+            "Your one-way commute to the Larkhaven office must be no more than 45 minutes.",
+            "Residence in the European Union is a condition of employment.",
+            "Applicants must be local to the Atlanta office.",
+            "Applicants must be willing to relocate to Boston before starting.",
+            "Only applicants based in Orlund Canton will be considered.",
+            "We can only hire candidates who live in Orlund Canton.",
+            "Residing outside Tessmark Territory disqualifies applicants.",
+            "Current residence must be within easy reach of our San Francisco headquarters.",
+            "Individuals living outside Orlund Canton are not eligible.",
+            "You must have your permanent home address in Tessmark Territory.",
+        ):
+            with self.subTest(statement=statement):
+                job = copy.deepcopy(self.f.job)
+                job["description"] += "\n" + statement
+                job["validation"] = job_validation.screen(job, profile=self.f.profile)
+                self.assertIn("Geographic eligibility is unresolved.", agent.eligibility(job, self.f.profile))
+                with self.assertRaisesRegex(agent.AgentError, "Geographic eligibility is unresolved"):
+                    self.f.prepare(job)
+                with self.assertRaisesRegex(agent.AgentError, "Geographic eligibility is unresolved"):
+                    self.f.approve([draft], {job["job_key"]: job})
+
+        optional = copy.deepcopy(self.f.job)
+        optional["description"] += "\nOccasional travel to Boston is required."
+        optional["validation"] = job_validation.screen(optional, profile=self.f.profile)
+        self.assertEqual(agent.eligibility(optional, self.f.profile), [])
+        optional["description"] += "\nCandidates who live near Boston are welcome but proximity is not required."
+        optional["validation"] = job_validation.screen(optional, profile=self.f.profile)
+        self.assertEqual(agent.eligibility(optional, self.f.profile), [])
 
     def test_explicit_geographic_restriction_keeps_a_history_verified_posting_ineligible(self):
         corpus = [{"text": "Designed enterprise data architecture and Azure governance for healthcare customers.",

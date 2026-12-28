@@ -479,7 +479,8 @@ _FILL_BODY = rf"(?:\s+(?:{_FILL_WORDS})\b){{0,9}}"
 _FILL_END = r"(?:\s*[:(\u2013\u2014,-]\s*)?\s*$"
 _FILL = _FILL_BODY + _FILL_END
 _NOT_NEGATED = (r"(?<!\bnot\s)(?<!n['\u2019]t\s)(?<!\bnever\s)(?<!\bno\s)(?<!\bneither\s)"
-                r"(?<!\bnot\sbe\s)(?<!n['\u2019]t\sbe\s)(?<!\bnever\sbe\s)")
+                r"(?<!\bnot\sbe\s)(?<!n['\u2019]t\sbe\s)(?<!\bnever\sbe\s)"
+                r"(?<!\bmay\sbe\s)(?<!\bmight\sbe\s)(?<!\bcould\sbe\s)")
 _NEG = (r"(?:unable|not\s+able|cannot|can\s?not|can['\u2019]t|won['\u2019]t|will\s+not|do\s+not|don['\u2019]t|"
         r"does\s+not|doesn['\u2019]t|did\s+not|are\s+not|aren['\u2019]t|is\s+not|isn['\u2019]t|not|never|no\s+longer)")
 _HIRE = (r"(?:hir(?:e|ed|ing)|consider(?:ed|ing)?|accept(?:ed|ing)?|employ(?:ed|ing)?|recruit(?:ed|ing)?|"
@@ -563,6 +564,8 @@ _LEFT_CUES = tuple((direction, re.compile(pattern + _FILL, re.I), intrinsic) for
     ("include", r"\bremote(?:ly)?(?:\s+(?:work|working|role|position|job|only|eligible|eligibility|employment|"
                 r"option|opportunity|basis))*\s+(?:within|in|from|across|throughout|inside)", True),
     ("include", r"\bremote(?:ly)?\s*(?:[-\u2013\u2014:(/,])\s*(?:eligib\w+\s*[:\-]\s*)?", True),
+    ("include", rf"\beligible\s+(?:{_PERSON_OBJ}|{_PERSON_NOUN})\s+"
+                r"(?:live|reside|are\s+(?:based|located))\s+(?:in|within)", True),
     ("include", rf"{_NOT_NEGATED}\b(?:requires?|required)\s+(?:that\s+)?(?:all\s+|every\s+|each\s+)?"
                 rf"(?:(?:the|our)\s+)?(?:successful\s+)?(?:[\w-]+\s+){{0,2}}?{_PERSON_OBJ}(?:\s+to)?\s+"
                 rf"(?:(?:also|currently|then|already|still|presently|permanently|physically|legally|primarily)\s+)*{_REL}", True),
@@ -672,7 +675,8 @@ _RESIDENCY_LEFT = re.compile(
     r"\b(?:residen(?:cy|ce)|citizenship|work\s+authori[sz]ation|right\s+to\s+work|presence|domicile)\s+"
     r"(?:in|within|of|for)\s*$", re.I)
 _REQUIRED_RIGHT = re.compile(
-    r"^\W*(?:(?:is|are)\s+)?(?:a\s+)?(?:must|required|mandatory|essential|necessary|requirement|prerequisite)\b", re.I)
+    r"^\W*(?:(?:is|are)\s+)?(?:a\s+)?"
+    r"(?:must|required|mandatory|essential|necessary|requirement|prerequisite|condition\s+of\s+employment)\b", re.I)
 _PAY_STATEMENT = re.compile(
     r"\b(?:salary|salaries|(?<!workers\s)(?<!workers['\u2019]\s)compensation|"
     r"pay\s+(?:range|band|zone|scale|rate|transparency)s?|base\s+(?:pay|salary)|"
@@ -902,6 +906,9 @@ _ANSWER_LEFT = re.compile(r"^\W*(?:(?:A|Answer)\s*[:.-]\s*)?(?:(?:in|inside|with
 
 def _clause_findings(clause, previous=""):
     findings = []
+    if _OPTIONAL_PROXIMITY.search(clause) and not _MANDATORY_LOCATION.search(clause) \
+            and not re.search(r"\bonly\b", clause, re.I):
+        return findings
     if _PAY_STATEMENT.search(clause) and (not _ROLE_WORD.search(clause) or (
             _PAY_FOR_ROLE.search(clause) and not _HARD_RESTRICTION.search(clause))):
         return findings  # pay-zone and salary-scope notes say where a range applies, not who may hold the role
@@ -987,8 +994,9 @@ def _geo_exclusion(findings, home_state):
 
 _UNRESOLVED_CUE = re.compile(
     rf"\b{_NOT_NEGATED}(?:(?:must|should|shall|need\s+to|needs\s+to|required\s+to|have\s+to|has\s+to|will\s+need\s+to|['\u2019]ll\s+need\s+to)\s+"
-    r"(?:(?:currently|permanently|legally|physically|primarily)\s+)*(?:live|reside|relocate|be\s+(?:based|located|resident|"
-    r"domiciled|living|residing))(?:\s+(?:in|within|inside|near|around|to))?|"
+    r"(?:(?:currently|permanently|legally|physically|primarily)\s+)*(?:live|reside|relocate|"
+    r"be\s+(?:(?:currently|permanently|physically|primarily)\s+)?(?:based|located|resident|domiciled|living|residing|present)|"
+    r"work\s+(?:remotely\s+)?(?:from|in|within))(?:\s+(?:in|within|inside|near|around|to))?|"
     r"(?:only|solely|exclusively)\s+(?:open|available)\s+to\s+(?:[\w-]+\s+){0,3}?(?:residents?|citizens?|candidates?|applicants?)"
     r"\s+(?:of|in|from|living\s+in|residing\s+in|based\s+in)|work\s+location\s+(?:must\s+be|is)(?:\s+(?:in|within))?)"
     r"\s+(?P<rest>[^.;\n]{1,90})", re.I)
@@ -1001,12 +1009,163 @@ _ANAPHORA = re.compile(r"\W*(?:(?:one|any|either|each|all)\s+of\s+)?(?:these|tho
                        r"aforementioned)|such)\b", re.I)
 _COMMON_CAPITALS = frozenset("The A An Our Your One Any This That These Those We You It If When Where Each Every".split())
 
+_MANDATORY_LOCATION = re.compile(
+    rf"\b{_NOT_NEGATED}(?P<cue>must|shall|need\s+to|needs\s+to|have\s+to|has\s+to|"
+    rf"(?:is|are)\s+required\s+to|required\s+to|"
+    rf"requires?(?:\s+(?:(?:the|our)\s+)?(?:successful\s+)?{_PERSON_OBJ}\s+to)?|"
+    r"will(?=\s+be\s+(?:based|located|within)))\b", re.I)
+_PROXIMITY_ACTION = re.compile(
+    r"^\s+(?:(?:also|currently|physically|permanently|primarily)\s+)*"
+    r"(?:be\s+(?:(?:able|prepared)\s+to\s+(?:commute|reach)|within|near|local|based|located|resident|living|residing)|"
+    r"live|reside|relocate|commute|maintain|have|hold|keep|establish|"
+    r"residen(?:cy|ce)|(?:a\s+)?(?:home\s+)?address)\b", re.I)
+_PROXIMITY_DETAIL = re.compile(
+    r"\b(?:commut\w*|driv(?:e|ing)|close\s+enough|near(?:by)?|local\s+to|"
+    r"(?:within|no\s+more\s+than|at\s+most|less\s+than|under|up\s+to)\s+(?:(?:a|an|the|reasonable|easy)\s+)*"
+    r"(?:commut\w*|driv\w*|walking|travel(?:ling)?|distance|radius|reach|"
+    r"(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)"
+    r"(?:[-\s]+(?:and\s+(?:a\s+)?half\s+)?)(?:minutes?|hours?|miles?|kilometers?|kilometres?|km|mi)))\b",
+    re.I)
+_OUTSIDE_REJECTED = re.compile(
+    rf"\b(?P<person>{_PERSON_OBJ}|{_PERSON_NOUN})(?:\s+who)?\s+(?:currently\s+)?"
+    r"(?:resid(?:e|es|ing)|liv(?:e|es|ing)|(?:are\s+|is\s+)?(?:based|located))\s+"
+    r"outside(?:\s+of)?\s+(?P<place>[^.;\n]{1,90}?)\s+"
+    r"(?:(?:will|would|shall|can|may|are|is)\s+(?:not|never)\s+"
+    r"(?:be\s+)?(?:considered|accepted|eligible|hired|employed|permitted)|"
+    r"(?:are|is)\s+ineligible)\b", re.I)
+_ONLY_PROXIMITY = re.compile(
+    rf"\bonly\s+(?:{_PERSON_OBJ}|{_PERSON_NOUN})\b"
+    r"(?:(?:\s+[\w-]+){0,4})?\s+within\b", re.I)
+_LIMITED_RESIDENCE = re.compile(
+    rf"\b(?:employment|{_ROLE_NOUN}|hiring)\s+(?:is\s+|are\s+)?"
+    rf"(?:limited|restricted|confined)\s+to\s+(?:{_PERSON_OBJ}|{_PERSON_NOUN})\s+"
+    r"(?:living|residing|based|located)\s+(?:in|within|inside)\s+"
+    r"(?P<place>[^.;\n]{1,90})", re.I)
+_ONLY_RESIDENCE = re.compile(
+    rf"\bonly\s+(?:{_PERSON_OBJ}|{_PERSON_NOUN})\s+(?:who\s+)?(?:(?:are|is)\s+)?"
+    r"(?:live|lives|living|reside|resides|residing|based|located)\s+(?:in|within|from)\s+"
+    r"(?P<place>[^.;\n]{1,90}?)\s+(?:will|would|can|may|are|is)\s+"
+    r"(?:be\s+)?(?:considered|accepted|eligible|hired|employed)\b", re.I)
+_ONLY_HIRING_RESIDENCE = re.compile(
+    rf"\bonly\s+(?:hire|consider|accept|recruit|employ|onboard)\s+(?:{_PERSON_OBJ}|{_PERSON_NOUN})\s+"
+    r"(?:who\s+)?(?:(?:are|is)\s+)?(?:live|lives|living|reside|resides|residing|based|located)\s+"
+    r"(?:in|within|from)\s+(?P<place>[^.;\n]{1,90})", re.I)
+_OUTSIDE_DISQUALIFIES = re.compile(
+    rf"\b(?:residing|living|being\s+(?:based|located))\s+outside(?:\s+of)?\s+"
+    rf"(?P<place>[^.;\n]{{1,90}}?)\s+(?:disqualifies|excludes)\s+(?:{_PERSON_OBJ}|{_PERSON_NOUN})\b", re.I)
+_OPTIONAL_PROXIMITY = re.compile(
+    r"\b(?:proximity|commut\w*|(?:local\s+)?residen(?:cy|ce)|location)\s+"
+    r"(?:is|are)\s+not\s+(?:required|mandatory|necessary)\b", re.I)
+_COMMUTE_SUBJECT = re.compile(
+    r"\b(?:your|the\s+(?:candidate|applicant|employee)['\u2019]?s)\s+"
+    r"(?:one[-\s]way\s+)?(?:commute|drive|travel\s+time)"
+    r"(?:(?:(?!\b(?:but|although|while)\b)[^,;.!?]){0,80})$", re.I)
+_HOME_SUBJECT = re.compile(
+    r"\b(?:your|current|permanent|primary|the\s+candidate['\u2019]?s|the\s+employee['\u2019]?s)\s+"
+    r"(?:residence|residency|domicile|(?:home\s+)?address)\s*$", re.I)
+_ADDRESS_BODY = re.compile(
+    r"^\s+(?:have|hold|maintain|keep|establish)\s+(?:(?:your|their|a|an|the|current|permanent|primary|legal)\s+)*"
+    r"(?:residence|residency|domicile|home|(?:home\s+)?address)\s+(?:in|within|inside|near|at)\s+"
+    r"(?P<place>[^.;\n]{1,90})", re.I)
+_CANDIDATE_PLACE = re.compile(
+    rf"\b(?:{_PERSON_OBJ}|{_PERSON_NOUN})\s+"
+    r"(?:(?:who\s+)?(?:(?:are|is)\s+)?(?:live|lives|living|reside|resides|residing|based|located)\s+|"
+    r"with\s+(?:(?:a|an|the|their|current|permanent|home)\s+)*(?:address|residence|domicile)\s+)?"
+    r"(?:in|within|from|outside(?:\s+of)?)\s+(?P<place>[^.;\n]{1,90})", re.I)
+_EXCLUSION_CONTEXT = re.compile(
+    r"\b(?:(?:will|would|shall|can|may|are|is)\s+(?:not|never)\s+(?:be\s+)?"
+    r"(?:considered|accepted|eligible|hired|employed|permitted)|(?:are|is)\s+ineligible)\b", re.I)
+_OTHER_ENTITLEMENT = re.compile(
+    r"\b(?:not\s+eligible|ineligible)\s+for\s+(?:the\s+|our\s+)?"
+    r"(?:benefits?|services?|products?|membership|discounts?|rewards?|support)\b", re.I)
+_REQUIRED_RESIDENCE = re.compile(
+    rf"\b{_NOT_NEGATED}requires?\s+(?:an?\s+|the\s+)?"
+    r"(?:(?:legal|permanent|primary|current|home)\s+)*"
+    r"(?:residen(?:cy|ce)|address|domicile)\s+(?:in|within|inside|near|of)\s+"
+    r"(?P<place>[^.;\n]{1,90})", re.I)
+_NONMANDATORY_PREFIX = re.compile(
+    r"\b(?:may|might|could|not|never|not\s+be|may\s+be|might\s+be|could\s+be)\s*$", re.I)
+
+
+def _unresolved_proximity(clause):
+    """Keep a required commute or distance unresolved without inferring a candidate's travel time."""
+    only = _ONLY_PROXIMITY.search(clause)
+    if only and not _benign_subject(clause[:only.start()]) and _PROXIMITY_DETAIL.search(clause[only.start():]):
+        return True
+    for match in _MANDATORY_LOCATION.finditer(clause):
+        prefix, body = clause[:match.start()], clause[match.end():]
+        if _NONMANDATORY_PREFIX.search(prefix) or not (
+                _geo_bound(prefix) or (_HOME_SUBJECT.search(prefix) and not _benign_subject(prefix))
+                or (re.search(rf"\b{_PERSON_OBJ}\s+to$", match.group("cue"), re.I)
+                                       and not _benign_subject(prefix))):
+            continue
+        if _PROXIMITY_ACTION.match(body) and _PROXIMITY_DETAIL.search(body):
+            return True
+        if re.match(r"\s+be\s+(?:willing|able|prepared)\s+to\s+relocate\b", body, re.I):
+            return True
+        if _COMMUTE_SUBJECT.search(prefix) and re.match(r"\s+be\b", body, re.I) \
+                and _PROXIMITY_DETAIL.search(body):
+            return True
+        address = _ADDRESS_BODY.match(body)
+        if address and _geographic_place_evidence(address.group("place")):
+            return True
+    return False
+
+
+def _geographic_place_evidence(place):
+    names = [word for word in re.findall(r"\b[A-Z][a-z]{2,}\b", place) if word not in _COMMON_CAPITALS]
+    return bool((names or _GEO_NOUN.search(place) or _place_mentions(place))
+                and not _NON_GEO.search(place) and not _ANAPHORA.match(place))
+
+
+def _unknown_geographic_place(place):
+    return _geographic_place_evidence(place) and not _place_mentions(place)
+
 
 def unresolved_location_requirement(description):
     """A clearly role- or candidate-bound residency/work-location requirement whose place could not be resolved."""
     for clause in _geo_clauses(description):
+        if _unresolved_proximity(clause):
+            return " ".join(clause.split())[:240]
+        outside = _OUTSIDE_REJECTED.search(clause)
+        if outside and not _OTHER_ENTITLEMENT.search(clause) \
+                and not _NONMANDATORY_PREFIX.search(clause[:outside.start()]) \
+                and not _benign_subject(clause[:outside.start()]):
+            if _unknown_geographic_place(outside.group("place")):
+                return " ".join(clause.split())[:240]
+        residence = _REQUIRED_RESIDENCE.search(clause)
+        if residence and not _NONMANDATORY_PREFIX.search(clause[:residence.start()]) \
+                and _geo_bound(clause[:residence.start()]):
+            if _unknown_geographic_place(residence.group("place")):
+                return " ".join(clause.split())[:240]
+        limited = _LIMITED_RESIDENCE.search(clause)
+        if limited and not _benign_subject(clause[:limited.start()]):
+            if _unknown_geographic_place(limited.group("place")):
+                return " ".join(clause.split())[:240]
+        for pattern in (_ONLY_RESIDENCE, _ONLY_HIRING_RESIDENCE, _OUTSIDE_DISQUALIFIES):
+            match = pattern.search(clause)
+            if match and not _benign_subject(clause[:match.start()]) \
+                    and _unknown_geographic_place(match.group("place")):
+                return " ".join(clause.split())[:240]
+        candidate = _CANDIDATE_PLACE.search(clause)
+        if candidate and not _benign_subject(clause[:candidate.start()]) and not _OTHER_ENTITLEMENT.search(clause):
+            prefix, rest = clause[:candidate.start()], candidate.group("place")
+            exclusive = re.search(r"\bonly\s*$", prefix, re.I) or re.search(r"\bonly\W*$", rest, re.I)
+            if (exclusive or _EXCLUSION_CONTEXT.search(rest)) and _unknown_geographic_place(rest):
+                return " ".join(clause.split())[:240]
         if geographic_restrictions(clause) or _state_restrictions(clause):
             continue
+        for required in _MANDATORY_LOCATION.finditer(clause):
+            if not re.search(rf"\b{_PERSON_OBJ}\s+to$", required.group("cue"), re.I) \
+                    or _benign_subject(clause[:required.start()]):
+                continue
+            rest = clause[required.end():]
+            if re.match(r"\s+(?:live|reside|relocate|be\s+(?:based|located))\s+"
+                        r"(?:in|within|inside|near|around|to)\b", rest, re.I) \
+                    and not _place_mentions(rest) and not _NON_GEO.search(rest) and not _ANAPHORA.search(rest):
+                names = [word for word in re.findall(r"\b[A-Z][a-z]{2,}\b", rest) if word not in _COMMON_CAPITALS]
+                if names or _GEO_NOUN.search(rest):
+                    return " ".join(clause.split())[:240]
         for match in _UNRESOLVED_CUE.finditer(clause):
             if not _geo_bound(clause[:match.start()]):
                 continue

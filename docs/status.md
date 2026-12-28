@@ -2,6 +2,16 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
+**Commute and unknown-place correction (validation-1.12 / fit-1.12, staging only).** Explicit mandatory proximity,
+commute, drive-time or distance conditions now require geographic review rather than assuming a candidate's commute or
+rejecting an unmeasured distance. Unrecognized places in explicit residency requirements and exclusion-from-consideration
+wording also require review. The evidence includes the posting statement. Optional proximity, conditional requirements
+and occasional work travel are not themselves a mandatory commute. Saved validation and fit versions are invalidated;
+application preparation and approval independently re-screen geographic evidence. These are deterministic textual
+rules, not geocoding or proof of candidate eligibility: unfamiliar wording, conditional scope and ambiguous places can
+still require human review. The synthetic holdout is development evidence, not a population accuracy estimate. Nothing
+in this entry asserts deployment, production screening or autonomous submission.
+
 **Historical development validation: geographic-restriction correction (validation-1.11 / fit-1.11, staging only).** An
 independent review showed that explicit role restrictions in the description ("only available to residents of Florida",
 "unable to hire candidates in Texas", "a remote role based in Germany", "Remote within Germany only") still produced an
