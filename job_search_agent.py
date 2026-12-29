@@ -607,7 +607,7 @@ def registry_sources(existing, entries):
     group_type = getattr(module, "RegistryGroup", None)
     if group_type is not None and len(sites) > 1:
         group = group_type(sites, workers=SITE_WORKERS)
-        group.name = "Employer sites"
+        group.name, group.timeout = "Employer sites", discovery_execution.SITES_TIMEOUT
         fresh = [adapter for adapter in fresh if adapter not in sites] + [group]
     return fresh
 
@@ -615,7 +615,7 @@ def registry_sources(existing, entries):
 def source_time(adapter):
     """(guaranteed, maximum) retrieval seconds for one discovery unit."""
     if isinstance(adapter, ats_adapters.RegistryGroup):
-        return discovery_execution.REGISTRY_FLOOR, discovery_execution.REGISTRY_TIMEOUT
+        return discovery_execution.REGISTRY_FLOOR, getattr(adapter, "timeout", discovery_execution.REGISTRY_TIMEOUT)
     cap = discovery_execution.SLOW_SOURCE_TIMEOUTS.get(adapter.name, discovery_execution.SOURCE_TIMEOUT)
     return min(cap, discovery_execution.SOURCE_FLOOR), cap
 

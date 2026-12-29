@@ -112,7 +112,10 @@ Adapters subclass `source_adapters.SourceAdapter`; they implement `pages`, `raw_
 * `AtsAdapter.search` wraps the base `search` only to add coverage fields: `employer_id`, `ats`, `board`, `requests`,
   `board_missing` (HTTP 404/410, which `record_health` counts), and the `unavailable` access status for robots
   refusals.
-* HTTP 429 and 5xx are retried with `Retry-After` and backoff. **Workday also answers 429 for a wrong tenant or data
+* HTTP 429 and 5xx are retried with `Retry-After` and backoff; a 429 that names no `Retry-After` waits 10 seconds.
+  Workday's Cloudflare front refuses a burst of `robots.txt` requests across tenants even when listing requests
+  succeed, so those are spaced one second apart across all tenants and a refused one waits 30 seconds.
+  **Workday also answers 429 for a wrong tenant or data
   centre guess**, so during seeding a 429 on a guess meant "not here". On a verified tenant a 429 is real throttling:
   the source is reported `failed` (a transient error, never `board_missing`, so it is not counted towards `dead`) and
   is retried next cycle. In the live dry run 1 of 51 Workday tenants (Red Hat) was throttled this way and answered
@@ -128,8 +131,9 @@ in registry order, so output is deterministic. One crashing adapter never takes 
 
 A **time budget** (default 1100 s, inside the 1500 s discovery allowance in `job_cycle.py`) bounds the group. A board
 not reached before the budget is reported `failed` with a `Skipped:` reason, so its earlier results are carried
-forward by `source_watermarks` rather than lost. A board that has already started may finish its own request ceiling
-(at most about two minutes for Workday).
+forward by `source_watermarks` rather than lost. A board still running at the budget makes no further requests and
+returns the postings it has, marked `partial`, so the worker's hard time limit does not discard them. Workday tenants
+share one interleaving queue so the other platforms' boards are not left until after all of them.
 
 **Measured:** a live dry run of the entire seed (245 searchable entries, five families, real network, no files
 written) finished in 370 s with 999 requests, 883 postings passing the title and location filters, 0 boards skipped

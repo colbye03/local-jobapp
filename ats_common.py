@@ -25,6 +25,8 @@ import source_watermarks
 
 USER_AGENT = "PersonalJobResearch/1.0 (read-only public job boards; personal research)"
 HOST_INTERVAL = 1.0
+REFUSAL_SECONDS = 10.0  # wait before retrying a 429 that names no Retry-After
+ROBOTS_REFUSAL_SECONDS = 30.0  # longer for a paced robots.txt, which the whole family waits on
 MAX_BYTES = 40_000_000  # the largest real board seen (Ashby: OpenAI) is about 15 MB
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 # Used for servers that search by keyword when no candidate search plan is available.
@@ -164,6 +166,7 @@ class AtsAdapter(source_adapters.SourceAdapter):
 
     ats = ""
     min_interval = HOST_INTERVAL
+    robots_pace = None  # (name, seconds) when one client limit covers robots.txt across this family's hosts
     max_requests = 40
     max_detail_failures = 3
 
@@ -176,6 +179,7 @@ class AtsAdapter(source_adapters.SourceAdapter):
         self.post_transport = post_transport or fetch_post_json
         self.max_requests = max_requests or self.max_requests
         self.now = now or (lambda: datetime.now(timezone.utc))
+        self.deadline = None  # context-clock time after which this board makes no more requests
         self.reset()
 
     def reset(self):
@@ -183,20 +187,28 @@ class AtsAdapter(source_adapters.SourceAdapter):
         self.missing = self.unavailable = ""
 
     # -- requests ------------------------------------------------------------------------------------------------
-    def call(self, context, url, operation):
+    def call(self, context, url, operation, pace=None):
         host = urlsplit(url).hostname
 
         def attempt():
+            if self.deadline is not None and context.clock() >= self.deadline:
+                raise RequestCeiling("Stopped at this cycle's time budget for employer boards.")
             if self.requests >= self.max_requests:
                 raise RequestCeiling(f"Stopped at this source's ceiling of {self.max_requests} requests.")
             self.requests += 1
             self.limits.wait(host, self.min_interval)
+            if pace:
+                self.limits.wait(*pace)
             try:
                 return operation()
             except urllib.error.HTTPError as exc:
                 delay = source_adapters.retry_after_seconds(exc.headers)
                 code = exc.code
                 exc.close()
+                if code == 429:
+                    delay = delay or (ROBOTS_REFUSAL_SECONDS if pace else REFUSAL_SECONDS)
+                    if pace:
+                        self.limits.back_off(pace[0], delay)
                 if code == 429 or code >= 500:
                     self.limits.back_off(host, delay)
                     raise source_adapters.Transient(f"HTTP {code}") from exc
@@ -243,7 +255,8 @@ class AtsAdapter(source_adapters.SourceAdapter):
         """True when robots.txt permits ``url``. Records why not in ``self.unavailable`` and returns False."""
         host = urlsplit(url).hostname
         try:
-            text = self.request_text(context, f"https://{host}/robots.txt")
+            text = self.call(context, f"https://{host}/robots.txt",
+                             lambda: self.text_transport(f"https://{host}/robots.txt"), pace=self.robots_pace)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 self.unavailable = (f"robots.txt on {host} cannot be read (HTTP {exc.code}), so automated access "

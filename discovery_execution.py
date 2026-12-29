@@ -16,6 +16,7 @@ SOURCE_TIMEOUT = 90
 SOURCE_FLOOR = 45
 SLOW_SOURCE_TIMEOUTS = {"Microsoft careers": 300}  # rate limited to one request every few seconds
 REGISTRY_TIMEOUT = 540
+SITES_TIMEOUT = 720  # one-site-per-employer boards are the slowest to read; other sources keep their minimum shares
 REGISTRY_FLOOR = 240
 RETRIEVAL_BUDGET = 1050
 VALIDATION_TIMEOUT = 120

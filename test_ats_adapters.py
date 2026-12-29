@@ -473,6 +473,25 @@ class HostLimitTests(unittest.TestCase):
         gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
         self.assertTrue(all(gap >= 0.012 for gap in gaps), gaps)
 
+    def test_workday_robots_files_are_spaced_across_tenants_and_a_refused_one_waits_before_retrying(self):
+        clock = Clock()
+        limits = ats_common.HostLimits(1.0, clock, clock.sleep)
+        asked = []
+
+        def answer(url, payload):
+            asked.append(clock.now)
+            return "User-agent: *\nAllow: /\n"
+
+        for board, routes in (("acme", [("robots.txt", answer)]),
+                              ("beta", [("robots.txt", [http_error(429), answer])])):
+            net = Net(routes)
+            adapter, _ = build("workday", net, board=board, clock=clock, limits=limits, site="External",
+                               host=f"{board}.wd5.myworkdayjobs.com")
+            self.assertTrue(adapter.check_robots(context(net, clock), f"https://{board}.wd5.myworkdayjobs.com/x"))
+        self.assertEqual(len(asked), 2)
+        self.assertGreaterEqual(asked[1] - asked[0], 1.0 + ats_common.ROBOTS_REFUSAL_SECONDS)
+        self.assertEqual(clock.slept.count(1.0), 1)  # only the second tenant's first request waited its turn
+
 
 class StubAdapter:
     source_type = source_adapters.DIRECT_EMPLOYER
@@ -524,6 +543,28 @@ class GroupTests(unittest.TestCase):
     def test_hosts_are_interleaved_so_one_host_cannot_hold_every_worker(self):
         adapters = [StubAdapter(entry("greenhouse", name, name)) for name in "abc"] + \
                    [StubAdapter(entry("ashby", name, name)) for name in "xy"]
+        self.assertEqual(ats_adapters.interleave(adapters), [0, 3, 1, 4, 2])
+
+    def test_a_board_still_running_at_the_budget_keeps_what_it_has(self):
+        clock = Clock()
+
+        def slow_listing(url, payload):
+            clock.now += 100.0
+            return {"jobPostings": [{"title": "Senior Solutions Architect", "externalPath": "/job/A/x_1",
+                                     "locationsText": "Remote - US"}], "total": 1}
+
+        net = Net([("robots.txt", "User-agent: *\nAllow: /\n"), ("/jobs", slow_listing)])
+        adapter, _ = build("workday", net, board="acme", clock=clock, site="External",
+                           host="acme.wd5.myworkdayjobs.com")
+        jobs, coverage = ats_adapters.RegistryGroup([adapter], budget=50.0).search(context(net, clock))
+        self.assertEqual(coverage[adapter.name]["status"], "partial")
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(jobs[0]["description_incomplete"])
+        self.assertEqual(net.urls("/job/A/"), [])
+
+    def test_workday_tenants_share_one_queue_so_other_platforms_are_not_left_until_last(self):
+        adapters = [StubAdapter(entry("workday", name, name, host=f"{name}.wd5.myworkdayjobs.com", site="x"))
+                    for name in "abc"] + [StubAdapter(entry("smartrecruiters", name, name)) for name in "xy"]
         self.assertEqual(ats_adapters.interleave(adapters), [0, 3, 1, 4, 2])
 
     def test_real_adapters_run_through_the_group(self):

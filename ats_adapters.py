@@ -376,7 +376,11 @@ def registry_adapters(entries=None, *, ats=None, limits=None, **options):
 
 
 def host_of(adapter):
+    """The queue an adapter belongs to when interleaving. Every Workday tenant has its own host but they share one
+    queue, so the other platforms' boards are not left until after all of them."""
     entry = adapter.entry
+    if entry["ats"] == "workday":
+        return "workday"
     defaults = {"greenhouse": "boards-api.greenhouse.io", "lever": "api.lever.co", "ashby": "api.ashbyhq.com",
                 "smartrecruiters": "api.smartrecruiters.com"}
     return entry.get("host") or defaults.get(entry["ats"], entry["id"])
@@ -418,6 +422,7 @@ class RegistryGroup:
         started = context.clock()
         if started >= deadline:
             return self.failed(adapter, 0.0, SKIPPED)
+        adapter.deadline = deadline  # a board still running then returns what it has instead of being killed
         try:
             return adapter.search(context)
         except Exception as exc:  # one broken adapter must never take the other boards down

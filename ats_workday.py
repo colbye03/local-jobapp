@@ -46,6 +46,7 @@ class WorkdayAdapter(AtsAdapter):
 
     ats = "workday"
     min_interval = 2.0
+    robots_pace = ("workday robots.txt", 1.0)  # a burst across tenants is refused, though listing requests are not
     max_requests = 60
     page_size = 20
     queries_per_run = 3
