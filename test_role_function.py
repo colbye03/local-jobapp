@@ -23,6 +23,7 @@ class TitleTests(unittest.TestCase):
         for title in ("Senior Solutions Architect", "Data Engineer", "Analytics Engineer", "AI Engineer",
                       "Technical Account Manager", "Forward Deployed Engineer", "Site Reliability Engineer",
                       "Cloud Platform Engineer", "DevOps Engineer", "MLOps Engineer", "Security Solutions Architect",
+                      "Machine Learning Platform Engineer", "ML Infrastructure Engineer",
                       "Presales Solutions Engineer"):
             with self.subTest(title):
                 self.assertIsNone(rf.title_discipline(title))
@@ -74,6 +75,17 @@ class ResponsibilityTests(unittest.TestCase):
                     "Automate toil with Python and Terraform.", "Maintain runbooks and on-call rotations.")
         self.assertFalse(rf.assess("Site Reliability Engineer", sre)["mismatch"])
         self.assertFalse(rf.assess("Platform Specialist", sre)["mismatch"])
+
+    def test_customer_service_as_a_product_domain_is_not_customer_facing_architecture(self):
+        domain = lines("Machine learning is at the heart of Customer Service and Customer Support products.",
+                       "The team fine-tunes and evaluates models that answer customer questions.",
+                       "Partner with product managers and data scientists to design AI features.",
+                       "Create a multi-year roadmap and drive architectural decisions for the ML stack.")
+        self.assertTrue(rf.assess("Senior Staff Machine Learning Engineer, Post Training", domain)["mismatch"])
+        advisory = lines("Run architecture workshops with enterprise customers.",
+                         "Deliver proofs of concept on Databricks and Snowflake.",
+                         "Advise customers on lakehouse migrations.")
+        self.assertFalse(rf.assess("Senior Machine Learning Engineer", advisory)["mismatch"])
 
     def test_data_platform_software_engineering_is_decided_by_the_work(self):
         data = lines("Build the data platform on Spark and Delta Lake.",

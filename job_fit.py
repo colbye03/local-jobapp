@@ -730,7 +730,8 @@ class _Context:
         self._support, self._assess = {}, {}
         self.exclusions, self.blockers, self.cautions = [], [], []
         self.function = role_function.assess(
-            self.title, [line for line in self.lines if line["kind"] in {"responsibility", "general"}])
+            self.title, [line for line in self.lines if line["kind"] == "responsibility"
+                         or (line["kind"] == "general" and skills_of(line["text"]))])
 
     def exclude(self, code, text, hard=True):
         self.exclusions.append({"code": code, "text": text, "hard": hard})

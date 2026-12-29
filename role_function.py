@@ -91,6 +91,15 @@ _TARGET_LINE = re.compile(
 # Work that lane 6 (SRE, DevOps, platform and cloud engineering) evaluates selectively: responsibilities alone never
 # make a posting a mismatch, because the same lines describe a platform role the candidate may want.
 _SELECTIVE_LINES = {"operations and reliability"}
+# What keeps a title that names an adjacent discipline in scope: customer-facing, architecture and data-platform work.
+# Generic words ("roadmap", "stakeholders", "architectural decisions") appear in every senior posting, so they do not.
+_STRONG_TARGET_LINE = re.compile(
+    r"\b(?:solution(?:s)?\s+(?:design|architecture)|customer[- ]facing|(?:with|for|advis\w+|engag\w+)\s+"
+    r"(?:enterprise\s+)?(?:customers|clients)|(?:customer|client)\s+(?:workshops?|engagements?|architectures?)|"
+    r"pre-?sales|proof[- ]of[- ]concept|pocs?|technical\s+(?:discovery|advis\w+|workshops?)|"
+    r"reference\s+architectur\w+|data\s+(?:platform|lakehouse|pipelines?|warehouse|governance|engineering)|migrat\w+|"
+    r"enterprise\s+(?:architecture|data)|spark|delta\s+lake|databricks|snowflake|lakehouse|etl|elt|data\s+factory)\b",
+    re.I)
 
 
 def _head(title):
@@ -164,6 +173,7 @@ def assess(title, lines):
         if label and label != "target":
             others[label] = others.get(label, 0) + 1
     targets = sum(label == "target" for label in labels)
+    strong = sum(label == "target" and bool(_STRONG_TARGET_LINE.search(text)) for label, text in zip(labels, texts))
     dominant = max(others, key=others.get) if others else None
     other_count = others.get(dominant, 0) if dominant else 0
     inferred = {label: count for label, count in others.items() if label not in _SELECTIVE_LINES}
@@ -176,7 +186,7 @@ def assess(title, lines):
         inferred[inferred_label] >= 2 * max(1, targets)
     if found and found[1] == "strong":
         result.update(discipline=found[0], source="title", evidence=found[2], mismatch=True)
-    elif found and not (targets >= 3 and targets >= 2 * max(1, other_count)):
+    elif found and not (strong >= 2 and strong >= 2 * max(1, other_count)):
         result.update(discipline=found[0], source="title", evidence=found[2], mismatch=True)
     elif not found and responsibilities_say and not _TARGET_HEAD.search(_head(title)):
         result.update(discipline=inferred_label, source="responsibilities", mismatch=True,
