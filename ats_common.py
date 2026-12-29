@@ -185,7 +185,7 @@ class AtsAdapter(source_adapters.SourceAdapter):
         self.reset()
 
     def reset(self):
-        self.requests = self.detail_failures = self.detail_skipped = 0
+        self.requests = self.detail_failures = self.detail_skipped = self.detail_reused = 0
         self.missing = self.unavailable = ""
 
     # -- requests ------------------------------------------------------------------------------------------------
@@ -241,8 +241,17 @@ class AtsAdapter(source_adapters.SourceAdapter):
                 self.missing = f"HTTP {exc.code}"
             raise
 
+    def cacheable(self, data):
+        return isinstance(data, dict) or (isinstance(data, str) and bool(data.strip()))
+
     def detail(self, context, url, post=None, text=False):
         """A per-posting request that gives up quickly when the server keeps refusing."""
+        cache = getattr(context, "detail_cache", None) if post is None else None
+        if cache is not None:
+            data = cache.get(url)
+            if data is not None:
+                self.detail_reused += 1
+                return data
         if self.detail_failures >= self.max_detail_failures:
             raise ValueError("The server kept refusing detail requests; these postings are retried next run.")
         try:
@@ -251,6 +260,8 @@ class AtsAdapter(source_adapters.SourceAdapter):
             self.detail_failures += 1
             raise
         self.detail_failures = 0
+        if cache is not None and self.cacheable(data):
+            cache.put(url, data)
         return data
 
     def check_robots(self, context, url):
@@ -294,7 +305,8 @@ class AtsAdapter(source_adapters.SourceAdapter):
         jobs, coverage = super().search(context)
         entry = coverage.get(self.name)
         if entry is not None:
-            entry.update(employer_id=self.entry["id"], ats=self.ats, board=self.board, requests=self.requests)
+            entry.update(employer_id=self.entry["id"], ats=self.ats, board=self.board, requests=self.requests,
+                         details_reused=self.detail_reused)
             if self.unavailable:
                 entry.update(status="not connected", access="unavailable", reason=self.unavailable, matches=0,
                              processed=0)

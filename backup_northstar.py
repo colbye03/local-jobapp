@@ -49,7 +49,7 @@ SECRETS = frozenset({"gmail-client.json", "gmail-personal-client.json", "gmail-t
                      "gmail-personal-token.json", "dashboard-password", "inference-server.key"})
 # Session logins and runtime markers are meaningless after a restore; restoring them could resurrect old logins.
 EPHEMERAL = frozenset({"dashboard-sessions.sqlite3", "dashboard-keepalive.lock", "inference-interactive.marker",
-                       "inference-server-status.json"})
+                       "inference-server-status.json", "detail-cache.sqlite3"})  # the last is a re-fetchable cache
 # Subdirectories the code loads at run time (the employer seed and benchmark cases, and the installable-app icons).
 # Without them a restored installation loses its seed registry and its home-screen icons.
 RUNTIME_DIRECTORIES = ("data", "pwa_assets")

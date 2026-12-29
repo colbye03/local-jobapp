@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 
+import detail_cache
 import discovery_recovery
 
 SOURCE_TIMEOUT = 90
@@ -109,6 +110,7 @@ def locked_worker(payload):
 
     paragraphs = agent.resume_paragraphs(agent.ROOT / "resumes")
     context = agent.adapter_context()
+    context.detail_cache = detail_cache.DetailCache(Path(payload["database"]).parent)
     context.plan = candidate_search_plan.load(paragraphs, agent.ROLE_FAMILIES)
     context.windows = {
         name: {key: datetime.fromisoformat(value) if key in ("start", "end") and isinstance(value, str) else value

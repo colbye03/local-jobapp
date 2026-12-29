@@ -57,6 +57,9 @@ class WorkdayAdapter(AtsAdapter):
         super().reset()
         self.payload_variant = 0
 
+    def cacheable(self, data):
+        return isinstance(data, dict) and isinstance(data.get("jobPostingInfo"), dict)
+
     def payload(self, query, offset):
         variants = (
             {"appliedFacets": {}, "limit": self.page_size, "offset": offset, "searchText": query},
