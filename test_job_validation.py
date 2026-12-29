@@ -1285,7 +1285,8 @@ class ActualRequirementTests(unittest.TestCase):
                           "If you are not a California resident, please look elsewhere. If you live outside "
                           "California, please do not apply.",
                           "If you are interested in this position, please be aware you have to live in California.",
-                          "If you live outside California, please do not submit an application."):
+                          "If you live outside California, please do not submit an application.",
+                          "This role requires 3 days a week in our Austin office and quarterly travel to headquarters."):
             with self.subTest(statement):
                 self.assertEqual(self.location(statement)["eligibility"], "conflicting_evidence")
         for statement in ("Additionally, if hired you will be required to attend in person onboarding.",
@@ -1296,7 +1297,8 @@ class ActualRequirementTests(unittest.TestCase):
                           "You are expected to spend time in person through regular onsites.",
                           "Run workshops and stakeholder interviews, virtual and in person, to gather business "
                           "requirements.",
-                          "You will work remotely or 3 days a week in our New York headquarters."):
+                          "You will work remotely or 3 days a week in our New York headquarters.",
+                          "We expect you to be in our Austin office for onboarding and occasionally thereafter."):
             with self.subTest(statement):
                 self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
 

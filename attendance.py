@@ -62,7 +62,7 @@ _OFFICE_OR_REMOTE = re.compile(
 # Where one statement in a clause ends and another with its own verb begins.
 _NEXT_STATEMENT = re.compile(
     r",?\s*\b(?:and|but)\s+(?=(?:also\s+)?(?:you|we|must|required|expected|will|be\s+(?:able|willing)|able|willing|"
-    r"visit\w*|travel\w*|attend\w*|meet\w*|join\w*|occasionally|periodically)\b)|"
+    r"visit\w*|travel\w*|attend\w*|meet\w*|join\w*|occasional\w*|periodic\w*|quarterly|annual\w*)\b)|"
     r",\s*(?=(?:also\s+)?(?:visit\w*|travel\w*)\b)", re.I)
 _WEEKLY = re.compile(
     rf"\b{_NUMBER}\s*\+?\s*(?:full\s+)?(?:days?|x|times?)\s*(?:a|per|each|every|/)\s*(?:work\s*)?(?:week|wk)\b", re.I)
@@ -100,6 +100,8 @@ _PART_BOUNDARY = re.compile(r",|\b(?:and|but|with)\b", re.I)
 _ONBOARDING = re.compile(
     r"\bin[\s-](?:person|office)\s+(?:new[\s-]hire\s+)?(?:on[\s-]?boarding|orientation)\b|"
     r"\b(?:on[\s-]?boarding|orientation)\b[^.;,]{0,40}?\b(?:in[\s-]person|on[\s-]?site|in[\s-](?:the\s+)?office)\b|"
+    r"\b(?:in|at)\s+(?:our|the)\s+(?:[\w.'’-]+\s+){0,4}?(?:office|offices|headquarters|HQ|hub|campus)\s+for\s+"
+    r"(?:(?:your|the|new[\s-]hire)\s+)?(?:on[\s-]?boarding|orientation)\b|"
     r"\b(?:attend|complete|travel\w*\s+for)\b[^.;,]{0,30}?\b(?:on[\s-]?boarding|orientation)\b", re.I)
 
 
