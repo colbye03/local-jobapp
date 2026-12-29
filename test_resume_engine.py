@@ -116,6 +116,26 @@ class ResumeEngineTests(unittest.TestCase):
         self.assertTrue(rows[0]["changed"])
         self.assertEqual(engine.versions(JOB["job_key"], self.database)[0]["version"], 1)
 
+    def test_relevant_lines_lead_their_section_and_ordering_is_undone_when_pages_overflow(self):
+        master = self.directory / "master-architecture.docx"
+        parsed = engine.layout(engine.read_document_xml(master))
+        chosen = engine.plan(parsed, engine.load_corpus(self.directory),
+                             {"title": "Architect", "description": "Own roadmap decisions and governance."})
+        text = {slot["slot"]: slot["text"] for slot in chosen}
+        self.assertEqual(text["csa.1"], "Advise executives on roadmap decisions.")
+        self.assertEqual(sorted(text[f"csa.{n}"] for n in (1, 2, 3)), sorted(ARCH["csa"]))
+        self.assertEqual((text["row1.label"], text["row1.skills"]), ARCH["rows"][1])
+        self.assertTrue(next(slot for slot in chosen if slot["slot"] == "csa.1")["moved"])
+        rendered = []
+
+        def renderer(xml):
+            rendered.append(xml)
+            return {"pages": 3 if len(rendered) == 1 else 2}
+
+        engine.fit_to_pages(lambda current: [slot["text"] for slot in current], chosen, renderer)
+        self.assertEqual(rendered[1][rendered[1].index("Lead architecture workshops with healthcare customers.") + 1],
+                         "Advise executives on roadmap decisions.")
+
     def test_every_replacement_exists_in_supplied_resumes(self):
         result = engine.generate(JOB, directory=self.directory, database=self.database, renderer=two_pages, write_pdf=False, track="architecture")
         corpus = engine.load_corpus(self.directory)

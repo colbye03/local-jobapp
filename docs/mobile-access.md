@@ -143,7 +143,9 @@ the initial reliability window, never in the middle of a search cycle. Nothing h
 
 * The mini PC is signed in to a Tailscale account you control, or you are willing to create a free personal tailnet.
 * The phone can install the Tailscale app and sign in to the same tailnet.
-* WSL and the dashboard are kept running as they are today (the dashboard unit is enabled and linger is on).
+* WSL and the dashboard are kept running as they are today. The dashboard unit is enabled, but user lingering is
+  **off**: a logon-triggered Windows task keeps WSL running, so Northstar returns after a reboot only once you sign in
+  to Windows (see "Startup after a reboot" in `guide.md`).
 * Windows reaches WSL's loopback listener through WSL's `localhost` forwarding. `Start-Northstar.ps1` already relies on
   this when it opens the dashboard in the Windows browser. To confirm, from Windows PowerShell:
   `curl.exe -s -o NUL -w "%{http_code}" http://127.0.0.1:8765/connect` should print `200`.

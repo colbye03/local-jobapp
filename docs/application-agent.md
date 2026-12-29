@@ -29,8 +29,13 @@ fill, authenticate to or submit anything.
    Scoring preferences and declared skills are not verified employment history.
 3. Check the employer posting and complete application history, then record the evidence.
    This does not invent missing employer evidence or override the active screening policy.
-   Closed/unverified postings, unresolved geography, insufficient verified compensation,
+   Closed/unverified postings, unresolved geography, a published base that cannot reach your floor,
    qualification blockers, conflicting information and previous applications remain blocked.
+   One compensation policy applies to screening, recommendations and preparation: only a verified
+   annual base ceiling below the floor excludes a posting. A range that crosses the floor, a contract
+   rate or an undisclosed salary stays eligible, is labelled "Verify attainable pay" and must be
+   acknowledged before approval. OTE, bonus, equity and total compensation never count as base pay.
+   Autonomous submission (not enabled) would still require the bottom of the range to meet your minimum.
    Your per-posting attestation can lift only an *unknown* application history. A confirmed
    application, or a `possible` status (matching application email or role evidence found by the
    saved-report screening), is never lifted by it: resolve that evidence in the application history
@@ -50,7 +55,9 @@ fill, authenticate to or submit anything.
    keyword checks, not a guarantee of detecting every attestation.
 5. Prepare a tailored résumé. The existing résumé engine is used without changing its factual,
    formatting or two-page validation. It copies source text rather than generating career
-   claims. Failed or unvalidated rendering cannot produce a submission-ready draft.
+   claims; within each section the lines most relevant to the posting come first, and the original
+   order is restored if the reorder would push the document past two pages. Failed or unvalidated
+   rendering cannot produce a submission-ready draft.
 6. Review the immutable Word snapshot, comparison, candidate/template versions, job evidence
    and answers. Edit answers with factual evidence and explicit review. To revise the résumé,
    edit/import the master, verify its source evidence, approve the new bytes and prepare again.
@@ -98,14 +105,18 @@ entry records `review: {version, digest, acknowledged, items: [{id, kind, where}
 nothing to review (for instance a headline equal to the master's) keeps the bare `{id, digest}` form.
 
 The answer gate requires every factual or unrecognized answer or selected option to match the complete value of a
-verified candidate fact, case-insensitively. A question explicitly mapped to a verified field can use that field;
-otherwise it must match a qualification-related field such as `certifications`, `skills`, `experience`, `project`,
-`career_statement` or `leadership`. Short ambiguous values such as `Yes`, `No` and counts require an explicit
-question-to-fact mapping. Only a narrow set of recognized motivation/preference question-and-answer pairs is exempt;
-other subjective wording may be blocked. Verify the exact value and source in **Verified candidate information**,
-then prepare again; a changed fact invalidates existing snapshots. Exact matching may block true paraphrases, and
-neither matching nor user verification proves truth or semantic relevance. Declined optional answers are exempt from
-this fact gate. Sensitive questions still require explicit user review; legal attestations remain blocked regardless.
+verified candidate fact, case-insensitively, **and** that fact must be about what the question asks
+(`answer_evidence.py`). The question's kind (work authorization, clearance, certification, license, degree, notice,
+salary, people management, employment, years, experience, preference) limits which facts count; named technologies,
+vendors, credentials, employers and fields must appear in the fact; asked degree, clearance and certification levels
+must be reached. So an Azure certification no longer answers an AWS certification or security clearance question, and
+sponsorship and authorization facts do not answer each other. Short ambiguous values such as `Yes`, `No` and counts
+require an explicit question-to-fact mapping. Only a narrow set of recognized motivation/preference
+question-and-answer pairs is exempt; other subjective wording may be blocked. Verify the exact value and source in
+**Verified candidate information**, then prepare again; a changed fact invalidates existing snapshots. Exact and
+keyword matching may block true paraphrases, and neither matching nor user verification proves truth. Declined
+optional answers are exempt from this fact gate. Sensitive questions still require explicit user review; legal
+attestations remain blocked regardless.
 
 This is a keyword check, not semantic verification, and the panel says so. It does not prove a statement
 true or false, does not read protected résumé text (name, employers, titles, dates, education, which the

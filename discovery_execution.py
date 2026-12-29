@@ -1,6 +1,6 @@
 """Run discovery work in killable subprocesses with per-source checkpoints."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 import json
 import os
@@ -89,6 +89,14 @@ def worker(payload):
         return locked_worker(payload)
 
 
+def read_through(window):
+    """How far back a source must be searched, by hour; a source never recorded sorts as oldest."""
+    start = (window or {}).get("start")
+    if not isinstance(start, datetime):
+        return ""
+    return start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")
+
+
 def locked_worker(payload):
     import candidate_search_plan
     import job_search_agent as agent
@@ -115,9 +123,11 @@ def locked_worker(payload):
             skip = set(payload.get("skip", []))
             selected = [(i, item) for i, item in enumerate(adapter.adapters) if str(i) not in skip]
             if selected:
-                # Start a third further along each run, so boards cut off by the budget go first next time.
+                # Start a third further along each run, so boards cut off by the budget go first next time, then
+                # read the boards whose last successful read is oldest before recently read ones.
                 offset = payload.get("rotation", 0) * max(1, len(selected) // 3) % len(selected)
                 selected = selected[offset:] + selected[:offset]
+                selected.sort(key=lambda pair: read_through(context.windows.get(pair[1].name)))
             group = agent.ats_adapters.RegistryGroup(
                 [item for _, item in selected], workers=adapter.workers,
                 budget=min(adapter.budget, payload.get("timeout", float("inf")) * 0.9))

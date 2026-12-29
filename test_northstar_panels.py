@@ -138,6 +138,25 @@ class PanelTests(unittest.TestCase):
         self.assertIn("status unavailable", healthy)
         self.assertIn("not available yet", northstar_panels.render_operations({"unavailable": True}, HEALTH))
 
+    def test_run_history_shows_duration_coverage_and_why_sources_were_incomplete(self):
+        cycles = [{"started_at": "2026-12-29T14:00:00+00:00", "finished_at": "2026-12-29T14:20:22+00:00",
+                   "status": "partial", "error": None},
+                  {"started_at": "2026-12-28T23:00:00+00:00", "finished_at": None, "status": "interrupted",
+                   "error": "Stopped <b>"}]
+        runs = [{"started_at": "2026-12-29T14:05:00+00:00", "totals": {"jobs": 1528, "recommended": 3},
+                 "sources": {"searched": 196, "partial": 34, "failed": 25}}]
+        coverage = {"Workday: a": {"status": "failed", "error": "Skipped: this cycle's time budget ran out"},
+                    "Workday: b": {"status": "failed", "error": "HTTP Error 429: Too Many Requests"},
+                    "Lever: c": {"status": "partial", "issues": ["500 posting cap reached"]},
+                    "LinkedIn direct": {"status": "not connected"}, "ok": {"status": "searched"},
+                    "family": {"status": "partial", "kind": "family"}}
+        page = northstar_panels.render_run_history({"recent_cycles": cycles}, runs, coverage)
+        for text in ("20.4m", "1528", "196 / 34 / 25", "INTERRUPTED", "Stopped &lt;b&gt;",
+                     "Skipped: time budget (1):</strong> Workday: a", "Rate limited (HTTP 429) (1):</strong> Workday: b",
+                     "Partially read (1):</strong> Lever: c", "Not connected (1):</strong> LinkedIn direct"):
+            self.assertIn(text, page)
+        self.assertNotIn("family", page)
+
     def test_analytics_marks_small_samples_and_survives_missing_data(self):
         self.assertIn("unavailable", northstar_panels.render_analytics(None))
         with tempfile.TemporaryDirectory() as directory:

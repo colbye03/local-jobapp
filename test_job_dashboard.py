@@ -1,5 +1,6 @@
 import http.client
 from contextlib import nullcontext
+import gzip
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -80,6 +81,15 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Suggested master track: Architecture", job_dashboard.resume_brief.build(job, chosen))
         bare = {**job, "job_families": [], "title": "Office Manager", "description": ""}
         self.assertIn("Review the four track options", job_dashboard.resume_brief.build(bare))
+
+    def test_card_names_the_pay_basis_once_and_keeps_the_checkbox_outside_the_summary(self):
+        ranged = employer_job(description="Annual salary range: $190,000 to $225,000.")
+        body = job_dashboard.render(job_product.prepare_report([ranged], {}, {}, {}, "start", "end", set()))
+        card = re.search(r'<div class="job-item">(.*?)<summary>(.*?)</summary>', body, re.S)
+        self.assertIn('class="select-result"', card.group(1))
+        self.assertNotIn("<input", card.group(2))
+        label = re.search(r'<span class="row-pay"><strong>(.*?)</strong>', card.group(2)).group(1)
+        self.assertRegex(label, r"^\$190,000–\$225,000 annual (salary \(not labelled base\)|base)$")
 
     def test_comparisons_and_search_terms_appear_on_their_own_posting(self):
         first = {**job(), "recognized_keywords": ["Azure"], "resume_evidence": [{
@@ -336,6 +346,13 @@ class DashboardTests(unittest.TestCase):
                     response = connection.getresponse()
                     body = response.read().decode()
                     self.assertEqual(response.status, 200)
+                    self.assertIsNone(response.getheader("Content-Encoding"))
+                    connection.request("GET", "/", headers={**cookie_header, "Accept-Encoding": "gzip, br"})
+                    response = connection.getresponse()
+                    packed = response.read()
+                    self.assertEqual(response.getheader("Content-Encoding"), "gzip")
+                    self.assertEqual(int(response.getheader("Content-Length")), len(packed))
+                    self.assertIn("&lt;script&gt;", gzip.decompress(packed).decode())
                     self.assertIn("&lt;script&gt;", body)
                     self.assertNotIn("<script>", body)
                     self.assertIn("default-src 'none'", response.getheader("Content-Security-Policy"))

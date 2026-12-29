@@ -3,7 +3,7 @@
 Every value that reaches HTML is escaped here. The client script builds DOM nodes with textContent only.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import html
 from zoneinfo import ZoneInfo
 
@@ -14,7 +14,8 @@ STATUS_CLASS = {"Applied": "succeeded", "Recruiter contacted": "succeeded", "Int
                 "Withdrawn": "failed", "Archived": "failed"}
 FRESHNESS_CLASS = {"fresh": "succeeded", "partial": "deferred", "stale": "failed", "never": "failed",
                    "unknown": "deferred"}
-RUN_CLASS = {"success": "succeeded", "partial": "deferred", "failure": "failed", "interrupted": "failed"}
+RUN_CLASS = {"success": "succeeded", "succeeded": "succeeded", "partial": "deferred", "failure": "failed",
+             "failed": "failed", "interrupted": "failed"}
 
 
 def esc(value):
@@ -26,6 +27,14 @@ def local_time(value):
         return datetime.fromisoformat(value).astimezone(ZoneInfo("America/Chicago")).strftime("%b %d, %I:%M %p %Z")
     except (ValueError, TypeError):
         return "Never" if not value else "Unavailable"
+
+
+def _moment(value):
+    try:
+        moment = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def number(value, digits=1, unit=""):
@@ -264,7 +273,58 @@ def render_run_alert(ops):
             '<a href="#agents">Details</a></div>')
 
 
-def render_operations(ops, health):
+GAP_LABELS = ("Skipped: time budget", "Rate limited (HTTP 429)", "Request ceiling", "Timed out", "Failed",
+              "Partially read", "Not connected")
+
+
+def coverage_gaps(coverage):
+    """Why sources in one search were not read completely, grouped so starvation and throttling stand out."""
+    groups = {label: [] for label in GAP_LABELS}
+    for name, item in (coverage or {}).items():
+        if not isinstance(item, dict) or item.get("kind") == "family" or item.get("status") == "searched":
+            continue
+        status = str(item.get("status") or "")
+        text = " ".join([str(item.get("error") or ""), *map(str, item.get("issues") or [])]).lower()
+        label = ("Not connected" if status in ("not connected", "deferred") else
+                 "Skipped: time budget" if "time budget" in text else
+                 "Rate limited (HTTP 429)" if "429" in text or "rate limit" in text else
+                 "Request ceiling" if "ceiling" in text else
+                 "Timed out" if "timed out" in text or "timeout" in text else
+                 "Failed" if status == "failed" else "Partially read")
+        groups[label].append(str(name))
+    return {label: sorted(names, key=str.casefold) for label, names in groups.items() if names}
+
+
+def render_run_history(ops, runs, coverage):
+    """Duration, coverage and gaps per run, from the cycle records and the saved discovery metrics."""
+    rows = []
+    for cycle in (ops.get("recent_cycles") or [])[:12]:
+        start, end = _moment(cycle.get("started_at")), _moment(cycle.get("finished_at"))
+        match = next((run for run in runs or [] if start and (moment := _moment(run.get("started_at")))
+                      and start <= moment <= (end or start + timedelta(hours=3))), None)
+        totals, sources = (match or {}).get("totals") or {}, (match or {}).get("sources") or {}
+        status = cycle.get("status") or ""
+        read = (f'{sources.get("searched", 0)} / {sources.get("partial", 0)} / {sources.get("failed", 0)}'
+                if match else "—")
+        rows.append(
+            f'<tr><th scope="row">{esc(local_time(cycle.get("started_at")))}</th>'
+            f'<td><span class="pill {RUN_CLASS.get(status, "deferred")}">{esc(status.upper())}</span></td>'
+            f'<td>{esc(_duration((end - start).total_seconds()) if start and end else "—")}</td>'
+            f'<td>{esc(totals.get("jobs", "—"))}</td><td>{esc(totals.get("recommended", "—"))}</td>'
+            f'<td>{esc(read)}</td><td>{esc(cycle.get("error") or "")}</td></tr>')
+    table = ('<div class="table-wrap"><table class="data"><thead><tr><th>Started</th><th>Result</th><th>Duration</th>'
+             '<th>Postings screened</th><th>Recommended</th><th>Sources read / partial / failed</th><th>Error</th>'
+             '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>') if rows else \
+        '<p class="muted">No run has been recorded yet.</p>'
+    gaps = "".join(
+        f'<li><strong>{esc(label)} ({len(names)}):</strong> {esc(", ".join(names[:12]))}'
+        + (f' and {len(names) - 12} more' if len(names) > 12 else "") + '</li>'
+        for label, names in coverage_gaps(coverage).items())
+    return ('<h3>Run history</h3>' + table + '<h3>Gaps in the latest search</h3>'
+            + (f'<ul>{gaps}</ul>' if gaps else '<p class="muted">Every configured source was read completely.</p>'))
+
+
+def render_operations(ops, health, runs=None, coverage=None):
     if not isinstance(ops, dict) or ops.get("unavailable") or "sources" not in ops:
         banner = ('<div class="notice"><strong>Operations data is not available yet.</strong> It appears after the '
                   'first scheduled or manual search cycle.</div>')
@@ -280,11 +340,6 @@ def render_operations(ops, health):
            f'({esc(item["recovered_by"].get("status"))})' if item.get("recovered_by") else
            'not recovered yet — the next successful run searches back to each source’s last good window')
         + '</li>' for item in ops.get("missed_runs", []))
-    cycles = "".join(
-        f'<li><span class="pill {RUN_CLASS.get(cycle.get("status"), "deferred")}">{esc((cycle.get("status") or "").upper())}</span> '
-        f'{esc(local_time(cycle.get("started_at")))}'
-        + (f' — {esc(cycle["error"])}' if cycle.get("error") else "") + '</li>'
-        for cycle in ops.get("recent_cycles", [])[:8])
     hours = ", ".join(f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}" for h in ops.get("schedule_hours", []))
     return (
         banner
@@ -293,7 +348,7 @@ def render_operations(ops, health):
         + f'<h3>Missed scheduled runs (last 7 days)</h3>'
         + (f'<ul>{missed}</ul>' if missed else '<p class="muted">None.</p>')
         + '<h3>Sources and watermarks</h3>' + render_sources(ops)
-        + '<h3>Recent cycles</h3>' + (f'<ul class="cycle-list">{cycles}</ul>' if cycles else '<p class="muted">None recorded.</p>')
+        + render_run_history(ops, runs, coverage)
         + render_inference(health))
 
 
@@ -444,9 +499,9 @@ def _discovery_sources(sources):
             esc(_count(row.get("rejected"))) + _reason_note(row.get("rejected_reasons")),
             esc(_count(row.get("duplicate"))), esc(_count(row.get("evaluated"))),
             esc(_count(row.get("previously_applied"))), esc(_count(row.get("qualified"))),
-            esc(_count(row.get("recommended")))])
+            esc(_count(row.get("only_here"))), esc(_count(row.get("recommended")))])
     return _table(["Source", "Access", "Retrieved", "Rejected", "Duplicates", "Evaluated", "Previously applied",
-                   "Qualified", "Recommended"], rows)
+                   "Qualified", "Qualified only here", "Recommended"], rows)
 
 
 def _discovery_dimension(title, rows, label):
@@ -559,7 +614,6 @@ table.data tbody th{font-weight:620}
 .notice.ok strong{color:var(--accent)}
 .kv{display:grid;grid-template-columns:minmax(150px,max-content) minmax(0,1fr);gap:6px 18px;font-size:.84rem;margin:10px 0}
 .kv span{color:var(--muted)}
-.cycle-list{list-style:none;padding:0}
 .stage-chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 .stage-chip{border:1px solid var(--line);border-radius:7px;background:var(--surface);padding:7px 11px;font-size:.8rem;display:inline-flex;gap:8px;align-items:baseline}
 .stage-chip strong{font-size:1.1rem;color:var(--accent)}

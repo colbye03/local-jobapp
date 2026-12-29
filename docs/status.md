@@ -2,6 +2,32 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
+**Phase 2 continued (validation-2.2).**
+
+* History: a review queue separates confirmed applied, confirmed not applied, possible matches and unknown; bulk
+  confirmation and reviewed saved evidence; a message naming the exact requisition can never be set aside. Unknown is
+  never read as not applied.
+* Compensation: one policy for screening, recommendations and preparation; only a verified base ceiling below the floor
+  excludes, crossing ranges and undisclosed pay require acknowledgement, and bonus-inclusive ranges are not base pay.
+* Answer integrity: a verified fact supports a question only when it is relevant to it (`answer_evidence.py`).
+* Screening: state allow-lists now override a generic "U.S. remote" label; required languages and held clearances the
+  résumés do not show keep a posting out of APPLY.
+* Operations: run history, source health and coverage panel; alerts when the latest run failed or a slot was missed;
+  Workday boards read least-recently first; job-alert companies checked first for public boards.
+* Résumés: the most relevant lines lead each section, within the same two-page and copy-only checks.
+* Dashboard: no axe violations on desktop or phone sizes (they were serious `nested-interactive` and `target-size`
+  findings on every card), gzip for the main page, offscreen cards not rendered until needed.
+* Second opinion (manual hand-off, off by default). A development comparison on 32 questions about 16 synthetic
+  postings, with expected answers written by the developer before any run (not independent): rules alone 19/32; rules
+  plus Codex CLI 28/32; plus Copilot 28/32; plus the local 3B model 17/32. Some validator fixes followed the first run
+  (first attempt 26/32 for both managed options and 21/32 for local; the fixes let more wrong local replies through).
+  The automatic trigger would have fired on only 1 of 16 synthetic postings but on about half of eligible real ones, so
+  it stays on demand.
+
+Not done: independent precision/recall labels (a blind 120-posting sheet waits at `/label`), user-approved masters and
+template, phone access on a physical device, start-up without Windows sign-in, off-machine backups, and authorized
+LinkedIn/Indeed/Google/Meta search (email alerts are the only path).
+
 **Commute and unknown-place correction (validation-1.12 / fit-1.12, staging only).** Explicit mandatory proximity,
 commute, drive-time or distance conditions now require geographic review rather than assuming a candidate's commute or
 rejecting an unmeasured distance. Unrecognized places in explicit residency requirements and exclusion-from-consideration

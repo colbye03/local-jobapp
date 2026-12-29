@@ -452,7 +452,7 @@ if (agentRoot) {
   function reviewHtml(draft) {
     const review = draft.review || {items: []};
     if (!review.items.length) return '';
-    const labels = {headline: 'Headline title taken from the posting', unverified_claim: 'Claim no verified fact mentions',
+    const labels = {compensation: 'Confirm attainable base pay', headline: 'Headline title taken from the posting', unverified_claim: 'Claim no verified fact mentions',
       unverified_qualification: 'Qualification answer needs verified candidate evidence',
       unverified_candidate_answer: 'Answer needs verified candidate evidence',
       user_attested_answer: 'Free-text answer (not verified)', contradiction: 'Contradicts a verified fact'};
@@ -546,7 +546,7 @@ if (agentRoot) {
   function requireReviewed(card, draft) {
     if (!card.querySelector('.agent-reviewed').checked) throw new Error('Review the exact résumé and answers before approval.');
     if (draft.review && draft.review.requires_acknowledgement && !card.querySelector('.agent-review-ack').checked) {
-      throw new Error('Review and acknowledge the headline, flagged claims and free-text answers before approval.');
+      throw new Error('Review and acknowledge the headline, flagged claims, free-text answers and any pay check before approval.');
     }
     if (JSON.stringify(JSON.parse(card.querySelector('.agent-answers').value)) !== JSON.stringify(draft.snapshot.answers)) {
       throw new Error('Save answer edits before approving; unsaved changes are not approved.');

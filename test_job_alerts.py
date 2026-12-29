@@ -314,6 +314,18 @@ class SecondarySourceTests(unittest.TestCase):
         self.assertTrue(self.paths["employer_checkpoint"].exists())
 
 
+class AlertDiscoveryTests(unittest.TestCase):
+    def test_alert_companies_for_discovery_skip_lines_that_are_really_job_titles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory) / "job-alerts.json"
+            store.write_text(json.dumps({"messages": {"m1": {"links": [
+                {"url": "u1", "company": "Contoso"}, {"url": "u2", "company": "Senior Data Engineer"},
+                {"url": "u3"}]}}}), encoding="utf-8")
+            with patch.object(job_alerts, "STORE", store), \
+                    patch.object(job_alerts, "EMPLOYER_STORE", Path(directory) / "missing.json"):
+                self.assertEqual([lead["url"] for lead in job_alerts.alert_leads()], ["u1"])
+
+
 class CoverageEntryTests(unittest.TestCase):
     def store(self, **last_scan):
         return {"messages": {"m1": {"links": [{"url": "u1"}, {"url": "u2"}], "incomplete_body": False}},

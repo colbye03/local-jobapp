@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime
+import gzip
 import hmac
 import html
 from http.client import HTTPConnection, HTTPException
@@ -35,6 +36,7 @@ import career_analytics
 import chat_agent
 import dashboard_auth
 import discovery_metrics
+import escalation
 import feedback_loop
 import gmail_reader
 import history_review
@@ -42,6 +44,7 @@ import job_product
 import job_results
 import job_recheck
 import job_validation
+import label_review
 import lifecycle_sync
 import local_inference
 import market_intel
@@ -219,8 +222,9 @@ def render_resume_compare(audit, record):
     for item in resume_engine.side_by_side(audit):
         if not item["changed"]:
             continue
+        note = "Moved by relevance" if item.get("moved") else f'Source: {item["source"]}'
         rows.append(f'<tr><th scope="row">{esc(item["slot"])}</th><td>{esc(item["master"])}</td>'
-                    f'<td class="changed">{esc(item["tailored"])}<small>Source: {esc(item["source"])}</small></td></tr>')
+                    f'<td class="changed">{esc(item["tailored"])}<small>{esc(note)}</small></td></tr>')
     checks = audit.get("checks", {})
     names = {"formatting_identical": "Word formatting identical to the master",
              "invariant_text_identical": "Name, employers, titles, dates and education unchanged",
@@ -428,6 +432,8 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         arrangement = validation.get("location", {}).get("arrangement", "unknown")
         pay = validation.get("pay", {})
         pay_label = job_validation.pay_band(pay) or "Base unverified"
+        floor = pay.get("minimum_base") or job_validation.MIN_BASE
+        verify_pay = job_validation.pay_assessment(pay, floor) == "verify"
         label = {"shortlist": "Shortlisted", "needs_review": "Needs verification", "excluded": "Screened out"}[lane]
         if lane == "needs_review":
             if job.get("user_review", {}).get("flag"):
@@ -435,13 +441,15 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             elif validation.get("location", {}).get("status") != "verified":
                 label = "Location unverified"
             elif pay.get("status") == "overlaps":
-                label = "Band dips below $170K"
+                label = f"Band dips below ${floor:,}"
             elif pay.get("status") == "unverified":
                 label = "Annual base unverified"
             elif arrangement == "unspecified":
                 label = "Work arrangement unverified"
             elif validation.get("requirements", {}).get("travel_flag"):
                 label = "Travel needs review"
+        if verify_pay and lane != "excluded":
+            label += " · Verify attainable pay"
         job_options.append(f'<option value="{esc(key)}">{esc(job["company"])} — {esc(job["title"])}'
                            f' · {esc(job["location"])} · {esc(key)}</option>')
         url = safe_url(job["url"])
@@ -452,14 +460,15 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             deferred[key] = "".join(f'<div data-slot="{name}">{html}</div>' for name, html in parts.items())
             parts = {name: evidence_slot(name) for name in parts}
         cards[lane].append(
+            # The selection box sits beside <summary>, not inside it: a control may not be nested in another control.
+            '<div class="job-item"><label class="result-selection"><input type="checkbox" class="select-result" '
+            f'aria-label="Select {esc(job["title"])} at {esc(job["company"])}"></label>'
             f'<details class="job-row" data-result-key="{esc(result_key)}" data-visibility="{esc(visibility)}" '
             f'data-applied="{"true" if job.get("result_applied", job.get("application_status") == "confirmed") else "false"}" '
             f'{"hidden " if visibility != "active" else ""}data-lane="{esc(lane)}" data-arrangement="{esc(arrangement)}" '
             f'data-search="{esc(" ".join([job["title"], job["company"], job["location"], key, *job.get("recognized_keywords", [])]))}">'
-            f'<summary><label class="result-selection"><input type="checkbox" class="select-result" '
-            f'aria-label="Select {esc(job["title"])} at {esc(job["company"])}"></label>'
-            f'<span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
-            f'<span class="row-pay"><strong>{esc(pay_label)}{" base" if "low" in pay else ""}</strong><small>{esc(label)}'
+            f'<summary><span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
+            f'<span class="row-pay"><strong>{esc(pay_label)}</strong><small>{esc(label)}'
             f'{" · New" if job.get("new_since_previous_run") else ""}</small>{northstar_panels.fit_badge(job)}</span></summary>'
             '<div class="job-evidence"' + (f' data-evidence="{esc(key)}"' if deferred is not None else "") + '>'
             f'<p class="result-state">{esc(visibility.capitalize())}'
@@ -472,6 +481,8 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'<button type="button" class="button result-action" data-action="archive">Archive result</button>'
             f'<button type="button" class="button result-action" data-action="restore">Restore / reconsider</button></div>'
             f'<p class="muted">{esc(job["location"])} · {esc(job["source"])} · {esc(key)}</p>'
+            + (f'<p class="muted">Also in your {esc(", ".join(job["alert_matches"]))} job alerts.</p>'
+               if job.get("alert_matches") else '') +
             f'{parts["summary"]}'
             f'<div class="toolbar">{link}'
             f'<button type="button" class="button use-chat" data-job="{esc(key)}">Review in chat</button>'
@@ -479,6 +490,8 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'data-save="{"false" if key in watchlist else "true"}">'
             f'{"Remove from watchlist" if key in watchlist else "Save to watchlist"}</button>'
             f'<a class="button" href="/resume-brief?id={quote(key, safe="")}">Résumé brief</a>'
+            + (f'<a class="button" href="/second-opinion?job={quote(key, safe="")}">Second opinion</a>'
+               if escalation.offered(job) and job.get("result_in_latest") is not False else '') +
             f'<button type="button" class="button generate-resume" data-job="{esc(key)}">Generate tailored résumé</button></div>'
             f'{render_resume_versions(key, resume_versions.get(key, []))}'
             f'{northstar_panels.lifecycle_shell(key)}'
@@ -487,7 +500,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'{parts["compare"]}</details>'
             f'<details><summary>Full available description</summary>'
             f'{parts["description"]}</details>'
-            f'{parts["drafts"]}</div></details>'
+            f'{parts["drafts"]}</div></details></div>'
         )
     alert_cards = []
     for lead in report.get("job_alerts", []):
@@ -539,7 +552,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
 <a href="#market-ats"><span class="nav-icon" aria-hidden="true">↗</span>Market &amp; ATS</a>
 <a href="#agents"><span class="nav-icon" aria-hidden="true">◎</span>Agents</a>
 <a href="#coverage"><span class="nav-icon" aria-hidden="true">≡</span>Sources</a>
-<a href="/email-preview"><span class="nav-icon" aria-hidden="true">✉</span>Gmail</a>
+{extras.get("eval_link", "")}<a href="/email-preview"><span class="nav-icon" aria-hidden="true">✉</span>Gmail</a>
 </nav>
 <div class="sidebar-bottom"><strong><span class="local-dot" aria-hidden="true"></span>Local workspace</strong>Private data · on this mini PC</div>
 </aside>
@@ -631,6 +644,8 @@ Every sentence in a generated résumé is copied from your own résumés; nothin
 <option value="flag_pay">Correct the base-pay evidence</option><option value="flag_requirements">Correct a qualification or requirement</option>
 <option value="applied">I already applied to this requisition</option><option value="not_applied">I confirm I have not applied to this requisition</option>
 <option value="reset_history">Undo my not-applied confirmation</option>
+<option value="confirm_location">I checked: Texas residents are eligible (U.S. remote posting)</option>
+<option value="undo_location">Undo my eligibility confirmation</option>
 <option value="clear_flag">Clear my unresolved correction</option></select>
 <label for="review-note">Your evidence or note</label><textarea id="review-note" maxlength="600" placeholder="For example: the employer says this is onsite, not hybrid."></textarea>
 <button class="button" type="submit">Save and update</button> <span id="review-result" role="status"></span></form></div>
@@ -657,7 +672,7 @@ function filterJobs(){{
         &&(!arrangement.value||arrangement.value===actual)&&(!lane.value||lane.value===row.dataset.lane)
         &&(resultView.value==='applied' ? row.dataset.applied==='true'&&row.dataset.visibility==='active'
           : row.dataset.visibility===resultView.value));
-      if(row.hidden)row.querySelector('.select-result').checked=false;
+      if(row.hidden)row.parentElement.querySelector('.select-result').checked=false;
       if(!row.hidden)matches++;
     }}
     group.hidden=!matches;
@@ -909,6 +924,14 @@ def saved_job(latest, key):
     return job
 
 
+def second_opinion(latest, key, with_evidence):
+    try:
+        job = saved_job(latest, key)
+    except LookupError:
+        return None, None
+    return job, escalation.build_packet(job, job_product.fit_context()[1] if with_evidence else ())
+
+
 def application_payload(key, latest, db=None, message=""):
     if not isinstance(key, str) or not key:
         raise ValueError("Select one posting.")
@@ -1026,7 +1049,9 @@ def panel_extras(report, db=None):
     except guarded as exc:
         print(f"Inference health unavailable: {type(exc).__name__}", file=sys.stderr)
         health = None
-    extras["operations"] = northstar_panels.render_operations(operations, health)
+    extras["operations"] = northstar_panels.render_operations(
+        operations, health, source_watermarks.guarded(discovery_metrics.run_health, 24, db=db, default=[]),
+        report.get("source_coverage") if isinstance(report, dict) else None)
     extras["run_alert"] = northstar_panels.render_run_alert(operations)
     try:
         extras["pipeline"] = northstar_panels.render_pipeline(
@@ -1119,10 +1144,18 @@ def handler_for(sessions, latest=job_product.LATEST, access=None):
                 pass
 
         def respond(self, code, body, extra_headers=(), content_type="text/html; charset=utf-8", nonce="",
-                    cache="no-store"):
+                    cache="no-store", compress=False):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
+            # Only for pages that echo no request input; the SameSite=Strict cookie also blocks cross-site probing.
+            packed = compress and "gzip" in (self.headers.get("Accept-Encoding") or "")
+            if packed:
+                data = gzip.compress(data, 5)
             self.send_response(code)
             self.send_header("Content-Type", content_type)
+            if compress:
+                self.send_header("Vary", "Accept-Encoding")
+            if packed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache)
             self.send_header(
@@ -1276,6 +1309,7 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                      MAX_PROFILE_POST if path == "/api/profile" else
                      128 * 1024 if path == "/api/results" else
                      16 * 1024 if path == "/api/history-bulk" else
+                     64 * 1024 if path == "/api/second-opinion" else
                      MAX_LIFECYCLE_POST if path == "/api/lifecycle" else
                      256 if path == "/api/session" else 4096)
             if not 0 <= length <= limit:
@@ -1310,6 +1344,10 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
             if path == "/email-preview":
                 self.email_preview(nonce)
                 return
+            if path == "/label":
+                key = parse_qs(urlsplit(self.path).query).get("key", [""])[0]
+                self.respond(200, label_review.render(latest.parent / "eval", nonce, csrf_token, key), nonce=nonce)
+                return
             if path == "/system-guide":
                 try:
                     markdown, _ = report_email.preview(ROOT / report_email.GUIDE_NAME)
@@ -1333,6 +1371,16 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     print(f"Dashboard could not load Markdown report: {type(exc).__name__}: {exc}",
                           file=sys.stderr)
                     self.respond(500, "Could not load the saved Markdown report.")
+                return
+            if path == "/second-opinion":
+                query = parse_qs(urlsplit(self.path).query)
+                key, with_evidence = query.get("job", [""])[0], query.get("evidence", [""])[0] == "1"
+                try:
+                    job, packet = second_opinion(latest, key, with_evidence)
+                    self.respond(200, escalation.render(job, packet, nonce, csrf_token, with_evidence), nonce=nonce)
+                except (OSError, ValueError, KeyError) as exc:
+                    print(f"Dashboard could not prepare a second opinion: {type(exc).__name__}", file=sys.stderr)
+                    self.respond(503, "The saved evidence could not be loaded.")
                 return
             if path == "/resume-brief":
                 key = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
@@ -1475,11 +1523,12 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 displayed = job_results.result_report(report, NORTHSTAR_DB, confirmed_application_keys())
                 extras = panel_extras(report)
                 extras["history_receipts"] = history_review.page_receipts(displayed["jobs"])
+                extras["eval_link"] = label_review.nav_link(latest.parent / "eval")
                 evidence = {}
                 page = render(displayed, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
                               resume_engine.dashboard_state(), extras, deferred=evidence)
                 rendered["evidence"] = evidence
-                self.respond(200, page, nonce=nonce)
+                self.respond(200, page, nonce=nonce, compress=True)
             except FileNotFoundError:
                 self.respond(503, "No completed search is available yet.")
             except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
@@ -1748,7 +1797,9 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     if not isinstance(data, dict):
                         raise ValueError("Expected one review action.")
                     result = job_recheck.update_job(data.get("job_key"), data.get("action"), data.get("note", ""),
-                                                    latest=latest)
+                                                    latest=latest,
+                                                    **({"reviewed_evidence": data["reviewed_evidence"]}
+                                                       if "reviewed_evidence" in data else {}))
                     if data.get("action") == "applied":
                         reason = (data.get("note") or "").strip() or "You confirmed that you applied."
                         if warning := record_history_application(latest, data["job_key"], reason):
@@ -1763,6 +1814,45 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 except (OSError, sqlite3.Error) as exc:
                     print(f"Dashboard could not write the review: {type(exc).__name__}: {exc}", file=sys.stderr)
                     self.respond_json(503, {"error": "Could not save the review locally."})
+                return
+            if path == "/api/label":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected one label.")
+                    self.respond_json(200, label_review.save(latest.parent / "eval", data.get("job_key"),
+                                                             data.get("label"), data.get("reason"),
+                                                             data.get("notes")))
+                except ValueError as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except LookupError as exc:
+                    self.respond_json(404, {"error": str(exc)})
+                except OSError as exc:
+                    print(f"Dashboard could not save a label: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The label could not be saved locally."})
+                return
+            if path == "/api/second-opinion":
+                if self.headers.get_content_type() != "application/json":
+                    self.respond_json(415, {"error": "JSON is required."})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    if (not isinstance(data, dict) or not isinstance(data.get("job_key"), str)
+                            or not isinstance(data.get("response"), str) or len(data["response"]) > 20000):
+                        raise ValueError("Paste the assistant's reply.")
+                    job, packet = second_opinion(latest, data["job_key"], data.get("evidence") is True)
+                    if job is None:
+                        self.respond_json(404, {"error": "That posting is not in the latest search."})
+                        return
+                    self.respond_json(200, escalation.check(packet, data["response"]))
+                except ValueError as exc:
+                    self.respond_json(400, {"error": str(exc)})
+                except (OSError, KeyError) as exc:
+                    print(f"Dashboard could not check a second opinion: {type(exc).__name__}", file=sys.stderr)
+                    self.respond_json(503, {"error": "The saved evidence could not be loaded."})
                 return
             if path != "/api/chat":
                 self.respond_json(404, {"error": "Not found."})

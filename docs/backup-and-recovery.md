@@ -86,6 +86,12 @@ restored file. Start the services again afterwards.
 * **Loss of the machine or its disk.** The default location is on the same machine. Copy archives somewhere else you
   control. They contain résumés, job history and application records, so store them privately (or encrypt them).
   Archives made without `--include-secrets` hold no credentials.
+
+  Options, simplest first (none is set up; each needs your decision):
+  1. A USB drive left in the mini PC, copied after the 03:30 backup. No network or account involved.
+  2. An archive encrypted before it leaves the machine (for example `age` or 7-Zip AES-256, with a passphrase only you
+     hold), stored in a **personal** cloud account. Never a work or school account.
+  3. A periodic pull to another computer you own over Tailscale, once private access is set up.
 * **Silent corruption before the backup ran.** The integrity check proves a snapshot is a healthy SQLite file, not that
   its contents are correct.
 * **Model weights and the runtime**, which must be re-downloaded.

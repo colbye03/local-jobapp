@@ -456,6 +456,7 @@ class _CorpusIndex:
                 self.passages.append(text)
                 self.sources.append(str(item.get("source", "")))
         self.ranker = semantic.index(self.passages) if self.passages else None
+        self.records_clearance = any(_records_clearance(text) for text in self.passages)
         self.leadership = next((i for i, text in enumerate(self.passages)
                                 if _LEADERSHIP.search(text) and len(text) >= 40), None)
         self.skills = defaultdict(list)
@@ -465,6 +466,22 @@ class _CorpusIndex:
             self.passage_skills.append(set(names))
             for name in names:
                 self.skills[name].append(position)
+
+    def records_language(self, name):
+        names = ("Mandarin", "Chinese", "Cantonese") if name == "Chinese" else (name, "Chinese") if name == "Mandarin" \
+            else (name,)
+        return any(re.search(rf"\b(?:{'|'.join(names)})\b", text, re.I) for text in self.passages)
+
+
+_HELD_CLEARANCE = re.compile(
+    r"\b(?:active|current|hold(?:s|ing)?|held)\b[^.;\n]{0,40}\bclearance\b|\bTS\s*/\s*SCI\b|"
+    r"\bclearance\s*(?::|-|\u2013)\s*(?!none\b|n/a\b)\w", re.I)
+
+
+def _records_clearance(text):
+    """A résumé line stating the candidate's own clearance, not a customer's requirement."""
+    match = _HELD_CLEARANCE.search(text)
+    return bool(match and not re.search(r"\b(?:customers?|clients?|requir\w+)\b", text[:match.start()], re.I))
 
 
 _INDEX_CACHE = {}
@@ -1411,6 +1428,17 @@ def _apply_gates(ctx, status, style, short):
         ctx.block("history_unverified", _history_text(status))
     for item in v["requirements"].get("clearance_prerequisites") or []:
         ctx.block("clearance_unresolved", job_validation.clearance_blocker(item))
+    if (any(item.get("kind") == "held" for item in v["requirements"].get("clearance_prerequisites") or [])
+            and not ctx.index.records_clearance):
+        ctx.caution("clearance_unrecorded", "This requires a clearance you must already hold, and your résumés do not "
+                                            "show one.")
+    for item in v["requirements"].get("language_prerequisites") or []:
+        recorded = [name for name in item["languages"] if ctx.index.records_language(name)]
+        if recorded and (item["any_of"] or len(recorded) == len(item["languages"])):
+            continue
+        needed = (" or " if item["any_of"] else " and ").join(item["languages"])
+        ctx.caution("language_unrecorded", f"This requires fluency in {needed}, which your résumés do not show: "
+                                           f"\"{_clip(item['text'], 160)}\"")
     flag = (job.get("user_review") or {}).get("flag") if isinstance(job.get("user_review"), dict) else None
     if flag:
         ctx.block("user_flagged", f"Your '{_clip(str(flag), 40)}' correction needs review.")

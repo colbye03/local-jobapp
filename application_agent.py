@@ -529,11 +529,10 @@ def eligibility(job, profile, *, at=None):
     if location.get("status") != "verified" or current["location"].get("status") != "verified":
         blockers.append("Geographic eligibility is unresolved.")
     minimum = profile["compensation"]["minimum_base"]
-
-    def pay_unmet(result):
-        return result.get("status") not in ("meets", "overlaps") or type(result.get("low")) not in (int, float) \
-            or not math.isfinite(result["low"]) or result["low"] < minimum
-    if pay_unmet(pay) or pay_unmet(current["pay"]):
+    # Ranges that cross the floor and undisclosed pay stay eligible; the application review makes the user
+    # acknowledge that attainable base pay still has to be confirmed.
+    if "below" in (job_validation.pay_assessment(pay, minimum),
+                   job_validation.pay_assessment(current["pay"], minimum)):
         blockers.append("Verified compensation does not meet the minimum base requirement.")
     if job.get("application_status") != "user_not_applied":
         blockers.append("Application history must be explicitly verified as not applied.")
@@ -803,6 +802,7 @@ def prepare(db, job, profile, questions, *, directory=None, renderer=None, track
         connection.execute("INSERT INTO application_agent_drafts VALUES(?,?,?,1,'review',?)",
                            (draft_id, job["job_key"], identity(job), northstar_db.now()))
         snapshot = {"job": job, "profile_digest": candidate_profile.fingerprint(profile),
+                    "minimum_base": profile["compensation"]["minimum_base"],
                     "candidate": candidate, "template": template, "questions": questions,
                     "answers": answers_snapshot(questions, candidate), "method": method,
                     "questions_attestation": inventory,
@@ -950,8 +950,8 @@ def approve(db, selections, jobs, profile, *, directory=None):
             if "review" in selection and selection["review"] != review["digest"]:
                 raise AgentError("Stale review acknowledgement: the résumé and answer review changed.")
             if review["requires_acknowledgement"] and selection.get("review") != review["digest"]:
-                raise AgentError("Acknowledge the résumé headline, flagged claims and free-text answers for this "
-                                 "exact snapshot before approving it.")
+                raise AgentError("Acknowledge the résumé headline, flagged claims, free-text answers and any pay check "
+                                 "for this exact snapshot before approving it.")
             reviews[draft["id"]] = (review, selection.get("review") == review["digest"])
             drafts.append(draft)
         for draft in drafts:
@@ -1012,7 +1012,7 @@ def policy_blockers(connection, current, snapshot):
         blockers.append("Job family is not explicitly approved.")
     if job.get("location", "").casefold() not in {value.casefold() for value in policy["locations"]}:
         blockers.append("Geography is not explicitly approved.")
-    if job.get("validation", {}).get("pay", {}).get("low", 0) < policy["minimum_base"]:
+    if (job.get("validation", {}).get("pay", {}).get("low") or 0) < policy["minimum_base"]:
         blockers.append("Compensation does not meet autonomous minimum.")
     counts = connection.execute("SELECT COUNT(*) AS total, SUM(created_at>=?) AS today "
                                 "FROM application_agent_attempts",

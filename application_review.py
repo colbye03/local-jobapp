@@ -8,7 +8,7 @@ This is a keyword review, not proof that any statement is true. It does three na
   ("a 20-engineer team", which an individual contributor can support) or "led a team" is not proof of direct
   reports, so those stay review items, and so does anything when the verified facts are merely unknown,
   unverified or ambiguous (not verified is not the same as none);
-* detected qualification answers require an exact verified candidate qualification fact, not employer text;
+* detected qualification answers require a verified candidate fact that answers that question, not employer text;
 * the posting-derived headline title, résumé claims no verified fact mentions, and free-text answers are
   presented for the user to review and acknowledge for this exact snapshot.
 
@@ -21,7 +21,10 @@ import hashlib
 import json
 import re
 
-VERSION = 5
+import answer_evidence
+import job_validation
+
+VERSION = 6
 NOTE = ("Keyword matches do not prove a statement is true or false. Detected qualification answers need a matching "
         "verified candidate fact; other factual or unrecognized answers also need candidate evidence. "
         "Matching is not proof of truth. Acknowledging this review records that you checked "
@@ -75,11 +78,6 @@ QUALIFICATION = re.compile(
     r"direct\s+reports?|(?:work|career)\s+history|professional\s+background|(?:how\s+many|number\s+of)\s+years?|"
     r"security[-\s]+(?:cleared|vetting)|top[-\s]+secret|ts\s*/\s*sci|public[-\s]+trust|"
     r"proficien\w*|years?\s+(?:of|in|working))\b", re.I)
-QUALIFICATION_FACT = re.compile(
-    r"(?:^|_)(?:certifications?|certificates?|credentials?|licen[cs]es?|education|degrees?|diplomas?|"
-    r"qualifications?|experience|expertise|skills?|career|employment|work|leadership|management|reports?|"
-    r"projects?|achievements?|accomplishments?|tools?|roles?|background|"
-    r"clearances?|vetting)(?:_|$)")
 DECLINE_ANSWER = {"decline to answer", "prefer not to answer", "prefer not to say"}
 AMBIGUOUS_ANSWER = re.compile(
     r"^(?:yes(?:,\s*i (?:have|do|am))?|no(?:,\s*i (?:haven't|do not|am not))?|true|false|"
@@ -187,10 +185,10 @@ def flag_basis(found, state, basis):
 
 
 def unresolved_qualification(question, answer, facts):
-    """Require factual or unrecognized answers to match verified candidate facts verbatim.
+    """Require factual or unrecognized answers to match a verified candidate fact that answers this question.
 
-    Only narrowly recognized subjective question-and-answer pairs are exempt. Employer text and
-    self-supplied answer evidence are not candidate facts; matching does not prove semantic relevance.
+    Only narrowly recognized subjective question-and-answer pairs are exempt. Employer text and self-supplied
+    answer evidence are not candidate facts; relevance is judged by ``answer_evidence``.
     """
     if answer.get("declined") or "value" not in answer:
         return False
@@ -204,17 +202,17 @@ def unresolved_qualification(question, answer, facts):
             and SUBJECTIVE_QUESTION.fullmatch(label.strip())
             and SUBJECTIVE_ANSWER.fullmatch(str(values[0]).strip())):
         return False
-    candidates = {key: normalize(entry.get("value")) for key, entry in facts.items()
-                  if isinstance(entry, dict) and QUALIFICATION_FACT.search(key)}
     field = question.get("field", "")
-    mapped = facts.get(field) or {}
-    if isinstance(mapped, dict) and normalize(mapped.get("value")):
-        candidates[field] = normalize(mapped["value"])
+    supported = {}
+    for key, entry in facts.items():
+        fact = normalize(entry.get("value")) if isinstance(entry, dict) else ""
+        if fact and answer_evidence.relevant(question, key, fact, mapped=key == field):
+            supported.setdefault(fact, set()).add(key)
     for value in values:
         value = normalize(value)
-        if not value or UNKNOWN.search(value) or value not in candidates.values():
+        if not value or UNKNOWN.search(value) or value not in supported:
             return True
-        if AMBIGUOUS_ANSWER.fullmatch(value) and candidates.get(field) != value:
+        if AMBIGUOUS_ANSWER.fullmatch(value) and field not in supported[value]:
             return True
     return False
 
@@ -232,13 +230,30 @@ def contradiction(where, label, text, found, basis):
                         "Correct the verified facts or the content, then prepare again.")
 
 
+def compensation_item(snapshot):
+    """Pay that cannot be confirmed against the floor must be acknowledged before approval."""
+    pay = ((snapshot.get("job") or {}).get("validation") or {}).get("pay")
+    if not isinstance(pay, dict):
+        return None
+    floor = snapshot.get("minimum_base") or pay.get("minimum_base") or job_validation.MIN_BASE
+    outcome = job_validation.pay_assessment(pay, floor)
+    if outcome not in ("verify", "undisclosed"):
+        return None
+    basis = (f"The published pay crosses your ${floor:,} minimum or is a contract rate; confirm the offerable "
+             "annual base meets it." if outcome == "verify" else
+             f"No verified annual base salary is published; confirm the role can meet your ${floor:,} minimum.")
+    return item("compensation", "review", "job:pay", "Compensation",
+                job_validation.pay_band(pay) or "No verified base salary", basis=basis)
+
+
 def build(snapshot, draft_digest):
     """The review for one exact snapshot. `digest` binds the acknowledgement to this snapshot's digest."""
     facts = (snapshot.get("candidate") or {}).get("facts") or {}
     known = normalize(" ".join(str(entry.get("value", "")) for entry in facts.values()))
     state, scope = scope_state(facts)
     basis = scope if state == "explicit_none" else ""
-    items = []
+    pay_item = compensation_item(snapshot)
+    items = [pay_item] if pay_item else []
     for slot in ((snapshot.get("resume") or {}).get("audit") or {}).get("slots") or []:
         name, text = slot.get("slot"), str(slot.get("text") or "")
         headline = (name == "headline" and slot.get("changed")
@@ -250,7 +265,7 @@ def build(snapshot, draft_digest):
         contradictions, flags = inspect(text, known, basis)
         if contradictions:
             items.append(contradiction(f"resume:{name}", label, text, contradictions, basis))
-        if flags and (slot.get("changed") or headline):
+        if flags and (slot.get("changed") and not slot.get("moved") or headline):
             items.append(item("unverified_claim", "review", f"resume:{name}", label, text, claims=flags,
                               basis=flag_basis(flags, state, scope)))
     answers = snapshot.get("answers") or {}

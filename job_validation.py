@@ -4,6 +4,7 @@ import hashlib
 import html
 from html.parser import HTMLParser
 import json
+import math
 import re
 
 import attendance
@@ -11,7 +12,7 @@ import candidate_profile
 import pay_statements
 
 # Bump when screening evidence semantics change so saved validations are recomputed, not reused.
-RULES_VERSION = "validation-2.1"
+RULES_VERSION = "validation-2.2"
 MIN_BASE = 170_000
 TARGET_BASE = 190_000
 PRIORITY_BASE = 200_000
@@ -985,10 +986,26 @@ _WHERE_QUESTION = re.compile(
     r"\b(?:where|which\s+(?:states?|countries|locations?|regions?))\b[^?]*\b(?:live|reside|located|based|work|hire|employ|"
     r"eligible|apply)\b[^?]*\?\W*$", re.I)
 _ANSWER_LEFT = re.compile(r"^\W*(?:(?:A|Answer)\s*[:.-]\s*)?(?:(?:in|inside|within|from)\s+)?(?:the\s+)?$", re.I)
+_RESTRICTION_WORD = re.compile(
+    r"\b(?:only|solely|exclusively|must|required|requires?|cannot|can['\u2019]?t|unable|not\s+(?:able|eligible|consider\w*|"
+    r"accept\w*|hir\w*)|ineligible|limited|restricted)\b", re.I)
+# Legal notices and employee pay-group headers name a place without saying who may hold the role.
+_PLACE_NOTICE = re.compile(
+    r"\b(?:notice|privacy|disclosure|data\s+collection|encourage\s+you\s+to\s+(?:read|review)|"
+    r"(?:important\s+)?information\s+for\s+\w+\s+residents?)\b|"
+    r"^\W*(?:[\w.]+\s+){0,3}?employees?\s*(?:\([^)]*\))?\s*:\s*$", re.I)
+_OTHER_ROLES_SCOPE = re.compile(
+    r"^\W*for\s+(?:our\s+)?(?:roles?|positions?|candidates?|applicants?|employees?|hires?)\s+"
+    r"(?:based|located|residing|living)\s+(?:in|within)\s+(?P<place>[^,:;.]{2,60})[,:]", re.I)
 
 
 def _clause_findings(clause, previous=""):
     findings = []
+    if _PLACE_NOTICE.search(clause) and not _RESTRICTION_WORD.search(clause):
+        return findings
+    scoped = _OTHER_ROLES_SCOPE.match(clause)
+    if scoped and (places := _place_mentions(scoped.group("place"))) and not {kind for _, _, kind, _ in places} & _US_KINDS:
+        return findings  # a condition on roles in another country does not limit this one
     if _OPTIONAL_PROXIMITY.search(clause) and not _MANDATORY_LOCATION.search(clause) \
             and not re.search(r"\bonly\b", clause, re.I):
         return findings
@@ -1391,7 +1408,11 @@ def _stated_location_check(job, profile):
         evidence = conflicting_evidence.group() if hasattr(conflicting_evidence, "group") \
             else conflicting_evidence["evidence"]
         stated_only = restricted_out if restricted_out in stated_restrictions else None
-        headline_home = (positive or ((foreign_only or stated_only) and (us_remote_claim or role_location_claim))
+        # A generic "remote in the U.S." field does not outweigh the employer's explicit list of eligible places.
+        generic_only = restricted_out and not (remote or nationwide or allowed_home or affirmative
+                                               or local_parts or stated_remote)
+        headline_home = ((positive and not generic_only)
+                         or ((foreign_only or stated_only) and (us_remote_claim or role_location_claim))
                          or _HOME_REGION.get(home_state, _NO_MATCH).search(location))
         if headline_home:
             return {"status": "unclear", "eligibility": "conflicting_evidence", "arrangement": "remote"
@@ -1617,6 +1638,24 @@ def pay_band(pay):
     return f"{amount} annual {suffix}"
 
 
+def pay_assessment(pay, floor):
+    """The one compensation policy shared by screening, recommendations and application preparation.
+
+    "below": the published annual base cannot reach ``floor``; "meets": every published base amount does;
+    "verify": the range crosses ``floor``, or the figure is a contract rate, so the attainable base must be
+    confirmed; "undisclosed": no verified base salary (OTE, bonus, equity and total compensation never count).
+    """
+    low, high = pay.get("low"), pay.get("high")
+    low = low if type(low) in (int, float) and math.isfinite(low) else None
+    high = high if type(high) in (int, float) and math.isfinite(high) else None
+    if pay.get("status") not in {"meets", "overlaps", "below"} or (low is None and high is None):
+        return "undisclosed"
+    contract = pay.get("basis") == "hourly"
+    if high is not None and high < floor:
+        return "verify" if contract else "below"
+    return "meets" if low is not None and low >= floor and not contract else "verify"
+
+
 def qualification_heading_kind(line):
     line = line.strip().rstrip(":")
     if REQUIRED_HEADING.fullmatch(line):
@@ -1737,6 +1776,67 @@ def clearance_blocker(item):
     }.get(item["kind"], " Confirm whether it needs a clearance already held or only eligibility to obtain one.")
 
 
+_LANGUAGE = (r"(?:(?:Brazilian|Latin[\s-]American|Canadian|Swiss|European)\s+)?"
+             r"(?:English|Spanish|Portuguese|French|German|Japanese|Korean|Mandarin(?:\s+Chinese)?|Cantonese|Chinese|"
+             r"Italian|Dutch|Hindi|Arabic|Hebrew|Polish|Turkish|Thai|Vietnamese|Indonesian|Swedish|Norwegian|Danish|"
+             r"Finnish|Czech|Romanian|Ukrainian|Russian|Greek)")
+_LANGUAGES = rf"{_LANGUAGE}(?:\s*(?:,|/|&|\band/or\b|\band\b|\bor\b)\s*(?:(?:and|or)\s+)?{_LANGUAGE})*"
+_LANGUAGE_REQUIREMENT = re.compile(
+    r"\b(?:fluen(?:t|cy)|proficien(?:t|cy)|native(?:[\s-]level)?|business[\s-]level)\s+(?:(?:in|of)\s+)?"
+    rf"(?:(?:both|written|spoken|verbal|and)\s+)*(?P<after>{_LANGUAGES})\b|"
+    rf"\b(?P<before>{_LANGUAGES})\s+(?:language\s+)?(?:fluency|proficiency|speaker)\b|"
+    rf"\b(?:must|required\s+to|ability\s+to)\s+(?:be\s+able\s+to\s+)?speak\s+(?:fluent\s+)?(?P<speak>{_LANGUAGES})\b|"
+    rf"\bbilingual\s+(?:in\s+)?(?P<bilingual>{_LANGUAGES})\b", re.I)
+_TITLE_LANGUAGE = re.compile(rf"\b(?P<title>{_LANGUAGES})[\s-]+(?:speaking|speaker)\b", re.I)
+_OPTIONAL_LANGUAGE = re.compile(r"\b(?:asset|helpful|advantage\w*|desirable|desired|welcome\w*|beneficial|optional)\b",
+                                re.I)
+_OTHERS_LANGUAGE = re.compile(r"\b(?:customers?|clients?|users?|members?|audiences?|markets?|partners?)\b", re.I)
+
+
+def _language_names(text):
+    names = re.findall(r"English|Spanish|Portuguese|French|German|Japanese|Korean|Mandarin|Cantonese|Chinese|Italian|"
+                       r"Dutch|Hindi|Arabic|Hebrew|Polish|Turkish|Thai|Vietnamese|Indonesian|Swedish|Norwegian|Danish|"
+                       r"Finnish|Czech|Romanian|Ukrainian|Russian|Greek", text, re.I)
+    names = [name.title() for name in names]
+    if "Mandarin" in names and "Chinese" in names:
+        names.remove("Chinese")
+    return list(dict.fromkeys(names))
+
+
+def language_prerequisites(title, description):
+    """Non-English languages the posting requires of the person hired; optional mentions are ignored."""
+    candidates = [(match, str(title or "")) for match in _TITLE_LANGUAGE.finditer(str(title or ""))]
+    preferred = False
+    for raw in str(description or "").splitlines():
+        line = raw.strip().lstrip("-*\u2022 ")
+        heading = qualification_heading_kind(line)
+        if heading or NEXT_HEADING.search(line):
+            preferred = heading == "preferred" or bool(PREFERRED_QUALIFICATION_HEADING.search(line))
+            continue
+        if preferred:
+            continue
+        for sentence in re.split(r"(?<=[.!?;])\s+", line):
+            if (OPTIONAL_QUALIFICATION.search(sentence) and not MANDATORY_QUALIFICATION.search(sentence)
+                    or _OPTIONAL_LANGUAGE.search(sentence) or NEGATED_QUALIFICATION.search(sentence)):
+                continue
+            for match in _LANGUAGE_REQUIREMENT.finditer(sentence):
+                before = sentence[:match.start()]
+                if not (_OTHERS_LANGUAGE.search(before)
+                        and not re.search(r"\b(?:you|candidates?|applicants?|must|required)\b", before, re.I)):
+                    candidates.append((match, sentence))
+    found = []
+    for match, sentence in candidates:
+        phrase = next(value for value in match.groupdict().values() if value)
+        names = _language_names(phrase)
+        any_of = bool(re.search(r"\bor\b", phrase, re.I))
+        if any_of and "English" in names:
+            continue
+        names = [name for name in names if name != "English"]
+        if names and all(item["languages"] != names for item in found):
+            found.append({"languages": names, "any_of": any_of, "text": " ".join(sentence.split())[:240]})
+    return found[:3]
+
+
 def qualification_check(job):
     description = job.get("description", "")
     started = False
@@ -1769,6 +1869,7 @@ def qualification_check(job):
         "travel_flag": any(float(n) > 30 for match in travel
                            for n in re.findall(r"\d+(?:\.\d+)?", match.group())),
         "clearance_prerequisites": clearance, **checks,
+        "language_prerequisites": language_prerequisites(job.get("title"), description),
     }
 
 
@@ -1782,6 +1883,11 @@ def screen(job, review=None, profile=None):
     review = review or {}
     profile = _profile(profile)
     location = location_check(job, profile)
+    if (review.get("location_confirmed") and review.get("flag") != "location"
+            and location.get("eligibility") == "likely_eligible"):
+        # Only an explicit U.S.-remote listing with no stated restriction; never an excluded or conflicting one.
+        location = {**location, "status": "verified", "eligibility": "verified_eligible",
+                    "detail": f"You confirmed this U.S. remote posting is open to {_home_state(profile)} residents."}
     pay = base_pay_check(job, location, profile)
     requirements = qualification_check(job)
     posting = job.get("posting_status") or ("listed" if job.get("employer_posting") else "unverified")

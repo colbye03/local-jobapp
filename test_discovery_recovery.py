@@ -178,6 +178,20 @@ class RegistryCheckpointTests(unittest.TestCase):
                         "mode": "source", "index": 0, "skip": [], "rotation": rotation,
                         "database": str(path), "fingerprint": fingerprint, "windows": {}})
             self.assertEqual(started, ["A", "B", "C"])
+            started.clear()
+            windows = {name: {"start": value} for name, value in (("A", "2026-12-28T08:00:00+00:00"),
+                                                                  ("B", "2026-12-21T08:00:00+00:00"),
+                                                                  ("C", "2026-12-28T08:30:00+00:00"))}
+            with patch.object(job_search_agent, "resume_paragraphs", return_value=[]), \
+                 patch.object(job_search_agent.candidate_search_plan, "load", return_value=plan), \
+                 patch.object(job_search_agent, "registry_entries", return_value=[]), \
+                 patch.object(job_search_agent, "adapters", return_value=[group]), \
+                 patch.object(job_search_agent, "registry_sources", return_value=[]), \
+                 patch.object(ats_adapters.RegistryGroup, "search", new=search):
+                discovery_execution.locked_worker({
+                    "mode": "source", "index": 0, "skip": [], "rotation": 0,
+                    "database": str(path), "fingerprint": fingerprint, "windows": windows})
+            self.assertEqual(started, ["B"], "the board read longest ago goes first")
             parts = discovery_recovery.parts(path, fingerprint, 0)
             self.assertEqual([(part, list(coverage)) for part, _, coverage in parts],
                              [("0", ["A"]), ("1", ["B"]), ("2", ["C"])])

@@ -22,6 +22,7 @@ import candidate_search_plan
 import ats_adapters
 import discovery_execution
 import discovery_recovery
+import job_alerts
 import microsoft_jobs
 import snowflake_jobs
 import job_validation
@@ -30,6 +31,7 @@ import source_adapters
 
 LOGGER = logging.getLogger("northstar.discovery")
 VALIDATION_BOARD_LIMIT = 25  # employer boards read only to validate an aggregator copy, per run
+EMPLOYER_PROBE_BUDGET = 40  # public board-API guesses per run while growing the employer registry
 PROGRESS_PREFIX = "northstar-progress "
 PROGRESS_PHASES = frozenset({"scan", "screening", "model_review", "save", "finalize", "deduplicate",
                              "validate", "employer_discovery", "annotation"})
@@ -518,11 +520,12 @@ def salary_evidence(description):
     low, high = (int(value.replace("$", "").replace(",", "")) for value in match.groups())
     if high < low:
         return "Unknown — verify annual USD base pay", match.group(0)
-    if high < 170000:
+    floor, target = job_validation.MIN_BASE, job_validation.TARGET_BASE
+    if high < floor:
         return "Below $170K minimum (verify)", match.group(0)
-    if low >= 190000:
+    if low >= target:
         return "$190K+ base range (verify)", match.group(0)
-    if low >= 180000:
+    if low >= (floor + target) // 2:
         return "$180K+ base range (verify)", match.group(0)
     return "Range includes $170K+ (verify)", match.group(0)
 
@@ -702,13 +705,22 @@ def posting_fetcher(context, scanned, limit=VALIDATION_BOARD_LIMIT):
 
 
 def discover_employers(jobs):
-    """Bounded discovery of unknown employers and peers, recorded only as unverified registry entries."""
+    """Bounded discovery of unknown employers and peers, recorded only as unverified registry entries.
+
+    Companies named in the job alerts go first: they are the ones already matched to the candidate's searches.
+    """
     module = optional_module("employer_discovery")
     if module is None or not callable(getattr(module, "run", None)):
         return {"available": False}
     try:
-        new, stats = module.run(
-            module.names_from_jobs(jobs), budget=20, use_peers=True, max_seconds=120, log=lambda _message: None)
+        alerted = module.names_from_jobs(job_alerts.alert_leads())
+    except (OSError, ValueError, AttributeError):
+        LOGGER.warning("Saved job alerts could not be read for employer discovery.")
+        alerted = []
+    try:
+        # Finish well inside the worker timeout so the found boards are still saved.
+        new, stats = module.run(alerted + module.names_from_jobs(jobs), budget=EMPLOYER_PROBE_BUDGET,
+                                use_peers=True, max_seconds=90, log=lambda _message: None)
     except Exception as exc:
         LOGGER.warning("Additional employer discovery failed (%s).", type(exc).__name__)
         return {"available": True, "error": type(exc).__name__}

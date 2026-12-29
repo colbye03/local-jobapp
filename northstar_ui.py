@@ -136,6 +136,8 @@ details>summary{font-weight:650;padding:11px 1px;overflow-wrap:anywhere}
 details>summary:hover{color:var(--accent)}
 .job-group,.alert-group{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);margin:12px 0;overflow:hidden}
 .job-group>summary,.alert-group>summary{list-style:none;display:flex;align-items:center;gap:11px;padding:16px 17px;background:var(--surface-2);font-weight:670}
+/* Above offscreen rows whose real height exceeds their content-visibility placeholder. */
+.job-group>summary,.alert-group>summary{position:relative;z-index:1}
 .job-group>summary::-webkit-details-marker,.alert-group>summary::-webkit-details-marker,.job-row>summary::-webkit-details-marker{display:none}
 .job-group>summary::before,.alert-group>summary::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--subtle);flex:none}
 .job-group.shortlist>summary::before{background:var(--accent)} .job-group.needs-review>summary::before{background:var(--warning)}
@@ -144,10 +146,15 @@ details>summary:hover{color:var(--accent)}
 .job-group[open]>summary::after,.alert-group[open]>summary::after{content:"−"}
 .job-group>p,.alert-group>p{padding:16px;color:var(--muted)}
 .alert-group>.card{margin:12px 16px}
+.job-item{position:relative}
+.job-item:has(>.job-row[hidden]){display:none}
+.job-item>.result-selection{position:absolute;left:16px;top:24px;width:24px;height:24px;justify-content:center;z-index:1}
 .job-row{border-top:1px solid var(--line);background:var(--surface)}
+.job-row:not([open]){content-visibility:auto;contain-intrinsic-size:auto 76px}
 .job-row>summary{list-style:none;display:grid;grid-template-columns:22px minmax(0,1fr) minmax(148px,29%) 20px;gap:16px;
   align-items:center;padding:16px 17px;color:var(--ink);font-weight:500}
-.job-row>summary:hover,.job-row[open]>summary{background:var(--surface-2)}
+.job-row>summary::before{content:""}
+.job-row>summary:hover,.job-item:hover>.job-row>summary,.job-row[open]>summary{background:var(--surface-2)}
 .job-row>summary::after{content:"›";justify-self:end;color:var(--subtle);font-size:1.6rem;font-weight:350;line-height:1}
 .job-row[open]>summary::after{transform:rotate(90deg);color:var(--accent)}
 .job-row>summary strong{display:block;font-size:.94rem;font-weight:650;line-height:1.35}
@@ -167,6 +174,7 @@ details>summary:hover{color:var(--accent)}
 .description{white-space:pre-wrap;max-height:420px;overflow:auto;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:14px;font-size:.86rem;color:var(--muted)}
 input,textarea,select{width:100%;min-width:0;background:var(--page);color:var(--ink);border:1px solid var(--line-strong);border-radius:7px;padding:9px 10px}
 input[type="checkbox"]{width:17px;height:17px;accent-color:var(--accent);padding:0;flex:none}
+input[type="checkbox"].select-result{width:24px;height:24px;margin:0}
 .result-selection{display:inline-flex;align-items:center;gap:8px;margin:0;cursor:pointer}
 .result-controls{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);padding:14px 16px;margin:12px 0}
 .result-controls>label{margin-top:0;margin-bottom:12px}
@@ -217,7 +225,7 @@ input[type="file"]::file-selector-button{font:inherit;background:var(--surface-3
   .chat-layout,.filters{grid-template-columns:1fr}.filters{gap:9px;padding:12px}
   .job-row>summary{grid-template-columns:22px minmax(0,1fr) 18px;gap:6px 10px;padding:13px}
   .row-pay{grid-column:2;grid-row:2}.job-row>summary::after{grid-column:3;grid-row:1/3}
-  .job-row>summary>.result-selection{grid-column:1;grid-row:1/3}
+  .job-row>summary::before{grid-column:1;grid-row:1/3}.job-item>.result-selection{left:12px;top:14px}
   .job-evidence{padding-inline:12px}.panel,.card,.agent,.resume-compare,.notice,.chat-message{padding:13px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
@@ -225,6 +233,7 @@ input[type="file"]::file-selector-button{font:inherit;background:var(--surface-3
 
 RESULT_SCRIPT = """
 const resultRows = [...document.querySelectorAll('.job-row')];
+const rowBox = row => row.parentElement.querySelector(':scope > .result-selection > .select-result');
 const resultControls = document.getElementById('result-controls');
 const selectAllResults = document.getElementById('select-all-results');
 const resultStatus = document.getElementById('result-action-status');
@@ -234,7 +243,7 @@ try { undoToken = sessionStorage.getItem('northstar-result-undo') || ''; } catch
 undoResults.hidden = !undoToken;
 const visibleResults = () => resultRows.filter(row => !row.hidden);
 function updateResultSelection() {
-  const visible = visibleResults(), selected = visible.filter(row => row.querySelector('.select-result').checked);
+  const visible = visibleResults(), selected = visible.filter(row => rowBox(row).checked);
   document.getElementById('result-selection-count').textContent = selected.length + ' selected';
   selectAllResults.checked = visible.length > 0 && selected.length === visible.length;
   selectAllResults.indeterminate = selected.length > 0 && selected.length < visible.length;
@@ -247,7 +256,7 @@ function updateResultSelection() {
     || visible.some(row => row.dataset.visibility !== 'active');
   undoResults.disabled = resultBusy;
   for (const row of resultRows) {
-    row.querySelector('.select-result').disabled = resultBusy;
+    rowBox(row).disabled = resultBusy;
     for (const button of row.querySelectorAll('.result-action')) {
       const target = {dismiss:'dismissed', archive:'archived', restore:'active'}[button.dataset.action];
       button.hidden = row.dataset.visibility === target || (target === 'active' && row.dataset.visibility === 'active');
@@ -282,7 +291,7 @@ async function manageResults(action, chosen) {
       row.querySelector('.result-state').textContent = state.visibility
         + (state.reason ? ' · Dismissal reason: ' + state.reason : '');
       row.querySelector('.result-reconsidered').textContent = state.reconsidered;
-      row.querySelector('.select-result').checked = false;
+      rowBox(row).checked = false;
     }
     undoToken = data.undo_token || '';
     try {
@@ -299,18 +308,17 @@ async function manageResults(action, chosen) {
   }
 }
 for (const row of resultRows) {
-  row.querySelector('.result-selection').addEventListener('click', event => event.stopPropagation());
-  row.querySelector('.select-result').addEventListener('change', updateResultSelection);
+  rowBox(row).addEventListener('change', updateResultSelection);
   for (const button of row.querySelectorAll('.result-action')) {
     button.addEventListener('click', () => manageResults(button.dataset.action, [row]));
   }
 }
 for (const button of document.querySelectorAll('.bulk-result-action')) {
   button.addEventListener('click', () => manageResults(button.dataset.action,
-    visibleResults().filter(row => row.querySelector('.select-result').checked)));
+    visibleResults().filter(row => rowBox(row).checked)));
 }
 selectAllResults.addEventListener('change', () => {
-  for (const row of visibleResults()) row.querySelector('.select-result').checked = selectAllResults.checked;
+  for (const row of visibleResults()) rowBox(row).checked = selectAllResults.checked;
   updateResultSelection();
 });
 resultView.addEventListener('change', filterJobs);

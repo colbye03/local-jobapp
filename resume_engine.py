@@ -567,10 +567,28 @@ def plan(parsed, corpus, job, mode="tailor", master_title=None):
                                           source=f"title from posting + focus from {source}")
             elif title and master_focus != focus_of(master_head):
                 chosen["headline"].update(text=title, source="title from posting")
+    if mode == "tailor":
+        groups = [[(f"row{n}.label", f"row{n}.skills") for n in labelled]]
+        groups += [[(slot,) for slot in chosen if re.fullmatch(rf"{key}\.\d+", slot)] for key in ("csa", "prior", "ace")]
+        for units in groups:
+            order_by_relevance(chosen, units, scorer)
+    master_texts = {normalize(entry["master"]) for entry in chosen.values()}
     for entry in chosen.values():
         entry["changed"] = entry["text"] != entry["master"]
+        entry["moved"] = entry["changed"] and normalize(entry["text"]) in master_texts
         entry["score"] = scorer.score(entry["text"])
     return list(chosen.values())
+
+
+def order_by_relevance(chosen, units, scorer):
+    """Put the most relevant lines of one section first; every line stays verbatim and in its section."""
+    contents = [[(chosen[slot]["text"], chosen[slot]["source"]) for slot in unit] for unit in units]
+    ranked = sorted(contents, key=lambda unit: -scorer.score(" ".join(text for text, _ in unit)))
+    for unit, content in zip(units, ranked):
+        for slot, (text, source) in zip(unit, content):
+            if text != chosen[slot]["text"]:
+                chosen[slot].setdefault("unordered", (chosen[slot]["text"], chosen[slot]["source"]))
+                chosen[slot].update(text=text, source=source)
 
 
 def render_plan(xml, parsed, chosen):
@@ -595,11 +613,13 @@ def validate(master_xml, new_xml, parsed, chosen, corpus):
     if not checks["invariant_text_identical"]:
         problems.append("Protected text (name, employers, titles, dates, education) changed.")
     unsupported = []
+    master_texts = {normalize(item["master"]) for item in chosen}
     for item in chosen:
         if item["slot"] == "headline" and item["changed"]:
             if not focus_supported(item, corpus["headlines"]):
                 unsupported.append(item["slot"])
-        elif item["changed"] and normalize(item["text"]) not in corpus["texts"]:
+        elif item["changed"] and normalize(item["text"]) not in corpus["texts"] \
+                and normalize(item["text"]) not in master_texts:
             unsupported.append(item["slot"])
     checks["every_claim_in_supplied_resumes"] = not unsupported
     if unsupported:
@@ -690,6 +710,13 @@ def fit_to_pages(build, chosen, renderer):
     """Render and, when the page count is wrong, revert swaps (largest growth first) until it fits."""
     rendered = build(chosen)
     outcome = renderer(rendered)
+    if outcome["pages"] != REQUIRED_PAGES and any("unordered" in s for s in chosen):
+        for s in chosen:
+            if "unordered" in s:
+                text, source = s.pop("unordered")
+                s.update(text=text, source=source, changed=text != s["master"], moved=False)
+        rendered = build(chosen)
+        outcome = renderer(rendered)
     attempts = 0
     while outcome["pages"] != REQUIRED_PAGES and any(s["changed"] for s in chosen) and attempts < 6:
         candidates = [s for s in chosen if s["changed"]]
@@ -811,7 +838,7 @@ def generate(job, *, directory=None, database=None, renderer=None, track=None, w
 def side_by_side(audit):
     """Rows for a master-versus-tailored comparison, changed slots first."""
     rows = [{"slot": s["slot"], "master": s["master"], "tailored": s["text"], "changed": s["changed"],
-             "source": s["source"]} for s in audit.get("slots", [])]
+             "moved": s.get("moved", False), "source": s["source"]} for s in audit.get("slots", [])]
     return sorted(rows, key=lambda row: (not row["changed"], row["slot"]))
 
 

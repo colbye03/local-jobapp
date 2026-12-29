@@ -259,6 +259,22 @@ class ProductTests(unittest.TestCase):
         self.assertEqual([lead["url"] for lead in report["job_alerts"]],
                          ["https://www.linkedin.com/jobs/view/1", "https://www.metacareers.com/jobs/123456/"])
 
+    def test_an_alert_for_a_retrieved_posting_marks_it_instead_of_listing_a_second_unverified_lead(self):
+        def lead(number, label, company, location=""):
+            return {"url": f"https://www.linkedin.com/jobs/view/{number}", "source": "LinkedIn", "label": label,
+                    "company": company, "location": location}
+
+        links = [lead(1, "Data Engineer · Example · Dallas, TX", "Example"),
+                 lead(2, "Data Engineer", "Example", "Seattle, WA"),
+                 lead(3, "Senior Data Engineer", "Example", "Dallas, TX"),
+                 lead(4, "Data Engineer", "Another Company", "Dallas, TX")]
+        report = job_product.prepare_report(
+            [job()], {"test": {"status": "searched"}}, {"candidates": []}, {"confirmed": []}, "start", "end", set(),
+            alert_data={"messages": {"m1": {"id": "m1", "subject": "Jobs", "date": "d", "links": links}}})
+        self.assertEqual([item["url"][-1] for item in report["job_alerts"]], ["2", "3", "4"])
+        self.assertEqual(report["jobs"][0]["alert_matches"], ["LinkedIn"])
+        self.assertEqual(report["counts"]["alert_leads_matched_to_postings"], 1)
+
     def test_old_reports_are_summarised_without_deleting_runs_or_recent_detail(self):
         job_entry = {**job(), "job_key": "greenhouse:example:123", "description": "long text " * 500,
                      "recommendation": "MAYBE", "fit": {"total": 70, "provisional": None},

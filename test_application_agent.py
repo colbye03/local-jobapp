@@ -350,7 +350,7 @@ class ApplicationAgentTests(unittest.TestCase):
             if change == "geography":
                 job["validation"]["location"]["status"] = "unclear"
             elif change == "compensation":
-                job["validation"]["pay"]["low"] = 100000
+                job["validation"]["pay"].update(low=80000, high=100000)
             elif change == "closed":
                 job["application_posting"]["available"] = False
             elif change in ("stale", "future"):
@@ -1571,6 +1571,27 @@ LEADERSHIP = {"id": "leadership", "label": "Describe your leadership experience"
 NOTES = {"id": "notes", "label": "Anything else", "required": False}
 
 
+class CompensationPolicyTests(unittest.TestCase):
+    def fixture(self, band):
+        f = Fixture(description=posting()["description"].replace("$190,000-$210,000", band))
+        self.addCleanup(f.temp.cleanup)
+        f.verify()
+        return f
+
+    def test_a_range_crossing_the_floor_is_prepared_only_after_acknowledging_pay(self):
+        f = self.fixture("$150,000-$230,000")
+        draft = f.prepare()
+        review = application_review.build(draft["snapshot"], draft["digest"])
+        self.assertEqual([item["kind"] for item in review["items"] if item["where"] == "job:pay"], ["compensation"])
+        with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
+            f.approve([draft], acknowledge=False)
+        self.assertEqual(f.approve([draft])[0]["state"], "approved")
+
+    def test_a_ceiling_below_the_floor_still_blocks_preparation(self):
+        with self.assertRaisesRegex(agent.AgentError, "minimum base requirement"):
+            self.fixture("$140,000-$165,000").prepare()
+
+
 class QualificationEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture(description=posting()["description"] +
@@ -1601,6 +1622,18 @@ class QualificationEvidenceTests(unittest.TestCase):
         self.assertIn("Candidate/template verification changed; prepare again.", self.f.blockers(draft))
         fresh = self.answer(question, "Azure Solutions Architect Expert")
         self.assertEqual(self.f.approve([fresh])[0]["state"], "approved")
+
+    def test_a_verified_credential_only_answers_its_own_question(self):
+        facts = {**FACTS, "certifications": {"value": "Azure Solutions Architect Expert",
+                                             "evidence": "Synthetic credential record"}}
+        agent.verify_candidate(self.f.db, facts, directory=self.f.directory, review_attestation=ATTESTATION)
+        for label in ("Which AWS certifications do you hold?", "What active security clearance do you hold?"):
+            with self.subTest(label=label):
+                draft = self.answer({"id": "q", "label": label, "required": True}, "Azure Solutions Architect Expert")
+                self.assertTrue(any("Unresolved qualification answer" in block for block in self.f.blockers(draft)))
+        own = self.answer({"id": "q", "label": "Which Azure certifications do you hold?", "required": True},
+                          "Azure Solutions Architect Expert")
+        self.assertEqual(self.f.approve([own])[0]["state"], "approved")
 
     def test_years_and_choices_need_matching_candidate_qualification_facts(self):
         for label, answer in (("How many years of Azure experience?", "8"),
@@ -1801,7 +1834,7 @@ class ResumeReviewGateTests(unittest.TestCase):
         # the explicit verified scope. The posting-derived manager title and the team-size summary are review items,
         # not proven contradictions.
         review = self.review(draft)
-        self.assertEqual([entry["where"] for entry in review["contradictions"]], ["resume:csa.2"])
+        self.assertEqual([entry["where"] for entry in review["contradictions"]], ["resume:csa.1"])
         self.assertEqual(review["verified_scope"], {"state": "explicit_none", "basis": f"management_scope: {NO_REPORTS['value']}"})
         self.assertTrue({"resume:headline", "resume:summary"}
                         <= {entry["where"] for entry in review["items"] if entry["severity"] == "review"})
@@ -1933,7 +1966,7 @@ class ResumeReviewGateTests(unittest.TestCase):
                 self.assertEqual(review["verified_scope"]["state"], state)
                 self.assertEqual((review["contradictions"], f.blockers(draft)), ([], []))
                 flagged = next(entry for entry in review["items"]
-                               if entry["kind"] == "unverified_claim" and entry["where"] == "resume:csa.2")
+                               if entry["kind"] == "unverified_claim" and entry["where"] == "resume:csa.1")
                 self.assertIn("people_management", {claim["kind"] for claim in flagged["claims"]})
                 self.assertIn("not verified is not the same as none", flagged["basis"])
                 with self.assertRaisesRegex(agent.AgentError, "Acknowledge"):
@@ -1943,7 +1976,7 @@ class ResumeReviewGateTests(unittest.TestCase):
                 agent.verify_candidate(f.db, {**FACTS, "management_scope": NO_REPORTS}, directory=f.directory,
                                        review_attestation=ATTESTATION)
                 again = f.prepare(questions=SCOPE_QUESTIONS)
-                self.assertEqual([entry["where"] for entry in self.review(again)["contradictions"]], ["resume:csa.2"])
+                self.assertEqual([entry["where"] for entry in self.review(again)["contradictions"]], ["resume:csa.1"])
 
     def test_bulk_approval_is_all_or_nothing_and_each_draft_needs_its_own_acknowledgement(self):
         f = self.start()

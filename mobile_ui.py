@@ -199,17 +199,14 @@ STYLE = r"""
   .job-group[open]>summary,.alert-group[open]>summary{margin-bottom:10px}
   .job-group>p,.alert-group>p{padding:8px 4px}
   .job-row{border:1px solid var(--line);border-radius:16px;margin:0 0 10px;overflow:hidden;box-shadow:var(--shadow)}
-  .job-row>summary{display:grid;grid-template-columns:minmax(0,1fr) 20px;gap:10px 8px;align-items:start;padding:14px;min-height:72px}
-  .job-row>summary:has(>.result-selection){grid-template-columns:44px minmax(0,1fr) 20px;gap:10px 6px;padding-left:4px}
+  .job-row>summary{display:grid;grid-template-columns:44px minmax(0,1fr) 20px;gap:10px 6px;align-items:start;padding:14px 14px 14px 4px;min-height:72px}
+  .job-row>summary::before{grid-column:1;grid-row:1/3}
   .job-row>summary:active{background:var(--surface-3)}
-  .job-row>summary>span:not(.row-pay){grid-column:1;min-width:0}
-  .job-row>summary:has(>.result-selection)>span:not(.row-pay){grid-column:2}
-  .job-row>summary>.result-selection{grid-column:1;grid-row:1/3;align-self:start;justify-content:center;width:44px;height:44px;min-height:44px;margin:-6px 0 0}
-  .job-row>summary::after{grid-column:2;grid-row:1;align-self:center}
-  .job-row>summary:has(>.result-selection)::after{grid-column:3}
+  .job-row>summary>span:not(.row-pay){grid-column:2;min-width:0}
+  .job-item>.result-selection{left:4px;top:8px;width:44px;height:44px;min-height:44px;margin:0}
+  .job-row>summary::after{grid-column:3;grid-row:1;align-self:center}
   .job-row>summary>span:not(.row-pay) strong{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;font-size:1rem}
-  .job-row>summary>.row-pay{grid-column:1/-1;grid-row:2;display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
-  .job-row>summary:has(>.result-selection)>.row-pay{grid-column:2/-1}
+  .job-row>summary>.row-pay{grid-column:2/-1;grid-row:2;display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
   .job-row>summary>.row-pay small{margin:0}
   .job-row>summary .fit-chip{order:-1;margin:0;padding:4px 9px;font-size:.78rem;border-radius:8px}
   .job-row[open]{overflow:visible;box-shadow:none}

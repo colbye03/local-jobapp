@@ -18,6 +18,7 @@ import job_dashboard
 import job_fit
 import job_product
 import job_recheck
+import job_validation
 from mobile_browser import BrowserUnavailable, launch
 from mobile_fixture import fit, running_dashboard, sample_report
 from test_job_validation import employer_job
@@ -107,10 +108,11 @@ class Rendering(unittest.TestCase):
         self.assertEqual(html.count("<li "), 14)
         self.assertEqual(len(re.findall(r'<li class="history-row"[^>]* hidden>', html)), 4)
         self.assertIn("Show 4 more", html)
-        many = history_review.section([posting(number) for number in range(1, 106)], https_only)
+        many = history_review.section([posting(number) for number in range(1, history_review.LIMIT + 6)], https_only)
         self.assertEqual(many.count("<li "), history_review.LIMIT)
-        self.assertIn("Showing the top 100 of 105", many)
-        self.assertNotIn("Show", history_review.section(rows[:10], https_only).replace("Show only", ""))
+        self.assertIn(f"Showing the top {history_review.LIMIT} of {history_review.LIMIT + 5}", many)
+        self.assertNotIn("Show", history_review.section(rows[:10], https_only).replace("Show only", "")
+                         .replace("<label>Show <select", "").replace("Tick shown", ""))
 
 
 def queue_report(count=14):
@@ -179,15 +181,17 @@ class Evidence(unittest.TestCase):
             candidates.write_text(json.dumps({"candidates": [
                 {"message_id": str(i), "job_keys": [key] if i == 0 else [],
                  "from": "Example Recruiting", "subject": "Data Engineer application", "snippet": "<script>"}
-                for i in range(12)], "truncated_queries": ["possible_application"]}), encoding="utf-8")
+                for i in range(30)], "truncated_queries": ["possible_application"]}), encoding="utf-8")
             entries = [{"name": "Example Corporation", "aliases": ["Example"]}]
             with patch.object(applied_jobs, "LEDGER", ledger), patch.object(applied_jobs, "CANDIDATES", candidates), \
                  patch.object(history_review.employer_registry, "load", return_value=entries):
                 result = history_review.evidence(key, latest, root / "search.sqlite3", reviews)
             self.assertFalse(result["confirmed"])
-            self.assertEqual(result["match_count"], 12)
-            self.assertEqual(len(result["matches"]), 10)
+            self.assertEqual(result["match_count"], 30)
+            self.assertEqual(len(result["matches"]), history_review.EVIDENCE_SHOWN)
             self.assertTrue(result["matches"][0]["exact_link"])
+            self.assertTrue(result["exact_evidence"])
+            self.assertFalse(result["can_set_aside"])
             self.assertEqual(result["role_count"], 1)
             self.assertTrue(result["coverage_incomplete"])
             self.assertFalse(reviews.exists())
@@ -265,6 +269,111 @@ class Bulk(unittest.TestCase):
             self.assertEqual(bulk("applied", keys[1:2]), [True])
             self.assertEqual(bulk("reset_history", keys[1:2]), [False])
             self.assertEqual(statuses()[1], "confirmed")
+
+
+class Eligibility(unittest.TestCase):
+    def test_us_remote_rows_can_be_confirmed_and_nothing_else_is_upgraded(self):
+        def located(number, eligibility, provisional="APPLY", status="unknown", history=True):
+            blockers = ([*HISTORY] if history else []) + [{"code": "location_unverified", "text": "Unverified"}]
+            row = posting(number, provisional=provisional, application_status=status)
+            row["validation"] = {**row["validation"], "location": {"status": "unclear", "eligibility": eligibility,
+                                                                   "evidence": "Remote - United States"}}
+            row["fit"] = {**row["fit"], "blockers": blockers}
+            return row
+
+        rows = [located(1, "likely_eligible"), located(2, "conflicting_evidence"), located(3, "eligibility_unknown"),
+                located(4, "likely_eligible", "MAYBE"), located(5, "likely_eligible", status="user_not_applied",
+                                                                history=False)]
+        self.assertEqual([row["job_key"] for row in history_review.queue(rows)],
+                         [rows[4]["job_key"], rows[0]["job_key"]])
+        page = history_review.section([*rows, posting(6, application_status="confirmed"),
+                                       posting(7, application_status="user_not_applied")], https_only)
+        self.assertIn("Confirm Texas eligibility", page)
+        self.assertEqual(page.count('class="history-location-check"'), 2)
+        self.assertEqual(page.count('class="history-check"'), 1, "history is already answered for the second row")
+        self.assertIn("<strong>1</strong> confirmed applied · <strong>2</strong> you confirmed not applied", page)
+
+    def test_confirmation_verifies_only_a_clean_us_remote_posting_and_is_reversible(self):
+        remote = employer_job(location="Remote - United States")
+        self.assertEqual(job_validation.screen(remote)["location"]["eligibility"], "likely_eligible")
+        confirmed = job_validation.screen(remote, {"location_confirmed": "2026-12-29T00:00:00+00:00"})["location"]
+        self.assertEqual((confirmed["status"], confirmed["eligibility"]), ("verified", "verified_eligible"))
+        for text, description in (("Remote - United States", "Applicants must be residents of Florida."),
+                                  ("Remote - Germany", "")):
+            job = employer_job(location=text, description=description)
+            self.assertNotEqual(job_validation.screen(job, {"location_confirmed": "x"})["location"]["status"],
+                                "verified", description or text)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, ledger, candidates, reviews = (root / name for name in
+                                                    ("latest.json", "ledger.json", "candidates.json", "reviews.json"))
+            report = job_product.prepare_report(
+                [employer_job(location="Remote - United States", url="https://job-boards.greenhouse.io/co/jobs/1"),
+                 employer_job(location="Remote", url="https://job-boards.greenhouse.io/co/jobs/2")],
+                {}, {"candidates": []}, {"confirmed": []}, "2026-12-29T00:00:00+00:00", "2026-12-29T00:00:00+00:00", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            ledger.write_text('{"confirmed": []}', encoding="utf-8")
+            candidates.write_text('{"candidates": []}', encoding="utf-8")
+            keys = {row["location"]: row["job_key"] for row in report["jobs"]}
+
+            def act(key, action):
+                with patch.object(applied_jobs, "LEDGER", ledger), patch.object(applied_jobs, "CANDIDATES", candidates), \
+                     patch.object(job_product, "exclusive_run", return_value=nullcontext()):
+                    job_recheck.update_job(key, action, "", latest, root / "search.sqlite3", root / "lock", reviews)
+                saved = json.loads(latest.read_text(encoding="utf-8"))["jobs"]
+                return next(row for row in saved if row["job_key"] == key)["validation"]["location"]["status"]
+
+            with self.assertRaisesRegex(ValueError, "U.S. remote"):
+                act(keys["Remote"], "confirm_location")
+            self.assertEqual(act(keys["Remote - United States"], "confirm_location"), "verified")
+            self.assertEqual(act(keys["Remote - United States"], "undo_location"), "unclear")
+
+
+class ReviewedEvidence(unittest.TestCase):
+    def test_only_reviewed_non_exact_messages_are_set_aside_and_new_ones_flag_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, ledger, candidates, reviews = (root / name for name in
+                                                    ("latest.json", "ledger.json", "candidates.json", "reviews.json"))
+            report = job_product.prepare_report(
+                [employer_job(title="Solutions Architect", company="Exampleco", location="Remote - Texas",
+                              url="https://job-boards.greenhouse.io/exampleco/jobs/5551234")],
+                {}, {"candidates": []}, {"confirmed": []}, "2026-12-29T00:00:00+00:00", "2026-12-29T00:00:00+00:00", set())
+            latest.write_text(json.dumps(report), encoding="utf-8")
+            key = report["jobs"][0]["job_key"]
+            ledger.write_text('{"confirmed": []}', encoding="utf-8")
+            old = {"message_id": "2019", "from": "Exampleco", "subject": "Thank you for applying: Solutions Architect"}
+
+            def save(*messages):
+                candidates.write_text(json.dumps({"candidates": list(messages)}), encoding="utf-8")
+
+            def act(**kwargs):
+                with patch.object(applied_jobs, "LEDGER", ledger), patch.object(applied_jobs, "CANDIDATES", candidates), \
+                     patch.object(job_product, "exclusive_run", return_value=nullcontext()):
+                    job_recheck.update_job(key, "not_applied", "", latest, root / "search.sqlite3", root / "lock",
+                                           reviews, **kwargs)
+                return json.loads(latest.read_text(encoding="utf-8"))["jobs"][0]["application_status"]
+
+            save(old)
+            with self.assertRaisesRegex(ValueError, "possible"):
+                act()
+            with self.assertRaisesRegex(ValueError, "not reviewed"):
+                act(reviewed_evidence=[])
+            exact = {"message_id": "req", "from": "Exampleco", "subject": "Application for job ID: 5551234"}
+            save(old, exact)
+            with self.assertRaisesRegex(ValueError, "exact requisition"):
+                act(reviewed_evidence=["2019", "req"])
+            save(old)
+            self.assertEqual(act(reviewed_evidence=["2019"]), "user_not_applied")
+            saved = json.loads(reviews.read_text(encoding="utf-8"))[key]
+            self.assertEqual(saved["reviewed_evidence"], ["2019"])
+            self.assertEqual(saved["history"][-1]["reviewed_evidence"], ["2019"])
+            job = json.loads(latest.read_text(encoding="utf-8"))["jobs"][0]
+            for extra, expected in (((), "user_not_applied"), ((exact,), "possible"),
+                                    (({**old, "message_id": "new"},), "possible")):
+                job_product.apply_screening(job, {"candidates": [old, *extra]}, {"confirmed": []}, saved,
+                                            "2026-12-29T01:00:00+00:00")
+                self.assertEqual(job["application_status"], expected, extra)
 
 
 class PhoneCase(BrowserCase):
@@ -370,7 +479,9 @@ class PhoneBehaviour(PhoneCase):
             rows.nth(2).locator(".history-select").check()
             page.locator("#history-bulk-not").click()
             self.assertEqual(page.locator("#history-bulk-box li").count(), 2)
+            self.assertTrue(page.locator("#history-bulk-yes").is_disabled(), "the listed rows need an attestation first")
             self.assertEqual(calls, [])
+            page.locator("#history-bulk-attest").check()
             page.locator("#history-bulk-yes").click()
             self.until(page, "document.querySelectorAll('.history-row[data-done=true]').length === 2")
             page.locator("#history-undo").click()

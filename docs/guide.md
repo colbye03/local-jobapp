@@ -45,9 +45,45 @@ Each posting has a lifecycle from *Discovered* to *Offer received* with a histor
 
 Public job and market sources use the internet. Model inference, résumés, chat history, and the search database stay on the machine. Gmail authorization is optional; it is separate from the public data fetches. The app never submits applications or sends email automatically.
 
+### Application history, second opinions and labelling
+
+* **History queue** (top of Employer postings): postings held only by unknown history, highest fit first. Tick the
+  ones you have checked and record them as not applied, or open a posting to see the saved messages behind a
+  "possible match". A message that names the exact requisition cannot be set aside. Unknown is never treated as not
+  applied, and nothing is cleared automatically.
+* **"U.S. remote"** is not proof of Texas eligibility. If you have confirmed it with the employer, use
+  **Confirm eligibility** on that posting; you can undo it.
+* **Job alerts** are matched to retrieved employer postings (marked on the card), and companies named in alerts are
+  checked for public job boards first.
+* **Second opinion** (on APPLY/MAYBE postings) builds a short request with the posting's open questions. Copy it into
+  an assistant you already use, paste the reply, and Northstar checks every quoted sentence and evidence ID. Nothing
+  is sent automatically, résumé lines are included only if you tick the box, and the reply never changes a
+  recommendation.
+* **Labelling** (`/label`): label sampled postings without seeing Northstar's verdict. `python eval_labels.py score
+  --as-sampled` scores the verdicts saved with the sample (first attempt); `python eval_labels.py score` re-screens with
+  the current rules.
+
 ## Schedule and files
 
 The sample systemd timer runs at 8 AM, noon, and 5 PM Central while the machine and WSL are running. In **Agents**, you can see the live service state, each source's last success and freshness, missed scheduled runs, and the local model service, and you can request a cycle. A source that failed is shown as failed and keeps its earlier results; compare the latest saved timestamp with the schedule before assuming a new run succeeded.
+
+### Startup after a reboot
+
+The Windows task **Northstar Job Search Keepalive** starts WSL when you sign in to Windows, and user lingering is off.
+After a reboot, searches and the dashboard resume only after sign-in; a missed timer slot then runs once
+(`Persistent=true`). Starting without sign-in needs both changes below. They alter system settings, so they need your
+approval and a test reboot:
+
+1. Run `loginctl enable-linger $USER` inside Ubuntu.
+2. Change the keepalive task's trigger to **At startup** with "Run whether user is logged on or not" (S4U, no stored
+   password). WSL does not always start from a non-interactive session, so confirm the next scheduled search runs
+   after a reboot without signing in.
+
+### Failure notifications
+
+The dashboard shows a banner when the latest scheduled run failed or a slot was missed. Nothing notifies you while the
+dashboard is closed. The simplest addition is a Windows notification from a scheduled task that reads the run status
+(a system change). Email would need Gmail send permission, which Northstar does not have today.
 
 - `latest-search.md`: latest saved, human-readable results.
 - `search-history.sqlite3`: run history and cached local model reviews.

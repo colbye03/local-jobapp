@@ -12,12 +12,14 @@ import ashby_jobs
 import gmail_reader
 import job_product
 import job_search_agent
+import job_validation
 import lever_jobs
 import microsoft_jobs
 import snowflake_jobs
 
 FLAGS = {"flag_location": "location", "flag_pay": "base pay", "flag_requirements": "requirements"}
-ACTIONS = {"recheck", "applied", "not_applied", "reset_history", "clear_flag", *FLAGS}
+ACTIONS = {"recheck", "applied", "not_applied", "reset_history", "clear_flag", "confirm_location", "undo_location",
+           *FLAGS}
 BULK_ACTIONS = {"applied", "not_applied", "reset_history"}
 BULK_NOTES = {
     "applied": "Confirmed applied from the history review queue.",
@@ -108,14 +110,18 @@ def reread(job, fetch=read_public):
 
 
 def update_job(key, action, note, latest=job_product.LATEST, database=job_product.DATABASE,
-               lock=job_product.LOCK, reviews_path=job_product.REVIEWS):
+               lock=job_product.LOCK, reviews_path=job_product.REVIEWS, reviewed_evidence=None):
     if not isinstance(key, str) or not isinstance(action, str) or action not in ACTIONS:
         raise ValueError("Choose a saved job and a supported review action.")
     if not isinstance(note, str) or len(note) > 600 or (action in FLAGS and not note.strip()):
         raise ValueError("Corrections need a note of 1–600 characters.")
+    if reviewed_evidence is not None and (action != "not_applied" or not isinstance(reviewed_evidence, list)
+                                          or len(reviewed_evidence) > 100 or not all(
+                                              isinstance(item, str) and 0 < len(item) <= 200 for item in reviewed_evidence)):
+        raise ValueError("Reviewed messages can only accompany a not-applied confirmation.")
     with job_product.exclusive_run(lock):
         state = _load(latest, database, reviews_path)
-        job, status_message, updated_posting = _apply(state, key, action, note)
+        job, status_message, updated_posting = _apply(state, key, action, note, reviewed_evidence)
         refreshed = updated_posting or action == "recheck" or action in FLAGS
         _save(state, {id(job): refreshed}, latest, database, reviews_path)
         return {
@@ -162,7 +168,7 @@ def _load(latest, database, reviews_path):
     }
 
 
-def _apply(state, key, action, note):
+def _apply(state, key, action, note, reviewed_evidence=None):
     """Check and record one review action on the loaded report; nothing is written here."""
     report, reviews, ledger = state["report"], state["reviews"], state["ledger"]
     candidate_data, (entries, problems) = state["candidates"], state["aliases"]
@@ -173,18 +179,35 @@ def _apply(state, key, action, note):
         raise ValueError("Application status needs a recognized exact employer requisition.")
     if action == "reset_history" and reviews.get(key, {}).get("application") != "user_not_applied":
         raise ValueError("Only your own not-applied confirmation can be undone.")
+    if action == "confirm_location" and job_validation.location_check(job).get("eligibility") != "likely_eligible":
+        raise ValueError("Only a U.S. remote posting with no stated restriction can be confirmed; "
+                         "use a location correction for anything else.")
+    if action == "undo_location" and "location_confirmed" not in reviews.get(key, {}):
+        raise ValueError("Only your own eligibility confirmation can be undone.")
+    set_aside = []
     if action == "not_applied":
         if (applied_jobs.is_recorded(job, applied_jobs.recorded_keys(ledger))
                 or applied_jobs.review_confirms_application(reviews.get(key))):
             raise ValueError("This requisition has a confirmed application; a not-applied review cannot override it.")
+        candidates, role_evidence = candidate_data.get("candidates", []), ledger.get("role_evidence", [])
+        if reviewed_evidence is not None:
+            if problems:
+                raise ValueError("Employer aliases could not be read reliably; application history remains unresolved.")
+            found = applied_jobs.evidence_matches(job, candidates, role_evidence, entries)
+            if any(found.values()):
+                raise ValueError("A saved message names this exact requisition, so it cannot be set aside. "
+                                 "Record it as applied, or correct the saved evidence.")
+            if "" in found or not set(found) <= set(reviewed_evidence):
+                raise ValueError("There is saved evidence you have not reviewed; check the saved evidence again.")
+            set_aside = sorted(found)
+            candidates, role_evidence = applied_jobs.without_messages(candidates, role_evidence, found)
         if job_search_agent.application_status(
-                job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
-                ledger.get("role_evidence", [])) == "possible":
+                job, candidates, applied_jobs.recorded_keys(ledger), role_evidence) == "possible":
             raise ValueError("There is possible application evidence for this requisition; review it before proceeding.")
         if problems:
             raise ValueError("Employer aliases could not be read reliably; application history remains unresolved.")
-        if (applied_jobs.candidate_matches_with_aliases(candidate_data.get("candidates", []), job, entries)
-                or applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)):
+        if (applied_jobs.candidate_matches_with_aliases(candidates, job, entries)
+                or applied_jobs.matching_role_evidence_with_aliases(job, role_evidence, entries)):
             raise ValueError("There is possible application evidence for an employer alias; review it before proceeding.")
     review = reviews.setdefault(key, {})
     previous = review.get("note", "")
@@ -217,12 +240,20 @@ def _apply(state, key, action, note):
         review.pop("flag", None)
     elif action == "reset_history":
         review.pop("application", None)
+        review.pop("reviewed_evidence", None)
+    elif action == "confirm_location":
+        review["location_confirmed"] = now
+    elif action == "undo_location":
+        review.pop("location_confirmed", None)
     elif action in {"applied", "not_applied"}:
         review["application"] = {"applied": "confirmed", "not_applied": "user_not_applied"}[action]
+        if set_aside:
+            review["reviewed_evidence"] = sorted({*review.get("reviewed_evidence", []), *set_aside})
     if note.strip():
         review["note"] = note.strip()
     review["updated_at"] = now
-    entry = {"action": action, "at": now, "note": note.strip() or previous}
+    entry = {"action": action, "at": now, "note": note.strip() or previous,
+             **({"reviewed_evidence": set_aside} if set_aside else {})}
     review["history"] = [*review.get("history", []), entry]
     return job, status_message, updated_posting
 

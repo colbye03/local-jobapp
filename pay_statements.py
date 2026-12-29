@@ -79,6 +79,12 @@ _VARIABLE_PAY = re.compile(
     r"\bpay\s+mix\b|\bincentive\s+compensation\b|\bsales\s+(?:incentive|compensation)\s+plan\b|"
     r"\b(?:plus|and|\+)\s+(?:uncapped\s+)?commissions?\b|\beligible\s+for\s+(?:uncapped\s+)?commissions?\b|"
     r"\bcommissions?\s+(?:plan|structure|eligible|based)\b|\buncapped\s+commissions?\b", re.I)
+# A range that says it already contains bonus or equity is total pay, not base salary.
+_BLENDED = re.compile(
+    r"(?<!not )(?<!n't )\b(?:includes?|including|inclusive\s+of)\s+(?:(?:a|an|the|any|your|both)\s+)?"
+    r"(?:(?:annual|target(?:ed)?|performance|on[\s-]target|expected)\s+)*"
+    r"(?:bonus(?:es)?|commissions?|incentives?|variable\s+(?:pay|comp(?:ensation)?)|equity|stock)\b", re.I)
+_CONTRACT_PAY = re.compile(r"\b(?:rate|contract(?:or)?|w-?2|c2c|1099|freelance)\b", re.I)
 _OTHER_CITIES = re.compile(
     r"\b(?:San Francisco|SF Bay|Bay Area|Silicon Valley|New York City|NYC|Manhattan|Seattle|Boston|Chicago|"
     r"Los Angeles|San Diego|San Jose|Denver|Atlanta|Miami|Portland|Washington,?\s+D\.?C\.?|Toronto|London)\b", re.I)
@@ -147,7 +153,9 @@ def _kind(clause, start, end, heading, previous, line):
     if qualifier:
         word = qualifier["word"].lower()
         composite = re.match(r"\s*(?:plus|and|\+|&|\))(?!\s*(?:US)?\$?\s*\d)", clause[end + qualifier.end():])
-        if word.startswith("base") and not (composite and _last_keyword(clause[:start], previous) == "ote"):
+        labels_next = re.match(r"\s*(?::|of)?\s*(?:US\s?)?\$\s*\d", clause[end + qualifier.end():])
+        if word.startswith("base") and not ((composite or labels_next)
+                                            and _last_keyword(clause[:start], previous) == "ote"):
             return "base"
         if word.startswith(("ote", "on-target", "on target", "total")):
             return "ote"
@@ -253,8 +261,10 @@ def find_statements(description, states, home_state, home_cities=""):
                 scope, region = _scope(clause, heading, states, home_state, home_cities)
                 unit = _unit(clause, start, end, ceiling)
                 kind = _kind(clause, start, end, heading, previous, line)
-                if kind == "other" and unit == "hourly" and re.search(r"\brate\b", clause, re.I):
+                if kind == "other" and unit == "hourly" and _CONTRACT_PAY.search(clause):
                     kind = "salary"
+                if kind == "salary" and _BLENDED.search(clause):
+                    kind = "ote"
                 statements.append(Statement(
                     low, high, kind, unit, _currency(clause, start, end, matches), scope, region,
                     clause.strip() if len(clause) <= 400 else clause[max(0, start - 150):end + 150].strip()))

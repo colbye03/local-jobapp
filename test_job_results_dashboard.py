@@ -166,7 +166,7 @@ class ResultBrowserTests(unittest.TestCase):
                 page.wait_for_selector("#result-controls:not([hidden])")
                 visible = page.locator("#jobs .job-row:not([hidden])")
                 def open_row(row):
-                    group = row.locator("..")
+                    group = row.locator("xpath=../..")
                     if not group.evaluate("group => group.open"):
                         group.locator(":scope > summary").click()
                     if not row.evaluate("row => row.open"):
@@ -196,7 +196,7 @@ class ResultBrowserTests(unittest.TestCase):
                 expect(visible).to_have_count(2)
                 first = visible.first
                 open_row(first)
-                first.locator(".select-result").check()
+                first.locator("xpath=..").locator(".select-result").check()
                 self.assertTrue(first.evaluate("row => row.open"), "Checkbox must not toggle the posting details")
                 first.locator(".result-action[data-action=archive]").click()
                 expect(visible).to_have_count(1)

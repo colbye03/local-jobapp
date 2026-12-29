@@ -34,6 +34,7 @@ _OPTIONAL = re.compile(
     r"\b(?:for|those|employees|team\s+members|candidates)\s+(?:who\s+)?(?:are\s+)?(?:near|local\s+to|based\s+near|"
     r"living\s+near|within\s+commuting)\b|"
     r"\b(?:may|can|could)\s+(?:choose|opt|come|visit|drop)\b|\bwelcome\s+to\b|"
+    r"\b(?:for|to)\s+(?:those|anyone|employees|people|team\s+members)\s+who\s+(?:prefer|choose|wish|want)\w*|"
     r"\boccasional(?:ly)?\b|\bas\s+needed\b|\bfrom\s+time\s+to\s+time\b|\bquarterly\b|\bannual(?:ly)?\b|"
     r"\b(?:a\s+)?(?:few|couple(?:\s+of)?)\s+times\b|\b(?:once|twice)\s+(?:a|per|every)\s+(?:quarter|year)\b|"
     r"\b(?:per|a|each|every)\s+(?:quarter|year)\b|\boff[\s-]?sites?\b|\ba\s+plus\b|\bnice[\s-]to[\s-]have\b|"

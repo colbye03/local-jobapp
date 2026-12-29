@@ -1,15 +1,18 @@
 """Measure recommendation accuracy against your own labels on real saved postings.
 
-    python eval_labels.py sample            # writes eval/labels.csv (blind) and eval/sample.json
-    python eval_labels.py score             # re-screens the sampled postings with the current rules and scores them
+    python eval_labels.py sample              # writes eval/labels.csv (blind) and eval/sample.json
+    python eval_labels.py score --as-sampled  # first attempt: the verdicts saved when the sample was drawn
+    python eval_labels.py score               # re-screens the sample with the current rules (post-correction)
 
-Label each row APPLY, MAYBE or SKIP. Optionally give a reason for a SKIP: location, clearance, travel, pay, role,
-level or other. The sheet hides Northstar's verdict so the labels stay independent. Everything stays in the private,
-gitignored eval/ folder; nothing contacts an employer or Gmail.
+Label the rows in the dashboard at /label (or in the CSV): APPLY, MAYBE or SKIP, with a reason for a SKIP:
+location, clearance, travel, pay, role, level or other. The sheet and page hide Northstar's verdict so the labels
+stay independent. Every score is appended to eval/results.jsonl. Everything stays in the private, gitignored eval/
+folder; nothing contacts an employer or Gmail.
 """
 
 import argparse
 import csv
+from datetime import datetime, timezone
 import json
 import os
 import random
@@ -137,6 +140,13 @@ def score(sample, labels):
     }
 
 
+def record(folder, result):
+    """Append every score, so first-attempt and post-correction results are both kept."""
+    fd = os.open(Path(folder) / "results.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **result}) + "\n")
+
+
 def rescreen(jobs):
     """Apply the current screening rules to the sampled postings without any network access."""
     import applied_jobs
@@ -160,6 +170,8 @@ def main(argv=None, screen=rescreen):
     parser.add_argument("--count", type=int, default=120)
     parser.add_argument("--min-precision", type=float, default=0.9)
     parser.add_argument("--min-recall", type=float, default=0.75)
+    parser.add_argument("--as-sampled", action="store_true",
+                        help="score the verdicts saved when the sample was drawn (the first attempt)")
     args = parser.parse_args(argv)
     folder = Path(args.folder)
     try:
@@ -175,9 +187,13 @@ def main(argv=None, screen=rescreen):
         return 2
     for problem in problems:
         print(problem, file=sys.stderr)
-    screen([entry["job"] for entry in sample])
+    if not args.as_sampled:
+        screen([entry["job"] for entry in sample])
     result = score(sample, labels)
+    result["screening"] = "saved when sampled" if args.as_sampled else "current rules"
     print(json.dumps(result, indent=2))
+    if result["labelled"]:
+        record(folder, result)
     if problems or not result["labelled"]:
         print("Label every row you can before relying on these numbers.", file=sys.stderr)
         return 2

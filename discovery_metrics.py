@@ -290,8 +290,12 @@ def compute(jobs, coverage, duplicates=None, *, min_fit=None):
         label = display.setdefault(_key(company), company)
         targets = [employers.setdefault(label, _blank())]
         targets += [families.setdefault(family, _blank()) for family in _families(job)]
-        for owner in _owners(job.get("discovery_sources") or job.get("source"), names):
+        owners = _owners(job.get("discovery_sources") or job.get("source"), names)
+        for owner in owners:
             targets.append(sources.setdefault(owner, _unreported()))
+        if qualified and len(owners) == 1:
+            sole = sources[owners[0]]
+            sole["only_here"] = sole.get("only_here", 0) + 1
         for target in targets:
             target["evaluated"] += 1
         for target in targets + [totals]:
@@ -303,6 +307,7 @@ def compute(jobs, coverage, duplicates=None, *, min_fit=None):
     for name, count in duplicate.get("by_source", {}).items():
         sources.setdefault(name, _unreported())["duplicate"] = count
     for row in sources.values():
+        row.setdefault("only_here", 0)
         if row["access"] is None:
             row["retrieved"] = row["evaluated"] + row["duplicate"]
     for name, count in duplicate.get("by_employer", {}).items():
@@ -433,6 +438,25 @@ def history(limit=30, *, db=None):
                                   "ORDER BY started_at DESC LIMIT ?", (max(1, int(limit)),))
         return [{**{key: row[key] for key in ("started_at", "completed_at", "min_fit")},
                  "totals": json.loads(row["totals"])} for row in rows]
+
+
+def run_health(limit=12, *, db=None):
+    """Newest runs' totals with how many sources were read completely, partly or not at all."""
+    with _session(db) as connection:
+        runs = _fetch(connection, "SELECT id, started_at, completed_at, totals FROM discovery_runs "
+                                  "ORDER BY started_at DESC LIMIT ?", (max(1, int(limit)),))
+        result = []
+        for run in runs:
+            counts = dict(_fetch_pairs(connection, "SELECT status, COUNT(*) FROM discovery_counts "
+                                                   "WHERE run_id = ? AND dimension = 'source' GROUP BY status",
+                                       (run["id"],)))
+            result.append({"started_at": run["started_at"], "completed_at": run["completed_at"],
+                           "totals": json.loads(run["totals"]), "sources": counts})
+        return result
+
+
+def _fetch_pairs(connection, sql, params=()):
+    return connection.execute(sql, params).fetchall()
 
 
 def series(dimension, name, limit=30, *, db=None):

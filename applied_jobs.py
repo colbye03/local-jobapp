@@ -306,8 +306,9 @@ def requisition_pattern(job):
                           and any(char.isdigit() for char in value)}, key=len, reverse=True)
     if not identifiers:
         return None
-    return re.compile(r"\b(?:job\s*(?:id|number|#)|(?:requisition|req)\s*(?:id|number|#)?)"
-                      r"\s*[:#-]?\s*(?:" + "|".join(re.escape(value) for value in identifiers)
+    return re.compile(r"(?:\b(?:job\s*(?:id|number|#)|(?:requisition|req)\s*(?:id|number|#)?)\s*[:#-]?\s*"
+                      r"|\(\s*id\s*[:#]?\s*|\bid\s*:\s*|/jobs?/)"
+                      r"(?:" + "|".join(re.escape(value) for value in identifiers)
                       + r")(?![a-z0-9_-])", re.I)
 
 
@@ -351,6 +352,30 @@ def matching_role_evidence_with_aliases(job, role_evidence, entries):
     return [item for item in role_evidence
             if normalized(item.get("company", "")) in companies and title
             and normalized(item.get("title", "")) == title]
+
+
+def evidence_matches(job, candidates, role_evidence, entries):
+    """Message ids of everything that makes this posting's history "possible". True marks a message that names this
+    exact requisition (its link or requisition ID), which a review can never set aside."""
+    key = job_key(job["url"])
+    names = [name for name in employer_names(job.get("company", ""), entries) if name]
+    matched = candidate_matches_with_aliases(candidates, job, entries)
+    matched += [item for item in candidates if possible_match(item, job)]
+    found = {}
+    for item in matched:
+        exact = bool(key and key in item.get("job_keys", [])) or any(
+            possible_requisition_match(item, {**job, "company": name}) for name in names)
+        message = str(item.get("message_id") or "")
+        found[message] = found.get(message, False) or exact
+    for item in matching_role_evidence_with_aliases(job, role_evidence, entries):
+        found.setdefault(str(item.get("evidence_message_id") or ""), False)
+    return found
+
+
+def without_messages(candidates, role_evidence, messages):
+    messages = {message for message in messages if message}
+    return ([item for item in candidates if str(item.get("message_id") or "") not in messages],
+            [item for item in role_evidence if str(item.get("evidence_message_id") or "") not in messages])
 
 
 def confirm(message_id, job, candidates, ledger):

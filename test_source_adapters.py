@@ -637,7 +637,20 @@ class ScanHookTests(unittest.TestCase):
         with unittest.mock.patch.object(job_search_agent, "optional_module", return_value=discovered):
             result = job_search_agent.discover_employers([{"company": "Example Co"}])
         self.assertEqual(result, {"available": True, "new_entries": ["greenhouse:example"],
-                                  "probed": 3, "budget": 20})
+                                  "probed": 3, "budget": 40})
+
+    def test_companies_named_in_job_alerts_are_probed_before_the_others(self):
+        asked = []
+        discovered = fake_module(
+            "employer_discovery",
+            names_from_jobs=lambda jobs: [job["company"] for job in jobs],
+            run=lambda names, **kwargs: (asked.extend(names) or [], {}),
+        )
+        leads = [{"company": "Alert Co"}]
+        with unittest.mock.patch.object(job_search_agent, "optional_module", return_value=discovered), \
+                unittest.mock.patch.object(job_search_agent.job_alerts, "alert_leads", return_value=leads):
+            job_search_agent.discover_employers([{"company": "Job Co"}])
+        self.assertEqual(asked, ["Alert Co", "Job Co"])
 
     def test_read_only_scan_does_not_expand_the_employer_registry(self):
         discovered = fake_module("employer_discovery", names_from_jobs=lambda _jobs: [],

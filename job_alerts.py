@@ -265,6 +265,37 @@ def company_and_location(segments):
     return "", ""
 
 
+# A "company" read from an alert line that names a role is almost always a mis-read title.
+ROLE_WORDS = re.compile(r"(?i)\b(?:engineer|architect|manager|director|analyst|developer|consultant|specialist|"
+                        r"scientist|principal|senior|intern|administrator|officer|recruiter)s?\b")
+
+
+def alert_leads():
+    """Job links from the saved alerts that name a plausible company: candidate-driven discovery input."""
+    leads = []
+    for path in (STORE, EMPLOYER_STORE):
+        for message in applied_jobs.read_json(path, {"messages": {}}).get("messages", {}).values():
+            leads += [link for link in message.get("links", [])
+                      if link.get("company") and not ROLE_WORDS.search(link["company"])]
+    return leads
+
+
+def same_posting(lead, job):
+    """True when an alert link names one employer posting's title (and no conflicting place)."""
+    title = applied_jobs.normalized(job.get("title") or "")
+    label = lead.get("label") or ""
+    if not title or not label:
+        return False
+    whole = applied_jobs.normalized(label)
+    company = applied_jobs.normalized(lead.get("company") or "")
+    parts = {applied_jobs.normalized(part) for part in SEPARATORS.split(label)}
+    if not (title == whole or title in parts or (company and whole.startswith(f"{title} {company}"))):
+        return False
+    here = job_identity.location_buckets(lead.get("location") or "")
+    there = job_identity.location_buckets(job.get("location") or "")
+    return not here or not there or bool(here & there)
+
+
 def _context_lines(events, index, forward, stop_at_job):
     lines = []
     sequence = range(index + 1, len(events)) if forward else range(index - 1, -1, -1)

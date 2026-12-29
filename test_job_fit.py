@@ -756,6 +756,20 @@ class DecisionTests(unittest.TestCase):
         self.assertIn(statement, blocker["text"])
         self.assertEqual(evaluate(clear, application_status="confirmed")["recommendation"], "ALREADY APPLIED")
 
+    def test_held_clearance_and_foreign_language_cap_would_be_apply_unless_a_resume_shows_them(self):
+        for extra, code, unrelated, evidence in (
+                ("Candidates must hold an active Top Secret clearance.", "clearance_unrecorded",
+                 "Supported customers requiring an active Secret clearance.", "Active Top Secret security clearance."),
+                ("Professional fluency in Portuguese is required.", "language_unrecorded",
+                 "Delivered workshops for Latin American customers.", "Languages: English and Portuguese.")):
+            with self.subTest(code):
+                job = make_job(description=description(extra=extra))
+                without = job_fit.evaluate(job, None, [*CORPUS, {"text": unrelated, "source": "s.docx"}])
+                self.assertEqual(without["provisional"] or without["recommendation"], "MAYBE")
+                self.assertIn(code, codes(without["cautions"]))
+                recorded = job_fit.evaluate(job, None, [*CORPUS, {"text": evidence, "source": "s.docx"}])
+                self.assertNotIn(code, codes(recorded["cautions"]))
+
     def test_unverified_location_or_posting_needs_verification(self):
         aggregator = make_job(source="LinkedIn", employer_posting=False, location="Dallas, TX")
         result = evaluate(aggregator)

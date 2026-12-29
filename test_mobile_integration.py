@@ -57,7 +57,7 @@ class Rows(ResultCase):
             _, page = self.open(name)
             with self.subTest(size=name):
                 self.assertEqual(page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth"), 0)
-                boxes = page.evaluate("""[...document.querySelectorAll('.job-row > summary > .result-selection')]
+                boxes = page.evaluate("""[...document.querySelectorAll('.job-item > .result-selection')]
                     .map(node => { const box = node.getBoundingClientRect(); return [box.width, box.height]; })""")
                 self.assertEqual(len(boxes), 5)
                 for width, height in boxes:

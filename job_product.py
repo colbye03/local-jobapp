@@ -437,16 +437,22 @@ def apply_screening(job, candidate_data, ledger, review, checked_at, context=Non
 
 
 def _screen_posting(job, candidate_data, ledger, review, checked_at, context, aliases):
+    candidates, role_evidence = candidate_data.get("candidates", []), ledger.get("role_evidence", [])
+    if review.get("application") == "user_not_applied" and review.get("reviewed_evidence"):
+        entries = (aliases if aliases is not None else history_aliases())[0]
+        exact = {message for message, named in
+                 applied_jobs.evidence_matches(job, candidates, role_evidence, entries).items() if named}
+        candidates, role_evidence = applied_jobs.without_messages(
+            candidates, role_evidence, set(review["reviewed_evidence"]) - exact)
     application = job_search_agent.application_status(
-        job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
-        ledger.get("role_evidence", []),
+        job, candidates, applied_jobs.recorded_keys(ledger), role_evidence,
     )
     if applied_jobs.review_confirms_application(review):
         application = "confirmed"
     elif application == "unknown":
         entries, problems = aliases if aliases is not None else history_aliases()
-        if (applied_jobs.candidate_matches_with_aliases(candidate_data.get("candidates", []), job, entries)
-                or applied_jobs.matching_role_evidence_with_aliases(job, ledger.get("role_evidence", []), entries)):
+        if (applied_jobs.candidate_matches_with_aliases(candidates, job, entries)
+                or applied_jobs.matching_role_evidence_with_aliases(job, role_evidence, entries)):
             application = "possible"
         elif not problems and review.get("application") == "user_not_applied":
             application = review["application"]
@@ -459,7 +465,8 @@ def _screen_posting(job, candidate_data, ledger, review, checked_at, context, al
     job["disposition"] = "SKIP" if job["validation"]["exclusion"] else "HOLD"
     job["screened_at"] = checked_at
     if review:
-        job["user_review"] = {key: review[key] for key in ("flag", "note", "updated_at") if key in review}
+        job["user_review"] = {key: review[key] for key in ("flag", "note", "updated_at", "location_confirmed")
+                              if key in review}
     score_fit(job, context)
 
 
@@ -561,6 +568,22 @@ def scan_windows(started, database):
     return source_watermarks.recovery_windows(names, started, db=database)
 
 
+def match_alert_postings(leads, jobs):
+    """Mark employer postings a job alert also surfaced; returns the leads that match no retrieved posting."""
+    by_company = {}
+    for job in jobs:
+        by_company.setdefault(employer_registry.name_key(job.get("company") or ""), []).append(job)
+    unmatched = {}
+    for url, lead in leads.items():
+        company = employer_registry.name_key(lead.get("company") or "")
+        matches = [job for job in by_company.get(company, []) if job_alerts.same_posting(lead, job)] if company else []
+        for job in matches:
+            job["alert_matches"] = list(dict.fromkeys(job.get("alert_matches", []) + [lead.get("source") or "email"]))
+        if not matches:
+            unmatched[url] = lead
+    return unmatched
+
+
 def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, known_keys, alert_data=None,
                    cycle_data=None, reviews=None, discovery=None, employer_alerts=None):
     candidates = candidate_data.get("candidates", [])
@@ -606,6 +629,8 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
                     **link, "email_subject": message.get("subject", ""), "email_date": message.get("date", ""),
                     "message_id": message["id"], "disposition": "HOLD",
                 }
+    found_leads = len(alert_leads)
+    alert_leads = match_alert_postings(alert_leads, results)
     report = {
         "format_version": 1,
         "started_at": started,
@@ -644,6 +669,7 @@ def prepare_report(jobs, coverage, candidate_data, ledger, started, finished, kn
             "leads_after_source_filters_and_exact_deduplication": len(results),
             "new_since_previous_run": sum(job["new_since_previous_run"] for job in results),
             "sources_with_results_or_successful_response": successful,
+            "alert_leads_matched_to_postings": found_leads - len(alert_leads),
         },
         "jobs": results,
     }

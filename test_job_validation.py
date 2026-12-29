@@ -456,9 +456,18 @@ class ValidationTests(unittest.TestCase):
             remote_region_conflict=True,
         )
         snowflake_location = job_validation.location_check(snowflake)
-        self.assertEqual(snowflake_location["eligibility"], "conflicting_evidence")
+        self.assertEqual(snowflake_location["eligibility"], "verified_ineligible")
         self.assertIn("Location Requirement", snowflake_location["evidence"])
-        self.assertNotEqual(job_validation.screen(snowflake)["lane"], "shortlist")
+        self.assertEqual(job_validation.screen(snowflake)["lane"], "excluded")
+        for statement in ("LOCATION: Must be based in Nashville, Tennessee or Chicago, Illinois",
+                          "LOCATION: Must be based on the East Coast, USA."):
+            with self.subTest(statement=statement):
+                listing = employer_job(location="Remote (state eligibility requires verification)",
+                                       description=statement, plain_us_remote=True, remote_region_conflict=True)
+                self.assertEqual(job_validation.location_check(listing)["eligibility"], "verified_ineligible")
+        both = employer_job(location="Remote - US", plain_us_remote=True,
+                            description="Remote anywhere in the United States.\nLocation Requirement: Florida.")
+        self.assertEqual(job_validation.location_check(both)["eligibility"], "conflicting_evidence")
         texas_remote = employer_job(
             location="Remote (state eligibility requires verification)",
             description="Location Requirement: Must be in North Carolina, South Carolina, Georgia, Florida, Texas, or Tennessee.",
@@ -1071,6 +1080,7 @@ class GeographicRestrictionTests(unittest.TestCase):
             "Our payroll is registered only in Colorado, Washington and Oregon.",
             "Work location must be within Ireland.",
             "Home base must be in Oregon; we cannot support work from outside the state.",
+            "Applicants must reside in Ohio and should also review our privacy notice.",
             "Our contracts require instructional staff to reside in Wisconsin and hold a valid teaching license.",
         ):
             with self.subTest(statement):
@@ -1087,6 +1097,10 @@ class GeographicRestrictionTests(unittest.TestCase):
             "Roles in the San Francisco Bay Area and New York City are paid at Tier 1 rates.",
             "The salary range below applies only to candidates residing in Colorado.",
             "For California based hires: the base range is $190,000 to $225,000.",
+            "If you are based in California, we encourage you to read this important information for California residents.",
+            "For roles based in Canada, please note that we are not currently able to hire in Quebec.",
+            "Illinois residents \u2013 AI Notice and Right",
+            "Canadian employees (any location):",
         ):
             with self.subTest(statement):
                 self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
@@ -1233,6 +1247,8 @@ class ActualRequirementTests(unittest.TestCase):
             with self.subTest(statement):
                 self.assertEqual(self.location(statement)["eligibility"], "conflicting_evidence")
         for statement in ("You are welcome to drop into our Austin office whenever you like.",
+                          "Our offices are open for those who prefer to work in-person and we also support remote work "
+                          "where it aligns with our operational requirements.",
                           "Our clients must be on-site in Ohio during audits.",
                           "You won't need to be in our Denver office three days a week.",
                           "There is no requirement to relocate to Seattle."):
@@ -1240,6 +1256,20 @@ class ActualRequirementTests(unittest.TestCase):
                 self.assertEqual(self.location(statement)["eligibility"], "verified_eligible")
         both = "You don't need to relocate, but you must be in our Denver office three days a week."
         self.assertEqual(self.location(both)["eligibility"], "conflicting_evidence")
+
+    def test_only_required_foreign_languages_are_prerequisites(self):
+        def required(description, title="Solutions Architect"):
+            return [item["languages"] for item in job_validation.language_prerequisites(title, description)]
+
+        self.assertEqual(required("Professional fluency in both Brazilian Portuguese and English."), [["Portuguese"]])
+        self.assertEqual(required("", "Sales Engineer (Spanish speaking)"), [["Spanish"]])
+        self.assertEqual(required("Must be able to speak Mandarin Chinese."), [["Mandarin"]])
+        for text in ("Fluent in English or Spanish.", "Spanish fluency is a strong asset.",
+                     "Professional fluency in English is mandatory; Arabic is a bonus.",
+                     "Preferred Qualifications\n- Fluency in French",
+                     "We support customers who are fluent in Spanish.", "You will help Spanish-speaking customers."):
+            with self.subTest(text):
+                self.assertEqual(required(text), [])
 
     def test_only_base_pay_that_reaches_the_target_counts(self):
         def screened(statement):
@@ -1249,6 +1279,16 @@ class ActualRequirementTests(unittest.TestCase):
         self.assertEqual(screened("The base salary range is $165,000 to $200,000 USD per year.")["lane"], "shortlist")
         variable = screened("On-target earnings are $250,000 to $300,000 USD, split 50/50 base and commission.")
         self.assertNotEqual(variable["pay"]["status"], "meets")
+
+    def test_contract_rates_need_verification_and_blended_ranges_are_not_base(self):
+        for sentence, expected in (("This contract position pays $60/hour plus a $10,000 completion bonus.", "verify"),
+                                   ("The pay range of $175,000 to $195,000 includes target bonus.", "undisclosed"),
+                                   ("OTE $310,000 (base salary $150,000 plus variable commission).", "below")):
+            with self.subTest(sentence=sentence):
+                pay = job_validation.screen(employer_job(
+                    location="Remote - Texas",
+                    description=f"This is a fully remote role open to Texas residents.\n{sentence}"))["pay"]
+                self.assertEqual(job_validation.pay_assessment(pay, 170_000), expected)
 
 
 if __name__ == "__main__":
