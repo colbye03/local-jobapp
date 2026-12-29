@@ -11,6 +11,8 @@ selected in advance, and nothing here applies, emails or submits.
 """
 
 import collections
+import datetime
+from email.utils import parsedate_to_datetime
 import html
 import re
 
@@ -23,6 +25,9 @@ import lifecycle_sync
 
 LIMIT = 250
 SHOWN_FIRST = 10
+SAMPLES_SHOWN = 3
+SPACE = re.compile(r"\s+")
+FIT_BAND = 5
 NOTE = "Confirmed not applied from the history review queue."
 SET_ASIDE_NOTE = "Reviewed the saved messages; none is an application for this requisition."
 OPEN_CHECKS = {"history_unverified", "location_unverified"}
@@ -46,6 +51,39 @@ EVIDENCE = {
 
 def esc(value):
     return html.escape(str(value or ""), quote=True)
+
+
+class Receipt(tuple):
+    """(level, count) with the few saved messages behind it, so a row can show what it would be compared to."""
+
+    def __new__(cls, level, count, samples=()):
+        item = super().__new__(cls, (level, count))
+        item.samples = list(samples)
+        return item
+
+
+def _when(item):
+    raw = str(item.get("date") or "")
+    try:
+        stamp = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        try:
+            stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    return stamp
+
+
+def samples_of(items):
+    """Up to three saved messages, newest first, as (date, subject) with nothing else from the message."""
+    stamped = [(_when(item), item) for item in items]
+    floor = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    stamped.sort(key=lambda pair: pair[0] or floor, reverse=True)
+    return [{"date": pair[0].date().isoformat() if pair[0] else "",
+             "subject": SPACE.sub(" ", str(pair[1].get("subject") or "")).strip()[:120]}
+            for pair in stamped[:SAMPLES_SHOWN]]
 
 
 def receipts(jobs, candidates, entries):
@@ -72,13 +110,13 @@ def receipts(jobs, candidates, entries):
             applied_jobs.possible_requisition_match(item, {**job, "company": name})
             for name in applied_jobs.employer_names(job.get("company", ""), entries) if name)]
         if exact:
-            found[job["job_key"]] = ("named", len(exact))
+            found[job["job_key"]] = Receipt("named", len(exact), samples_of(exact))
         elif confirmed:
-            found[job["job_key"]] = ("title", len(confirmed))
+            found[job["job_key"]] = Receipt("title", len(confirmed), samples_of(confirmed))
         elif matched:
-            found[job["job_key"]] = ("possible", len(matched))
-        elif count := sum(receipt for _, receipt in related):
-            found[job["job_key"]] = ("employer", count)
+            found[job["job_key"]] = Receipt("possible", len(matched), samples_of(matched))
+        elif employer := [item for item, receipt in related if receipt]:
+            found[job["job_key"]] = Receipt("employer", len(employer), samples_of(employer))
     return found
 
 
@@ -99,7 +137,8 @@ def open_checks(job):
 
 
 def queue(jobs):
-    """Reviewable saved rows, ranked: provisional APPLY first, then rows one check away, then fit score."""
+    """Reviewable saved rows, ranked: provisional APPLY first, then the highest fit band, then rows needing fewer
+    checks within a band of five points, then fit score."""
     ranked = []
     for position, job in enumerate(jobs):
         fit = job.get("fit")
@@ -122,8 +161,8 @@ def queue(jobs):
         if not isinstance(url, str) or not isinstance(key, str) or not applied_jobs.is_key_for(url, key):
             continue
         total = fit.get("total")
-        ranked.append(((provisional != "APPLY", len(codes), -(total if isinstance(total, int) else -1), position),
-                       job))
+        score = total if isinstance(total, int) else -1
+        ranked.append(((provisional != "APPLY", -(score // FIT_BAND), len(codes), -score, position), job))
     ranked.sort(key=lambda item: item[0])
     return [job for _, job in ranked]
 
@@ -210,6 +249,11 @@ def row(rank, job, safe_url, hidden, receipt=None):
     matched = ' data-matched="true"' if mentioned else ""
     email = (f'<p class="history-receipt history-receipt-{level}">'
              f'{esc(EVIDENCE[level].format(company=job.get("company"), count=count))}</p>' if level else "")
+    samples = getattr(receipt, "samples", None) or []
+    if samples:
+        email += ('<ul class="history-samples" aria-label="Saved messages to compare with this posting">'
+                  + "".join(f'<li>{esc(item["date"] or "undated")} · {esc(item["subject"] or "(no subject)")}</li>'
+                            for item in samples) + '</ul>')
     status = ("History: you confirmed not applied" if not needs_history
               else "History: possible match" if mentioned else "History: unknown")
     location = job.get("validation", {}).get("location") or {}
@@ -235,6 +279,8 @@ def row(rank, job, safe_url, hidden, receipt=None):
         f'<li class="history-row" data-history-key="{esc(key)}" data-provisional="{esc(fit["provisional"])}"'
         f' data-receipt="{level}"{matched} data-employer="{esc(job.get("company"))}"'
         f' data-checks="{len(codes)}" data-location="{str(needs_location).lower()}"'
+        f' data-total="{total if isinstance(total, int) else ""}"'
+        f' data-priority="{(fit.get("thresholds") or {}).get("priority_fit", 85)}"'
         f' data-history="{str(needs_history).lower()}"'
         f' data-title="{esc(job.get("title"))} — {esc(job.get("company"))}"{" hidden" if hidden else ""}>'
         f'<div class="history-main"><span class="history-rank" aria-hidden="true">{rank}</span>'
@@ -275,6 +321,7 @@ def section(jobs, safe_url, saved_label="", receipts=None):
         '<div class="history-filters"><label>Employer <select id="history-employer">'
         f'<option value="">All employers</option>{options}</select></label>'
         '<label>Show <select id="history-show"><option value="">All rows</option>'
+        '<option value="priority">Priority fit only</option>'
         '<option value="one">One check left</option><option value="location">Needs a Texas check</option>'
         '<option value="email">Saved email mentions it</option><option value="noemail">No saved email mention</option>'
         '</select></label>'
@@ -343,6 +390,7 @@ STYLE = """
 .history-receipt{margin:8px 0 0;font-size:.86rem;overflow-wrap:anywhere}
 .history-receipt-named,.history-receipt-title,.history-receipt-possible{color:var(--warning);font-weight:600}
 .history-receipt-employer{color:var(--muted)}
+.history-samples{margin:4px 0 0;padding-left:20px;font-size:.84rem;color:var(--muted);overflow-wrap:anywhere}
 .history-bulk{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin-top:12px}
 .history-confirm-box{border:1px solid var(--warning);border-radius:12px;padding:12px;margin-top:10px;overflow-wrap:anywhere}
 .history-confirm-box[hidden]{display:none}
@@ -385,6 +433,7 @@ SCRIPT = """
   function matches(row){
     if(employer.value&&row.dataset.employer!==employer.value)return false;
     switch(show.value){
+      case 'priority': return row.dataset.total!==''&&Number(row.dataset.total)>=Number(row.dataset.priority);
       case 'one': return row.dataset.checks==='1';
       case 'location': return row.dataset.location==='true';
       case 'email': return !!row.dataset.matched;

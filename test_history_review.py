@@ -69,6 +69,18 @@ class Selection(unittest.TestCase):
         self.assertEqual(history_review.section([posting(1, application_status="confirmed")], https_only), "")
         self.assertEqual(history_review.section([], https_only), "")
 
+    def test_a_higher_fit_band_outranks_fewer_checks_and_fewer_checks_win_inside_a_band(self):
+        def two_checks(number, total):
+            row = posting(number, total)
+            row["validation"] = {**row["validation"], "location": {
+                "status": "unclear", "eligibility": "likely_eligible", "evidence": "Remote - United States"}}
+            row["fit"] = {**row["fit"], "blockers": [*HISTORY, {"code": "location_unverified", "text": "Unverified"}]}
+            return row
+
+        rows = [posting(1, 80), two_checks(2, 92), posting(3, 82), two_checks(4, 81), posting(5, 60, "MAYBE")]
+        ranked = [job["job_key"] for job in history_review.queue(rows)]
+        self.assertEqual(ranked, [rows[i]["job_key"] for i in (1, 2, 0, 3, 4)])
+
     def test_possible_history_is_reviewable_but_not_automatically_cleared(self):
         row = posting(13, application_status="possible")
         self.assertEqual(history_review.queue([row]), [row])
@@ -235,6 +247,31 @@ class Receipts(unittest.TestCase):
                          {jobs[0]["job_key"]: "named", jobs[1]["job_key"]: "title", jobs[2]["job_key"]: "possible"})
         self.assertEqual(history_review.receipts([posting(5, title="Cloud Engineer")], mail[:1], [])[
                              "greenhouse:example:5"], ("employer", 1))
+
+    def test_saved_confirmations_are_listed_newest_first_with_only_a_date_and_subject(self):
+        def email(subject, date):
+            return {"message_id": subject, "from": "Careers <hidden.sender@example.test>", "subject": subject,
+                    "snippet": "Example private body text", "date": date, "job_keys": []}
+
+        mail = [email("Thank you for applying to Data Engineer <b>", "Tue, 12 Aug 2026 10:00:00 +0000"),
+                email("Application received", "not a date"),
+                email("We received your application for Platform Lead", "2026-11-03T09:30:00+00:00"),
+                email("Thank you for applying", "Mon, 01 Jun 2026 08:00:00 +0000")]
+        job = posting(5, title="Cloud Engineer")
+        found = history_review.receipts([job], mail, [])
+        result = found[job["job_key"]]
+        self.assertEqual(tuple(result), ("employer", 4))
+        self.assertEqual([(item["date"], item["subject"]) for item in result.samples],
+                         [("2026-11-03", "We received your application for Platform Lead"),
+                          ("2026-08-12", "Thank you for applying to Data Engineer <b>"),
+                          ("2026-06-01", "Thank you for applying")])
+        html = history_review.section([job], https_only, receipts=found)
+        self.assertIn("2026-11-03 · We received your application for Platform Lead", html)
+        self.assertIn("Data Engineer &lt;b&gt;", html)
+        for hidden in ("<b>", "hidden.sender", "private body text"):
+            self.assertNotIn(hidden, html)
+        self.assertIn('<option value="priority">', html)
+        self.assertIn('data-total="80"', html)
 
 
 class Bulk(unittest.TestCase):
