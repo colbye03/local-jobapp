@@ -70,7 +70,9 @@ class EvaluationTests(unittest.TestCase):
         labels, _ = eval_labels.read_labels(self.folder / "labels.csv")
         result = eval_labels.score(sample, labels)
         self.assertEqual(result["apply_precision"], 0.75)
-        self.assertEqual(result["recall"], round(3 / 13, 3))  # one sampled SKIP stands for ten
+        self.assertEqual(result["recall_among_retrieved"], round(3 / 13, 3))  # one sampled SKIP stands for ten
+        self.assertIn("only on postings Northstar retrieved", result["scope"])
+        self.assertNotIn("recall", result)  # the unscoped name is gone so it cannot be mistaken for discovery recall
         self.assertEqual(result["hard_errors"], ["Example | Role 0"])
         self.assertIn("BELOW TARGET", output.getvalue())
 

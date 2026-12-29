@@ -3,6 +3,10 @@
     python eval_labels.py sample              # writes eval/labels.csv (blind) and eval/sample.json
     python eval_labels.py score --as-sampled  # first attempt: the verdicts saved when the sample was drawn
     python eval_labels.py score               # re-screens the sample with the current rules (post-correction)
+    python eval_labels.py recall              # discovery recall from your known-postings list (discovery_recall.py)
+
+"score" measures accuracy only on postings Northstar retrieved. Whether it finds the postings that exist is a separate
+question that only a list of postings you know about can answer, which is what "recall" does.
 
 Label the rows in the dashboard at /label (or in the CSV): APPLY, MAYBE or SKIP, with a reason for a SKIP:
 location, clearance, travel, pay, role, level or other. The sheet and page hide Northstar's verdict so the labels
@@ -110,8 +114,12 @@ def ratio(numerator, denominator):
     return round(numerator / denominator, 3) if denominator else None
 
 
+SCORE_SCOPE = ("Precision and recall are measured only on postings Northstar retrieved. They say nothing about "
+               "postings it never found; run `python eval_labels.py recall` with a known-postings list for that.")
+
+
 def score(sample, labels):
-    """Weighted precision and recall of the current verdicts against the labels."""
+    """Weighted precision and recall, among retrieved postings, of the current verdicts against the labels."""
     rows = [(entry["weight"], verdict(entry["job"]), labels[entry["job"]["job_key"]], entry["job"])
             for entry in sample if entry["job"]["job_key"] in labels]
     rows = [row for row in rows if row[1] is not None]  # applied roles are history, not screening
@@ -123,14 +131,15 @@ def score(sample, labels):
     for _, system, (label, _), _ in rows:
         matrix[system][label] += 1
     return {
+        "scope": SCORE_SCOPE,
         "labelled": len(rows),
         "apply_precision": ratio(sum(w for w, label in applied if label == "APPLY"), sum(w for w, _ in applied)),
         "apply_or_maybe_precision": ratio(sum(w for w, label in applied if label != "SKIP"),
                                           sum(w for w, _ in applied)),
-        "recall": ratio(sum(w for w, system in relevant if system in ("APPLY", "MAYBE")),
-                        sum(w for w, _ in relevant)),
-        "recall_including_review": ratio(sum(w for w, system in relevant if system != "SKIP"),
-                                         sum(w for w, _ in relevant)),
+        "recall_among_retrieved": ratio(sum(w for w, system in relevant if system in ("APPLY", "MAYBE")),
+                                        sum(w for w, _ in relevant)),
+        "recall_including_review_among_retrieved": ratio(sum(w for w, system in relevant if system != "SKIP"),
+                                                         sum(w for w, _ in relevant)),
         "hard_errors": [f"{job.get('company')} | {job.get('title')}" for job in hard],
         "confusion_system_by_label": matrix,
         "disagreements": [f"{system} but labelled {label}{' (' + reason + ')' if reason else ''}: "
@@ -164,16 +173,20 @@ def rescreen(jobs):
 
 def main(argv=None, screen=rescreen):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("sample", "score"))
+    parser.add_argument("action", choices=("sample", "score", "recall"))
     parser.add_argument("--report", default=str(ROOT / "latest-search.json"))
     parser.add_argument("--folder", default=str(FOLDER))
     parser.add_argument("--count", type=int, default=120)
     parser.add_argument("--min-precision", type=float, default=0.9)
-    parser.add_argument("--min-recall", type=float, default=0.75)
+    parser.add_argument("--min-recall", type=float, default=0.75, help="minimum recall among retrieved postings")
     parser.add_argument("--as-sampled", action="store_true",
                         help="score the verdicts saved when the sample was drawn (the first attempt)")
     args = parser.parse_args(argv)
     folder = Path(args.folder)
+    if args.action == "recall":
+        import discovery_recall
+
+        return discovery_recall.main(["score", "--report", args.report, "--folder", args.folder])
     try:
         if args.action == "sample":
             jobs = json.loads(Path(args.report).read_text(encoding="utf-8"))["jobs"]
@@ -197,8 +210,8 @@ def main(argv=None, screen=rescreen):
     if problems or not result["labelled"]:
         print("Label every row you can before relying on these numbers.", file=sys.stderr)
         return 2
-    passed = ((result["apply_precision"] or 0) >= args.min_precision and (result["recall"] or 0) >= args.min_recall
-              and not result["hard_errors"])
+    passed = ((result["apply_precision"] or 0) >= args.min_precision
+              and (result["recall_among_retrieved"] or 0) >= args.min_recall and not result["hard_errors"])
     print("PASS" if passed else "BELOW TARGET")
     return 0 if passed else 1
 

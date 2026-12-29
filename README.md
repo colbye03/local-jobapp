@@ -109,9 +109,17 @@ To stop `search-history.sqlite3` growing by megabytes per run, each search run s
 `python eval_labels.py sample` draws 120 saved postings, spread across APPLY, MAYBE, needs-review and SKIP, into the
 private `eval/labels.csv`. Northstar's verdict is hidden. Label each row APPLY, MAYBE or SKIP (for a SKIP, optionally
 `location`, `clearance`, `travel`, `pay`, `role`, `level` or `other`), then run `python eval_labels.py score`. It
-re-screens the same postings with the current rules and reports weighted APPLY precision, recall, hard-requirement
-errors and every disagreement. It exits 0 only at 90% precision, 75% recall and no hard errors. The labels and postings
-stay on your machine; CI tests only the harness.
+re-screens the same postings with the current rules and reports weighted APPLY precision, recall among retrieved
+postings, hard-requirement errors and every disagreement. It exits 0 only at 90% precision, 75% recall among retrieved
+postings and no hard errors. The labels and postings stay on your machine; CI tests only the harness.
+
+That score covers only postings Northstar already retrieved. Whether it finds the postings that exist is a separate
+measurement: `python discovery_recall.py template` writes a private `eval/known-postings.csv`; add postings you know are
+live and relevant (URL, or company with title or requisition id), then run `python eval_labels.py recall`. It reports
+how many were retrieved and recommended, with a 95% interval, and why each missed one was missed (employer not in the
+registry, board disabled or only partly read, no board API, or read but not matched). A similar-but-not-identical title
+is listed for you to confirm and never counted as found. A short list gives a wide interval, and postings you happened
+to find are a convenience sample, so the figure is an estimate for postings like those, not for the whole market.
 
 ## Optional Gmail integration
 
