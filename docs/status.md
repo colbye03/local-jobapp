@@ -55,6 +55,20 @@ release.
 * **Operations plans** ([`operations-plans.md`](operations-plans.md)) cover encrypted off-machine backups, startup
   without Windows sign-in, failure notifications and private Tailscale access. They are plans with measured starting
   points and acceptance tests; nothing has been installed or changed.
+* **Measured on production after release 0856019 (2026-12-29).** The release took a verified backup and proved its
+  restore (both databases row-for-row, 156 files byte-for-byte), restarted the dashboard and model service, and passed all
+  12 release checks and all three database integrity checks. Rescreening the saved report (1,531 postings from 159
+  employers) gave 147 provisional APPLY (192 before; the in-memory prediction was 147), 388 MAYBE, 78 other
+  needs-verification and 918 skipped. **No posting is yet an actionable recommendation**: every one is still blocked by
+  unconfirmed history (1,522 unknown, 9 possible); 67 provisional APPLY are blocked by history alone, and the review
+  queue holds 186 entries (99 APPLY, 87 MAYBE) and renders 60 rows in 0.12 seconds. By title, 119 of the 147 provisional
+  APPLY have a core target-function title, 15 are SRE, platform or AI-engineering roles (search lane 6, evaluated
+  selectively by design) and 13 name another function or specialty (for example consulting in a practice area the
+  résumés do not show, or FinOps and HPC work). That is a title-heuristic count, not an accuracy measurement; the blind
+  labels are what will measure precision. The next rule iteration should require positive target-function evidence for a
+  title that names no target or lane-6 function, validated on a new blind holdout rather than tuned on these titles.
+  Whether the Workday per-board cap and least-recently-read ordering raise coverage is still unmeasured: it needs
+  several natural scheduled runs.
 
 Still needs you: history confirmations; the 120 blind labels at `/label`; a known-postings list; the master approvals,
 the authoritative template and your consulting details; the retention option; and approval for each plan above.
