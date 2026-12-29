@@ -12,7 +12,7 @@ import candidate_profile
 import pay_statements
 
 # Bump when screening evidence semantics change so saved validations are recomputed, not reused.
-RULES_VERSION = "validation-2.2"
+RULES_VERSION = "validation-2.3"
 MIN_BASE = 170_000
 TARGET_BASE = 190_000
 PRIORITY_BASE = 200_000
@@ -1632,11 +1632,19 @@ def base_pay_check(job, location, profile=None):
         minimum, target = settings["minimum_base"], settings["target_base"]
         pay.update({key: value for key, value in (("low", low), ("high", high)) if value is not None})
         pay.update(evidence=evidence, basis=basis, region_status="candidate_region")
+        if basis in {"hourly", "monthly"}:
+            title = str(job.get("title") or "")
+            pay.update(pay_statements.annual_equivalent(basis, f"{title}\n{description}"))
         pay["target_status"] = ("meets" if low is not None and low >= target else
                                 "below" if high is not None and high < target else "overlaps")
         label = {"base": "base", "hourly": "hourly (annualized) pay",
                  "monthly": "monthly (annualized) pay"}.get(basis, "salary")
-        if high is not None and high < minimum:
+        if not annual_equivalent_established(pay):
+            figure = pay_band(pay).split(" annual ")[0].lower()
+            pay.update(status=("below" if high is not None and high < minimum else
+                               "meets" if low is not None and low >= minimum else "overlaps"),
+                       detail=f"The {basis} rate annualizes to {figure}. {pay['equivalence_note']}")
+        elif high is not None and high < minimum:
             pay.update(status="below", detail=f"Published annual {label} ceiling is below ${minimum:,}.")
         elif low is not None and low >= minimum:
             pay.update(status="meets", detail=f"Published annual {label} band starts at or above ${minimum:,}.")
@@ -1685,27 +1693,40 @@ def pay_band(pay):
         return ""
     amount = (f"Up to ${high:,}" if low is None else f"From ${low:,}" if high is None
               else f"${low:,}" if low == high else f"${low:,}–${high:,}")
-    suffix = {"published_salary": "salary (not labelled base)", "hourly": "from an hourly rate (2,080 hours)",
-              "monthly": "from a monthly rate"}.get(pay.get("basis"), "base")
+    suffix = {"published_salary": "salary (not labelled base)",
+              "hourly": ("from an hourly rate (2,080 hours)" if annual_equivalent_established(pay)
+                         else "from an hourly rate (2,080 hours; not an established annual base)"),
+              "monthly": ("from a monthly rate" if annual_equivalent_established(pay)
+                          else "from a monthly rate (not an established annual base)")}.get(pay.get("basis"), "base")
     return f"{amount} annual {suffix}"
+
+
+def annual_equivalent_established(pay):
+    """Whether the figure is a defensible annual base: a salary always is; an hourly or monthly rate only when the
+    posting establishes the employment arrangement and hours it is converted with. Reports saved before this field
+    existed do not establish it."""
+    if pay.get("basis") not in {"hourly", "monthly"}:
+        return True
+    return pay.get("annual_equivalent") == "established"
 
 
 def pay_assessment(pay, floor):
     """The one compensation policy shared by screening, recommendations and application preparation.
 
     "below": the published annual base cannot reach ``floor``; "meets": every published base amount does;
-    "verify": the range crosses ``floor``, or the figure is a contract rate, so the attainable base must be
-    confirmed; "undisclosed": no verified base salary (OTE, bonus, equity and total compensation never count).
+    "verify": the range crosses ``floor``, or the figure is a rate whose annual equivalent is not established
+    (independent contractor, unstated arrangement or hours), so the attainable base must be confirmed;
+    "undisclosed": no verified base salary (OTE, bonus, equity and total compensation never count).
     """
     low, high = pay.get("low"), pay.get("high")
     low = low if type(low) in (int, float) and math.isfinite(low) else None
     high = high if type(high) in (int, float) and math.isfinite(high) else None
     if pay.get("status") not in {"meets", "overlaps", "below"} or (low is None and high is None):
         return "undisclosed"
-    contract = pay.get("basis") == "hourly"
+    established = annual_equivalent_established(pay)
     if high is not None and high < floor:
-        return "verify" if contract else "below"
-    return "meets" if low is not None and low >= floor and not contract else "verify"
+        return "below" if established else "verify"
+    return "meets" if low is not None and low >= floor and established else "verify"
 
 
 def qualification_heading_kind(line):
@@ -1949,13 +1970,14 @@ def screen(job, review=None, profile=None):
         "Employer no longer lists this exact posting." if posting == "closed" else
         location["detail"] if location["status"] == "excluded" else
         pay["detail"] if pay["status"] == "below" and location["status"] == "verified"
-        and pay.get("basis") != "hourly" else ""
+        and annual_equivalent_established(pay) else ""
     )
     if posting != "listed":
         blockers.append("Employer posting availability is not confirmed.")
     if location["status"] != "verified":
         blockers.append(location["detail"])
-    pay_ok = pay["status"] == "meets" or (pay["status"] == "overlaps" and pay.get("target_status") != "below")
+    pay_ok = (pay["status"] == "meets" or (pay["status"] == "overlaps" and pay.get("target_status") != "below")) \
+        and annual_equivalent_established(pay)
     if not pay_ok:
         blockers.append(pay["detail"])
     arrangement = location.get("arrangement")

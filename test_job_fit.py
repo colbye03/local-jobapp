@@ -633,6 +633,19 @@ class CompensationTests(unittest.TestCase):
         self.assertIn("pay_below_minimum", codes(result["exclusions"]))
         self.assertLess(result["categories"]["compensation"]["score"], 30)
 
+    def test_an_hourly_rate_is_compared_with_the_minimum_only_when_annualization_is_established(self):
+        established = self.comp("Full-time W-2 employee, $60/hour.")
+        self.assertEqual(established["recommendation"], "SKIP")
+        self.assertIn("pay_below_minimum", codes(established["exclusions"]))
+        for statement in ("Independent contractor, $60/hour.", "W-2 employee, $60/hour.", "Part-time W-2 employee, $60/hour."):
+            with self.subTest(statement=statement):
+                result = self.comp(statement)
+                self.assertEqual(result["exclusions"], [])
+                self.assertNotEqual(result["recommendation"], "SKIP")
+                self.assertTrue(result["categories"]["compensation"]["neutral"])
+                self.assertIn("pay_annual_unestablished", codes(result["cautions"]))
+                self.assertNotEqual(result["recommendation"], "APPLY")
+
     def test_profile_minimum_is_respected(self):
         profile = profile_with(compensation={"minimum_base": 200_000, "target_base": 210_000, "priority_base": 220_000})
         result = self.comp("Annual base salary is $180,000 to $195,000 USD.", profile=profile)

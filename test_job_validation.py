@@ -1340,6 +1340,57 @@ class ActualRequirementTests(unittest.TestCase):
         variable = screened("On-target earnings are $250,000 to $300,000 USD, split 50/50 base and commission.")
         self.assertNotEqual(variable["pay"]["status"], "meets")
 
+    def test_hourly_floor_applies_only_when_the_annual_equivalent_is_established(self):
+        def assess(sentence):
+            pay = job_validation.screen(employer_job(
+                location="Remote - Texas",
+                description=f"This is a fully remote role open to Texas residents.\n{sentence}"))["pay"]
+            return job_validation.pay_assessment(pay, 170_000), pay
+
+        for sentence, expected, established in (
+                ("Full-time W-2 employee, $75/hour.", "below", True),
+                ("W-2 employee, 40 hours per week, $81.50 per hour.", "below", True),
+                ("Full-time W-2 employee, $90-$110/hr.", "meets", True),
+                ("W2 only, no C2C. Full-time, 40 hrs/week. $78/hr.", "below", True),
+                ("Full-time W-2 employee, $70/hr to $82/hr.", "verify", True),
+                ("$75/hour, 1099 independent contractor.", "verify", False),
+                ("Full-time W-2 or 1099, your choice. $75/hour.", "verify", False),
+                ("Corp-to-corp, $55 - $65/hr.", "verify", False),
+                ("W-2 employee, $75/hour.", "verify", False),
+                ("Full-time, 40 hours/week, $95/hour.", "verify", False),
+                ("Part-time W-2 employee, $75/hour.", "verify", False),
+                ("Full-time employee; hours fluctuate between 25 and 45 per week. $80/hr.", "verify", False),
+                ("Contract-to-hire with conversion to a full-time employee after six months; $85/hr.", "verify", False),
+                ("You will manage independent contractors. This full-time W-2 employee role pays $75/hr.",
+                 "below", True),
+                ("Weekend work is paid at a premium rate of $110 per hour.", "undisclosed", False)):
+            with self.subTest(sentence=sentence):
+                outcome, pay = assess(sentence)
+                self.assertEqual(outcome, expected)
+                if pay.get("basis") == "hourly":
+                    self.assertEqual(job_validation.annual_equivalent_established(pay), established)
+
+    def test_an_unestablished_hourly_rate_below_the_floor_is_reviewed_not_excluded(self):
+        qualifications = employer_job()["description"].split("\n", 1)[1]
+        unestablished = job_validation.screen(employer_job(
+            location="Remote - Texas",
+            description=f"This is a fully remote role open to Texas residents.\n$60/hour, independent contractor.\n"
+                        f"{qualifications}"))
+        self.assertEqual(unestablished["exclusion"], "")
+        self.assertIn("not established", unestablished["pay"]["detail"])
+        self.assertNotEqual(unestablished["lane"], "shortlist")
+        established = job_validation.screen(employer_job(
+            location="Remote - Texas",
+            description=f"This is a fully remote role open to Texas residents.\nFull-time W-2 employee, $60/hour.\n"
+                        f"{qualifications}"))
+        self.assertTrue(established["exclusion"])
+
+    def test_saved_hourly_pay_without_the_field_does_not_establish_an_annual_equivalent(self):
+        saved = {"basis": "hourly", "status": "below", "low": 135200, "high": 156000}
+        self.assertEqual(job_validation.pay_assessment(saved, 170_000), "verify")
+        self.assertEqual(job_validation.pay_assessment({**saved, "annual_equivalent": "established"}, 170_000), "below")
+        self.assertEqual(job_validation.pay_assessment({**saved, "basis": "base"}, 170_000), "below")
+
     def test_contract_rates_need_verification_and_blended_ranges_are_not_base(self):
         for sentence, expected in (("This contract position pays $60/hour plus a $10,000 completion bonus.", "verify"),
                                    ("The pay range of $175,000 to $195,000 includes target bonus.", "undisclosed"),

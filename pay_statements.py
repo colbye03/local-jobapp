@@ -28,7 +28,7 @@ _AMOUNT = re.compile(
 )
 _MULTIPLIERS = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "billion": 1e9}
 _RANGE_JOIN = re.compile(
-    r"^\s*(?:\*\s*)?(?:(?:per\s+(?:year|annum)|annually|/\s*(?:yr|year))\s*)?"
+    r"^\s*(?:\*\s*)?(?:(?:per\s+(?:year|annum|hour|hr|month)|annually|hourly|/\s*(?:yr|year|hr|hour|mo|month))\s*)?"
     r"(?P<sep>-{1,2}|–|—|−|~|to|through|up\s+to|and\s+(?:goes|can\s+go|extends|rises|ranges)\s+up\s+to|and)"
     r"\s*(?:USD\s*)?$", re.I)
 _FOREIGN = re.compile(r"\b(?:CAD|AUD|NZD|GBP|EUR|INR|SGD|CHF|HKD|JPY)\b|CA\$|C\$|A\$|AU\$|NZ\$|S\$|HK\$|£|€|₹|¥")
@@ -93,6 +93,17 @@ _BLENDED_BEFORE = re.compile(
     r"(?:^\W*|[,(]\s*(?:which\s+|that\s+)?)" + _INCLUSION + r"[^.;,)]{0,40}[,)]\s*(?:(?:the|this)\s+)?"
     r"(?:(?:salary|pay|compensation)\s+)?(?:range\s+)?(?:(?:is|of|from|ranges?\s+from)\s+|:\s*)?(?:USD\s*)?$", re.I)
 _CONTRACT_PAY = re.compile(r"\b(?:rate|contract(?:or)?|w-?2|c2c|1099|freelance)\b", re.I)
+# An hourly or monthly figure is pay, not an allowance or add-on, when its line also states the arrangement or hours
+# ("W-2 employee, full time") or a pay word follows it ("$11,000 per month salary").
+_ENGAGEMENT_CONTEXT = re.compile(
+    r"\bw-?2\b|\b1099\b|\bc2c\b|\bcorp[- ](?:to|2)[- ]corp\b|\bindependent\s+(?:contractor|consultant)s?\b|"
+    r"\bcontractor\b|\bemployee\b|\bemployment\b|\bfull[- ]?time\b|\bpart[- ]?time\b|\bpermanent\b|"
+    r"\bdirect[- ]hire\b|\bbenefits[- ]eligible\b|\b\d{2}[- ]?(?:hours?|hrs?)\b|\bretainer\b|"
+    r"\bcontract[- ]to[- ](?:hire|perm)", re.I)
+_PAY_WORD_AFTER = re.compile(r"^[^.;]{0,25}\b(?:salary|wage|wages|pay|retainer|rate|compensation)\b", re.I)
+_ADD_ON = re.compile(r"\b(?:premium|overtime|differential|weekend|holiday|on[- ]call|mileage|per[- ]diem|shift)\b", re.I)
+_ANNUAL_BEFORE = re.compile(r"\b(?:annual(?:ized)?|yearly)\s+(?:base\s+)?(?:salary|pay|compensation|wage|base)\b"
+                            r"[^$\d]{0,12}$", re.I)
 _OTHER_CITIES = re.compile(
     r"\b(?:San Francisco|SF Bay|Bay Area|Silicon Valley|New York City|NYC|Manhattan|Seattle|Boston|Chicago|"
     r"Los Angeles|San Diego|San Jose|Denver|Atlanta|Miami|Portland|Washington,?\s+D\.?C\.?|Toronto|London)\b", re.I)
@@ -104,7 +115,11 @@ def _value(match, scale_hint=1.0):
     multiplier = (match["mult"] or "").strip().lower()
     if multiplier:
         return round(number * _MULTIPLIERS[multiplier])
-    return round(number * scale_hint) if number < 1000 else round(number)
+    if number < 1000:
+        # Keep the cents of an hourly rate: $81.50 an hour is not $82.
+        scaled = round(number * scale_hint, 2)
+        return int(scaled) if scaled == int(scaled) else scaled
+    return round(number)
 
 
 def _has_currency(match):
@@ -194,6 +209,8 @@ def _unit(clause, start, end, high):
     before = _UNIT_BEFORE.search(clause[max(0, start - 60):start])
     if before:
         return _UNITS.get(" ".join(before["word"].lower().split()), "unknown")
+    if _ANNUAL_BEFORE.search(clause[max(0, start - 40):start]):
+        return "annual"
     if _TERM_CONTRACT.search(clause):
         return "unknown"
     return "annual" if high >= 30_000 else "unknown"
@@ -269,7 +286,12 @@ def find_statements(description, states, home_state, home_cities=""):
                 scope, region = _scope(clause, heading, states, home_state, home_cities)
                 unit = _unit(clause, start, end, ceiling)
                 kind = _kind(clause, start, end, heading, previous, line)
-                if kind == "other" and unit == "hourly" and _CONTRACT_PAY.search(clause):
+                other_word = _KEYWORDS[2][1].search(clause)
+                if kind == "other" and unit == "hourly" and _CONTRACT_PAY.search(clause) and not _ADD_ON.search(clause):
+                    kind = "salary"
+                elif (kind == "other" and unit in {"hourly", "monthly"} and not other_word
+                      and not _ADD_ON.search(clause)
+                      and (_ENGAGEMENT_CONTEXT.search(line) or _PAY_WORD_AFTER.match(clause[end:]))):
                     kind = "salary"
                 if kind == "salary" and (_BLENDED_AFTER.match(clause, end)
                                          or _BLENDED_BEFORE.search(clause, max(0, start - 200), start)):
@@ -308,7 +330,7 @@ def choose(statements, description, minimum, target):
     converted = ""
     for unit, factor in _PER_YEAR.items():
         if not annual and (rates := [item for item in statements if usable(item, unit)]):
-            annual = [item._replace(low=item.low and item.low * factor, high=item.high and item.high * factor,
+            annual = [item._replace(low=item.low and round(item.low * factor), high=item.high and round(item.high * factor),
                                     unit="annual") for item in rates]
             converted = unit
     others = sorted({item.region for item in annual if item.scope == "other"})
@@ -341,3 +363,106 @@ def choose(statements, description, minimum, target):
     chosen = next(item for item in applicable if (item.low, item.high) in ranges)
     basis = converted or ("base" if base else "published_salary")
     return low, high, chosen.evidence, basis, ""
+
+
+# What a rate converts to depends on who employs the worker and for how many hours. A rate is turned into an
+# annual figure only when the posting says so; otherwise the floor is not applied to it.
+_W2 = re.compile(r"\bw-?2\b", re.I)
+_W2_CONTRACTOR = re.compile(r"\bw-?2\s+(?:\w+\s+)?contractors?\b", re.I)
+_NOT_W2 = re.compile(
+    r"\b(?:no|non|not|without)[\s-]+w-?2\b|\bw-?2\s+(?:is\s+|are\s+)?not\s+(?:available|offered|provided|accepted)\b|"
+    r"\b(?:1099|c2c|corp[- ](?:to|2)[- ]corp)\s+only\b|\bindependent contractors?\s+only\b", re.I)
+_INDEPENDENT = r"(?:1099|c2c|corp[- ](?:to|2)[- ]corp|independent contractors?|independent consultants?|freelanc\w+|1099-misc)"
+_NEGATED_INDEPENDENT = re.compile(
+    rf"\b(?:no|not|without|nor|neither|cannot|can'?t|unable to|doesn'?t|does not|don'?t|do not|won'?t|will not)\b"
+    rf"[^.;\n]{{0,40}}?\b{_INDEPENDENT}|\b{_INDEPENDENT}\s+(?:is\s+|are\s+)?(?:not|isn'?t|aren'?t)\s+"
+    r"(?:accepted|allowed|available|permitted|considered|an option|supported|eligible)", re.I)
+_INDEPENDENT_WORKER = re.compile(
+    rf"\b{_INDEPENDENT}\b|(?<!federal )(?<!government )(?<!defense )(?<!prime )(?<!equal opportunity )"
+    r"(?<!and )(?<!or )\bcontractors?\b(?!\s+(?:and|or)\s+(?:employees?|subcontractors?))", re.I)
+_EMPLOYEE = re.compile(
+    r"\bdirect[- ]hire\b|\bpermanent\s+(?:position|role|employment|employee|opportunity|hire|placement|basis)\b|"
+    r"\b(?:full|part)[- ]time\s+(?:regular\s+)?employee\b|\bregular\s+(?:full[- ]time\s+)?employee\b|"
+    r"\bbenefits[- ]eligible\b|\bemployee\s+(?:position|role|status|type)\b|(?:^|[.;:]\s*)employee\s*[,.:]|"
+    r"\b(?:as|an?)\s+(?:\w+[- ]){0,2}employee\b|\bW-?2\s+employee\b|\bemployee\s+(?:status|type)\s*[:\-]\s*"
+    r"(?:regular|full)", re.I | re.M)
+_FULL_TIME = re.compile(r"\bfull[- ]?time\b|\bFTE\b|\b(?:8|eight)[- ](?:hour|hr)s?\s+(?:day|shift)\b|\b40[- ]?(?:hours?|hrs?)\b",
+                        re.I)
+_PART_TIME = re.compile(
+    r"\bpart[- ]?time\b|\bas[- ]needed\b|\bper[- ]diem\b|\bseasonal\b|\bintermittent\b|\bPRN\b|"
+    r"\bvariable\s+(?:\w+\s+)?(?:hours|schedule)\b|\bflexible\s+hours\b|\bvarying\s+hours\b|"
+    r"\bhours\s+(?:\w+\s+)?(?:vary|varies|fluctuat\w+|change|differ)\b|\bfluctuating\s+hours\b|"
+    r"\bbetween\s+\d{1,2}\s+and\s+\d{1,2}\s*(?:hours?|hrs?)?\s*(?:per|a|/|each)\s*week\b|"
+    r"\bup\s+to\s+\d{1,2}\s*(?:hours?|hrs?)\b", re.I)
+_MANAGES_CONTRACTORS = re.compile(
+    r"\b(?:manag\w+|supervis\w+|oversee\w*|lead\w*|direct\w*|coordinat\w+|mentor\w*|work(?:ing)?\s+(?:with|alongside))\s+"
+    r"(?:an?\s+|the\s+|our\s+)?(?:(?:team|group|pool|network|bench)\s+of\s+)?(?:\w+\s+){0,2}"
+    r"(?:independent\s+)?(?:contractors?|consultants?|freelancers?)\b", re.I)
+_CONTRACT_TO_HIRE = re.compile(r"\b(?:contract|temp(?:orary)?)[- ]to[- ](?:hire|perm\w*)\b|\bconversion\b|\bconvert\w*\s+to\b",
+                               re.I)
+_WEEKLY_HOURS = re.compile(r"\b(\d{1,2})(?:\s*(?:-|\u2013|to)\s*(\d{1,2}))?\s*(?:hours?|hrs?)\s*(?:per|a|/|each)\s*week\b",
+                           re.I)
+
+
+def _engagement(text):
+    scrubbed = _MANAGES_CONTRACTORS.sub(" ", _W2_CONTRACTOR.sub("W2", text))
+    not_w2 = bool(_NOT_W2.search(scrubbed))
+    negated = bool(_NEGATED_INDEPENDENT.search(scrubbed))
+    remainder = _NEGATED_INDEPENDENT.sub(" ", scrubbed)
+    independent = bool(_INDEPENDENT_WORKER.search(remainder))
+    w2 = bool(_W2.search(_NOT_W2.sub(" ", scrubbed))) or negated
+    if not_w2:
+        return "contractor"
+    if w2 and independent:
+        return "ambiguous"
+    if w2:
+        return "w2"
+    if independent:
+        return "contractor"
+    if _CONTRACT_TO_HIRE.search(scrubbed):
+        return "contract_to_hire"
+    return "employee" if _EMPLOYEE.search(scrubbed) else "unspecified"
+
+
+def _hours(text):
+    weekly = [(int(low), int(high or low)) for low, high in _WEEKLY_HOURS.findall(text)]
+    part = bool(_PART_TIME.search(text)) or any(top < 40 for _, top in weekly)
+    full = bool(_FULL_TIME.search(text)) or any(bottom >= 40 for bottom, _ in weekly)
+    if part:
+        return "variable" if full else "part_time"
+    return "full_time" if full else "unspecified"
+
+
+def annual_equivalent(basis, text):
+    """The fields that say whether an hourly or monthly rate converts to a defensible annual base.
+
+    An hourly rate is established only for a W-2 (or other direct) employee at full-time hours with no independent
+    arrangement offered; a monthly rate unless the posting makes it a retainer, a contractor rate or part-time.
+    """
+    engagement, hours = _engagement(text), _hours(text)
+    if basis == "hourly":
+        established = engagement in {"w2", "employee"} and hours == "full_time"
+    else:
+        established = engagement not in {"contractor", "ambiguous", "contract_to_hire"} \
+            and hours not in {"part_time", "variable"}
+    missing = []
+    if engagement in {"unspecified", "ambiguous", "contractor", "contract_to_hire"}:
+        missing.append({"unspecified": "whether this is W-2 employment or an independent contractor arrangement is "
+                                       "not stated",
+                        "ambiguous": "the posting offers both W-2 and independent contractor arrangements",
+                        "contractor": "the arrangement is an independent contractor engagement",
+                        "contract_to_hire": "the role starts as a contract and only later converts to "
+                                            "employment"}[engagement])
+    if basis == "hourly" and hours != "full_time":
+        missing.append({"unspecified": "full-time hours are not stated", "part_time": "the hours are part-time",
+                        "variable": "the hours are variable"}[hours])
+    elif basis == "monthly" and hours in {"part_time", "variable"}:
+        missing.append("the hours are not full-time")
+    unit = "2,080 hours a year" if basis == "hourly" else "12 months"
+    note = (f"Annualized from a {basis} rate over {unit}"
+            + (f" ({'W-2' if engagement == 'w2' else 'employee'}, full-time)." if established and basis == "hourly"
+               else "." if established
+               else f"; the annual equivalent is not established: {'; '.join(missing)}. Confirm before comparing it "
+                    "with your minimum."))
+    return {"engagement": engagement, "hours": hours,
+            "annual_equivalent": "established" if established else "not_established", "equivalence_note": note}

@@ -22,7 +22,7 @@ import job_identity
 import job_search_agent
 import job_validation
 
-ENGINE_VERSION = "fit-2.0"
+ENGINE_VERSION = "fit-2.1"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -1038,6 +1038,20 @@ def _score_compensation(ctx):
         return cat
     low = high if low is None else low
     high = low if high is None else high
+    if not job_validation.annual_equivalent_established(pay):
+        figure = f"{_money(low)}" if low == high else f"{_money(low)}-{_money(high)}"
+        cat.neutralize(f"The posted {pay.get('basis')} rate would annualize to {figure}, but that is not an "
+                       "established annual base, so compensation is scored neutral and your minimum is not applied. "
+                       + (pay.get("equivalence_note") or ""), True)
+        ceiling = settings["undisclosed_recommendation"]
+        text = ("The annual equivalent of the posted rate is not established (employment arrangement or "
+                "full-time hours are unclear); confirm the arrangement and base before applying.")
+        if ceiling == "NEEDS VERIFICATION":
+            ctx.block("pay_annual_unestablished", text)
+        else:
+            ctx.caution("pay_annual_unestablished", text, caps=ceiling == "MAYBE")
+        cat.cite(pay.get("evidence", ""), "job posting", "job")
+        return cat
     anchor = {"low": low, "mid": (low + high) / 2, "high": high}[settings["band_anchor"]]
     minimum, target, top = settings["minimum_base"], settings["target_base"], settings["priority_base"]
     if pay["status"] == "below" or anchor < minimum and high < target:
@@ -1064,8 +1078,9 @@ def _score_compensation(ctx):
         ctx.caution("pay_basis", "The employer publishes a salary range without calling it base pay; confirm it is "
                                  "base salary.", caps=False)
     elif pay.get("basis") in {"hourly", "monthly"}:
-        ctx.caution("pay_converted", f"Pay is annualized from a {pay['basis']} rate; confirm the contract type, "
-                                     "benefits and annual base.", caps=pay["basis"] == "hourly")
+        ctx.caution("pay_converted", f"Pay is annualized from a {pay['basis']} rate. "
+                                     f"{pay.get('equivalence_note') or 'Confirm the arrangement and annual base.'}",
+                    caps=False)
     if high < target:
         ceiling = settings["below_target_recommendation"]
         text = f"The published band does not reach your {_money(target)} base target."
@@ -1385,9 +1400,10 @@ def _apply_gates(ctx, status, style, short):
     if pay.get("status") in {"meets", "overlaps", "below"} and ceiling is not None:
         minimum = profile["compensation"]["minimum_base"]
         if pay["status"] == "below" or ceiling < minimum:
-            if pay.get("basis") == "hourly":
-                ctx.caution("pay_hourly_below", f"The hourly rate annualizes to at most {_money(ceiling)}, below your "
-                                                f"{_money(minimum)} minimum; confirm contract terms before applying.")
+            if not job_validation.annual_equivalent_established(pay):
+                ctx.caution("pay_hourly_below", f"The {pay.get('basis')} rate annualizes to at most {_money(ceiling)}, "
+                                                f"below your {_money(minimum)} minimum, but the annual equivalent is "
+                                                "not established; confirm the arrangement and hours before applying.")
             elif verified:
                 ctx.exclude("pay_below_minimum", f"Verified base pay tops out at {_money(ceiling)}, below your "
                                                  f"{_money(minimum)} minimum.")

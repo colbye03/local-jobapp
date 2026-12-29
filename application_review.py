@@ -243,9 +243,13 @@ def compensation_item(snapshot):
     outcome = job_validation.pay_assessment(pay, floor)
     if outcome not in ("verify", "undisclosed"):
         return None
-    basis = (f"The published pay crosses your ${floor:,} minimum or is a contract rate; confirm the offerable "
-             "annual base meets it." if outcome == "verify" else
-             f"No verified annual base salary is published; confirm the role can meet your ${floor:,} minimum.")
+    if outcome == "undisclosed":
+        basis = f"No verified annual base salary is published; confirm the role can meet your ${floor:,} minimum."
+    elif not job_validation.annual_equivalent_established(pay):
+        basis = (f"{pay.get('equivalence_note') or 'The posted rate is not an established annual base.'} "
+                 f"Confirm the offerable annual base meets your ${floor:,} minimum.")
+    else:
+        basis = (f"The published pay crosses your ${floor:,} minimum; confirm the offerable annual base meets it.")
     return item("compensation", "review", "job:pay", "Compensation",
                 job_validation.pay_band(pay) or "No verified base salary", basis=basis)
 
