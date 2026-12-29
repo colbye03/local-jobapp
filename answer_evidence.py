@@ -8,10 +8,15 @@ unresolved and the user verifies a fact that names what was asked.
 
 import re
 
+import credential_status
+
+# Credentials are statements about now: an expired, former or pending one must not answer a present-tense question.
+TEMPORAL_KINDS = frozenset({"clearance", "certification", "license", "authorization"})
+
 # The first pattern that matches a question names the kind of evidence it asks for.
 QUESTION_KINDS = tuple((kind, re.compile(pattern, re.I)) for kind, pattern in (
-    ("authorization", r"authori[sz](?:ed|ation) to work|work authori[sz]ation|right to work|sponsorship|\bvisa\b|"
-                      r"citizen\w*|eligible to work"),
+    ("authorization", r"authori[sz](?:ed|ation) to work|work authori[sz]ation|employment authori[sz]ation|"
+                      r"work permit|\bead\b|green card|right to work|sponsorship|\bvisa\b|citizen\w*|eligible to work"),
     ("clearance", r"\bclearances?\b|security[- ]cleared|security vetting|\bts\s*/\s*sci\b|top[- ]secret|"
                   r"\bsecret\b|public[- ]trust|polygraph"),
     ("certification", r"certif\w*|\bcerts?\b|credential\w*|\b(?:az|dp|ai|sc|pl|ms)-\d{3}\b|"
@@ -38,7 +43,9 @@ QUESTION_KINDS = tuple((kind, re.compile(pattern, re.I)) for kind, pattern in (
 EXCLUSIVE_FACTS = tuple((kind, re.compile(pattern)) for kind, pattern in (
     ("authorization", r"authori[sz]|visa|sponsor|citizen|right_to_work"),
     ("clearance", r"clearance|vetting|polygraph"),
-    ("certification", r"certif|(?:^|_)certs?(?:_|$)|credential"),
+    ("certification", r"certif|(?:^|_)certs?(?:_|$)|credential|"
+                      r"(?:^|_)(?:pmp|cissp|cism|cisa|ccna|ccnp|ccsp|crisc|togaf|itil|cka|ckad|cks|"
+                      r"(?:az|dp|ai|sc|pl|ms)_?\d{3})(?:_|$)"),
     ("license", r"licen[cs]"),
     ("degree", r"degree|diploma|education|bachelor|(?:^|_)masters?(?:_|$)|(?:^|_)mba(?:_|$)|(?:^|_)phd(?:_|$)|"
                r"doctorat|university|college|(?:^|_)gpa(?:_|$)"),
@@ -173,7 +180,7 @@ working would year years yes you your mba phd science secret top ts sci associat
 practitioner fundamentals relocate relocation remote hybrid onsite shift travel notice salary compensation
 authorization sponsorship visa citizen citizenship hands platform platforms technology technologies data plus min
 max overall yrs yr production future now usd annual base desired expected expectation expectations date start
-earliest soonest hour month week""".split())
+earliest soonest hour month week good standing""".split())
 PROPER = re.compile(r"(?<![.?!:]\s)(?<!^)(?<![\w-])[A-Z][A-Za-z0-9]{1,}(?:[+#]+)?(?![\w-])")
 OBJECT = re.compile(r"\b(?:with|using|in)\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z0-9+#.\-]{2,})")
 
@@ -265,9 +272,6 @@ def _level_met(kind, label, value, text):
         asked, held = _levels(DEGREE_LEVELS, label), _levels(DEGREE_LEVELS, text)
     elif kind == "clearance":
         asked, held = _levels(CLEARANCE_LEVELS, label), _levels(CLEARANCE_LEVELS, text)
-        if re.search(r"\b(?:active|current\w*)\b", label, re.I) and re.search(
-                r"\b(?:inactive|expired|lapsed|former|previous\w*)\b", value):
-            return False
     elif kind == "certification":
         asked, held = _levels(ASKED_CERT_LEVELS, label), _levels(HELD_CERT_LEVELS, text)
     else:
@@ -297,8 +301,32 @@ def _authorization_conflict(label, fact_text):
     return not re.search(r"authori[sz]|citizen|right to work|green card|permanent resident|eligib", fact_text, re.I)
 
 
-def relevant(question, key, value, *, mapped=False):
+def relevant(question, key, value, *, mapped=False, evidence=""):
     """Whether the fact ``key: value`` (value normalized) may support an answer to ``question``."""
+    whole, parts = evaluate(question, key, value, mapped=mapped, evidence=evidence)
+    return whole or bool(parts)
+
+
+def accepted_answers(question, key, value, *, mapped=False, evidence="", raw=None):
+    """The answers (as written, not normalized) this fact supports: its value and, for a credential list, the
+    individual credentials that qualify; anything else the candidate gives is not backed by the fact."""
+    whole, parts = evaluate(question, key, value, mapped=mapped, evidence=evidence, raw=raw)
+    return ([value] if whole else []) + list(parts)
+
+
+def evaluate(question, key, value, *, mapped=False, evidence="", raw=None):
+    """(whole, parts) for the fact ``key: value`` (value normalized) and ``question``.
+
+    ``whole``: the value itself may answer the question. ``parts``: individual credentials of a credential fact that
+    may be given alone. ``evidence`` is the fact's verification evidence; it is read only for credential validity (an
+    expiry noted there counts) and never widens which subjects a fact covers. ``raw`` is the value as written, which
+    keeps the line breaks that separate one listed credential from the next.
+    """
+    verdict = _verdict(question, key, value, mapped, evidence, raw if raw is not None else value)
+    return verdict if isinstance(verdict, tuple) else (bool(verdict), [])
+
+
+def _verdict(question, key, value, mapped, evidence, raw):
     label = str(question.get("label", ""))
     kinds = fact_kinds(key)
     kind = question_kind(label)
@@ -346,4 +374,18 @@ def relevant(question, key, value, *, mapped=False):
     wanted = _thresholds(label)
     if wanted and AFFIRMATIVE_VALUE.match(value) and max(map(int, re.findall(r"\d+", fact_text)), default=0) < min(wanted):
         return False
+    if (kind in TEMPORAL_KINDS and not NEGATIVE_VALUE.match(value)
+            and not (kind == "authorization" and re.search(r"sponsor", label, re.I))):
+        supported, whole, answers = credential_status.assess(
+            label, key, raw, evidence, named, any_of, covers, technologies,
+            lambda text: _level_met(kind, label, value, text))
+        parts = [form for unit in answers for form in credential_status.answer_forms(unit)]
+        parts += [str(option) for option in question.get("options") or [] if _option_names_credential(option, answers)]
+        return (supported and whole, parts) if supported else (False, [])
     return _level_met(kind, label, value, fact_text)
+
+
+def _option_names_credential(option, units):
+    """A select option that is just the vendor or product of a credential the fact vouches for ("Azure")."""
+    wanted = technologies(str(option))
+    return bool(wanted) and any(wanted <= technologies(unit) for unit in units)

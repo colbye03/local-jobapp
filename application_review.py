@@ -206,8 +206,12 @@ def unresolved_qualification(question, answer, facts):
     supported = {}
     for key, entry in facts.items():
         fact = normalize(entry.get("value")) if isinstance(entry, dict) else ""
-        if fact and answer_evidence.relevant(question, key, fact, mapped=key == field):
-            supported.setdefault(fact, set()).add(key)
+        if not fact:
+            continue
+        for answer_text in answer_evidence.accepted_answers(
+                question, key, fact, mapped=key == field, evidence=str(entry.get("evidence") or ""),
+                raw=str(entry.get("value") or "")):
+            supported.setdefault(normalize(answer_text), set()).add(key)
     for value in values:
         value = normalize(value)
         if not value or UNKNOWN.search(value) or value not in supported:
