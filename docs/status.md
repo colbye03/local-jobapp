@@ -69,6 +69,13 @@ release.
   title that names no target or lane-6 function, validated on a new blind holdout rather than tuned on these titles.
   Whether the Workday per-board cap and least-recently-read ordering raise coverage is still unmeasured: it needs
   several natural scheduled runs.
+* **A display defect in the new coverage view was found by checking it against production, and fixed (94aff92).** The
+  per-family view called a board "chronic" whenever its stored consecutive-failure counter was high. That counter resets
+  only on a full success, so Workday boards that now return partial data still carried counts from the 12-28 failures and
+  41 of 51 boards showed as chronic. A board is now chronic only when its latest outcome is failed or skipped, which gives
+  25 (22 skipped and 4 failed boards were measured; 25 of those 26 have reached the threshold). This changes only the
+  Operations panel; screening results are identical (125 shortlisted, 1,194 needing verification, 212 screened out).
+  It was released the same day with a verified backup and restore proof, 51 release checks and all integrity checks.
 
 Still needs you: history confirmations; the 120 blind labels at `/label`; a known-postings list; the master approvals,
 the authoritative template and your consulting details; the retention option; and approval for each plan above.
