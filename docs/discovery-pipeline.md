@@ -96,7 +96,8 @@ Coverage entries carry `retrieved`, `evaluated`, `capped`, `rejected`, `filtered
 Scheduled screening runs isolate source retrieval in subprocesses: a source gets at most 90 seconds (Microsoft
 careers, which is rate limited, at most 300), the shared employer-board group at most 540 seconds, the employer-sites
 group at most 720, and all retrieval
-together at most 1,050 seconds. Each source keeps a floor of that total for itself (45 seconds, or 240 for an
+together at most 1,050 seconds. The two employer groups, which yield nearly all postings, run first; the single
+sources after them rotate. Each source keeps a floor of that total for itself (45 seconds, or 240 for an
 employer-board group), so a slow source cannot use the time reserved for the sources after it. Configured Workday,
 SmartRecruiters and iCIMS employer sites run concurrently, eight at a time, as one "Employer sites" group. Employer
 validation and additional employer discovery each get at most 120 seconds. A completed board is checkpointed

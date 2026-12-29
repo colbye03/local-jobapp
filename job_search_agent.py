@@ -620,6 +620,17 @@ def source_time(adapter):
     return min(cap, discovery_execution.SOURCE_FLOOR), cap
 
 
+def retrieval_order(sources, rotation):
+    """Rotated so that no source is always last, except that the employer groups, which yield nearly all postings,
+    draw on the retrieval budget first: the shortest first, so the slowest group gets all that is left."""
+    order = list(range(len(sources)))
+    if order:
+        offset = rotation % len(order)
+        order = order[offset:] + order[:offset]
+    return sorted(order, key=lambda i: source_time(sources[i])[1]
+                  if isinstance(sources[i], ats_adapters.RegistryGroup) else float("inf"))
+
+
 def failed_source(adapter, exc):
     source_type = getattr(adapter, "source_type", source_adapters.DIRECT_EMPLOYER)
     return [], {name: {"status": "failed", "matches": 0, "retrieved": 0, "filtered_title": 0,
@@ -774,10 +785,7 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
     jobs = []
     coverage = {}
     source_results = {}
-    source_order = list(range(len(sources)))
-    if bounded and source_order:
-        offset = rotation % len(source_order)
-        source_order = source_order[offset:] + source_order[:offset]
+    source_order = retrieval_order(sources, rotation) if bounded else list(range(len(sources)))
     for position, source_index in enumerate(source_order):
         adapter = sources[source_index]
         index = source_index + 1

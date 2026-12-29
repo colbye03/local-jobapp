@@ -20,6 +20,15 @@ import source_watermarks
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_employer_groups_draw_on_the_budget_first_and_single_sources_keep_rotating(self):
+        boards = ats_adapters.RegistryGroup([])
+        sites = ats_adapters.RegistryGroup([])
+        sites.timeout = discovery_execution.SITES_TIMEOUT
+        sources = [sites, Board("A"), Board("B"), boards, Board("C")]
+        for rotation, singles in ((0, [1, 2, 4]), (2, [2, 4, 1]), (4, [4, 1, 2])):
+            with self.subTest(rotation=rotation):
+                self.assertEqual(job_search_agent.retrieval_order(sources, rotation), [3, 0, *singles])
+
     def test_board_parts_retain_numeric_registry_order(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "northstar.sqlite3"
