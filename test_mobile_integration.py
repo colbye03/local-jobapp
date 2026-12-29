@@ -141,6 +141,9 @@ class Actions(ResultCase):
         _, page = self.open("iphone-se")
         page.locator(".job-row > summary").first.click()
         page.wait_for_selector(".job-row[open] .m-detail-bar")
+        page.wait_for_selector(".job-row[open] > .job-evidence > .fit-panel")  # evidence loads when opened
+        page.wait_for_selector(".job-row[open] .description", state="attached")
+        self.assertEqual(page.locator(".job-row[open] .lazy-slot").count(), 0)
         order = page.evaluate("""[...document.querySelectorAll('.job-row[open] > .job-evidence > *')]
             .filter(node => getComputedStyle(node).display !== 'none')
             .sort((a, b) => (Number(getComputedStyle(a).order) - Number(getComputedStyle(b).order)))

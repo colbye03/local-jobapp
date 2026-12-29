@@ -733,23 +733,23 @@ SCRIPT = r"""
   }
 
   // The score breakdown is large, so it is fetched the first time it is opened. The server escapes every value.
-  for (const panel of document.querySelectorAll('.fit-more[data-job]')) {
-    let loaded = false;
-    panel.addEventListener('toggle', async () => {
-      if (!panel.open || loaded) return;
-      loaded = true;
-      const holder = panel.querySelector('.fit-more-body');
-      try {
-        const response = await fetch('/fit-detail?job_key=' + encodeURIComponent(panel.dataset.job));
-        if (!response.ok) throw new Error('The score breakdown could not be loaded.');
-        const parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
-        holder.replaceChildren(...parsed.body.childNodes);
-      } catch (error) {
-        loaded = false;
-        holder.replaceChildren(el('p', {class: 'error', text: error.message}));
-      }
-    });
-  }
+  // Delegated, because posting evidence (with its breakdown toggle) is itself loaded on demand.
+  document.addEventListener('toggle', async event => {
+    const panel = event.target;
+    if (!(panel instanceof HTMLDetailsElement) || !panel.matches('.fit-more[data-job]') || !panel.open
+        || panel.dataset.loaded) return;
+    panel.dataset.loaded = '1';
+    const holder = panel.querySelector('.fit-more-body');
+    try {
+      const response = await fetch('/fit-detail?job_key=' + encodeURIComponent(panel.dataset.job));
+      if (!response.ok) throw new Error('The score breakdown could not be loaded.');
+      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
+      holder.replaceChildren(...parsed.body.childNodes);
+    } catch (error) {
+      delete panel.dataset.loaded;
+      holder.replaceChildren(el('p', {class: 'error', text: error.message}));
+    }
+  }, true);
 
   // Candidate profile editor, generated from the field metadata the server publishes.
   const groupTitles = {roles: 'Roles and résumé tracks', companies: 'Companies', compensation: 'Compensation',

@@ -249,8 +249,60 @@ td.changed{{background:#12351f}}small,.muted{{color:#9aa4af}}a{{color:#79c0ff}}}
 <p><a href="/">Back to Northstar</a></p></body></html>"""
 
 
+# Loads a posting's large evidence the first time it is opened. The fragment is escaped by the server.
+EVIDENCE_SCRIPT = """document.addEventListener('toggle',async event=>{
+  const row=event.target;
+  if(!(row instanceof HTMLDetailsElement)||!row.matches('.job-row')||!row.open)return;
+  const holder=row.querySelector(':scope > .job-evidence[data-evidence]');
+  if(!holder||holder.dataset.loaded)return;
+  holder.dataset.loaded='1';
+  try{
+    const response=await fetch('/job-evidence?job_key='+encodeURIComponent(holder.dataset.evidence));
+    if(!response.ok)throw new Error(response.status===404?'Reload the page to see this posting’s details.'
+      :'This posting’s details could not be loaded.');
+    const parsed=new DOMParser().parseFromString(await response.text(),'text/html');
+    for(const slot of holder.querySelectorAll('.lazy-slot')){
+      const part=parsed.querySelector('body > [data-slot="'+slot.dataset.slot+'"]');
+      slot.replaceWith(...(part?part.childNodes:[]));
+    }
+  }catch(error){
+    delete holder.dataset.loaded;
+    const slot=holder.querySelector('.lazy-slot');
+    if(slot){slot.textContent=error.message;slot.classList.add('error');}
+  }
+},true);"""
+
+
+def job_evidence_parts(job, comparison):
+    """The large, read-only parts of a posting card: screening, résumé comparison, description and drafts."""
+    selected = job.get("model_selected_quotes")
+    draft = (f'<details><summary>Model-selected source quotes</summary>'
+             f'<p>Quotes are matched to source text, not independently verified claims or a fit score.</p>'
+             f'<strong>Job description</strong><ul>'
+             + "".join(f"<li>{escape(q)}</li>" for q in selected["job_quotes"])
+             + f'</ul><strong>Résumé excerpts</strong><ul>'
+             + "".join(f"<li>{escape(q)}</li>" for q in selected["resume_quotes"])
+             + '</ul></details>' if selected else "")
+    model_error = (f'<p>Local-model draft unavailable: {escape(job["model_draft_error"])}</p>'
+                   if job.get("model_draft_error") else "")
+    description = escape(job.get("description", ""))
+    return {
+        "summary": f'{northstar_panels.render_fit(job)}{render_screening(job)}',
+        "compare": comparison,
+        "description": f'<div class="description">{description or "Not available from this source."}</div>',
+        "drafts": f'{draft}{model_error}',
+    }
+
+
+def evidence_slot(name):
+    waiting = '<p class="muted">Loading…</p>' if name in {"summary", "description"} else ""
+    return f'<div class="lazy-slot" data-slot="{name}">{waiting}</div>'
+
+
 def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watchlist=None, resume_state=None,
-           extras=None):
+           extras=None, deferred=None):
+    """The dashboard page. With a ``deferred`` dict, each card's large evidence is stored there by job key and the
+    browser fetches it when the posting is opened, so a thousand postings stay usable on a phone."""
     cycle = cycle or {}
     watchlist = watchlist or {}
     resume_state = resume_state or {}
@@ -395,17 +447,10 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
         url = safe_url(job["url"])
         link = (f'<a href="{esc(url)}" target="_blank" rel="noopener noreferrer">Open posting</a>'
                 if url else "<span>Posting link unavailable</span>")
-        description = esc(job.get("description", ""))
-        selected = job.get("model_selected_quotes")
-        draft = (f'<details><summary>Model-selected source quotes</summary>'
-                 f'<p>Quotes are matched to source text, not independently verified claims or a fit score.</p>'
-                 f'<strong>Job description</strong><ul>'
-                 + "".join(f"<li>{esc(q)}</li>" for q in selected["job_quotes"])
-                 + f'</ul><strong>Résumé excerpts</strong><ul>'
-                 + "".join(f"<li>{esc(q)}</li>" for q in selected["resume_quotes"])
-                 + '</ul></details>' if selected else "")
-        model_error = (f'<p>Local-model draft unavailable: {esc(job["model_draft_error"])}</p>'
-                       if job.get("model_draft_error") else "")
+        parts = job_evidence_parts(job, resume_comparisons[key])
+        if deferred is not None:
+            deferred[key] = "".join(f'<div data-slot="{name}">{html}</div>' for name, html in parts.items())
+            parts = {name: evidence_slot(name) for name in parts}
         cards[lane].append(
             f'<details class="job-row" data-result-key="{esc(result_key)}" data-visibility="{esc(visibility)}" '
             f'data-applied="{"true" if job.get("result_applied", job.get("application_status") == "confirmed") else "false"}" '
@@ -416,7 +461,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'<span><strong>{esc(job["title"])}</strong><small>{esc(job["company"])} · {esc(job["location"])}</small></span>'
             f'<span class="row-pay"><strong>{esc(pay_label)}{" base" if "low" in pay else ""}</strong><small>{esc(label)}'
             f'{" · New" if job.get("new_since_previous_run") else ""}</small>{northstar_panels.fit_badge(job)}</span></summary>'
-            '<div class="job-evidence">'
+            '<div class="job-evidence"' + (f' data-evidence="{esc(key)}"' if deferred is not None else "") + '>'
             f'<p class="result-state">{esc(visibility.capitalize())}'
             f'{(" · Dismissal reason: " + esc(job.get("dismissal_reason"))) if job.get("dismissal_reason") else ""}</p>'
             f'<p class="result-reconsidered muted">{esc(job.get("result_reconsidered"))}</p>'
@@ -427,7 +472,7 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'<button type="button" class="button result-action" data-action="archive">Archive result</button>'
             f'<button type="button" class="button result-action" data-action="restore">Restore / reconsider</button></div>'
             f'<p class="muted">{esc(job["location"])} · {esc(job["source"])} · {esc(key)}</p>'
-            f'{northstar_panels.render_fit(job)}{render_screening(job)}'
+            f'{parts["summary"]}'
             f'<div class="toolbar">{link}'
             f'<button type="button" class="button use-chat" data-job="{esc(key)}">Review in chat</button>'
             f'<button type="button" class="button watch-job" data-key="{esc(key)}" '
@@ -439,10 +484,10 @@ def render(report, cycle=None, csrf_token="", history=(), script_nonce="", watch
             f'{northstar_panels.lifecycle_shell(key)}'
             f'<details><summary>Compare résumé evidence for this posting</summary>'
             f'<p class="muted">Literal text matches only; not a fit score or proof of experience.</p>'
-            f'{resume_comparisons[key]}</details>'
+            f'{parts["compare"]}</details>'
             f'<details><summary>Full available description</summary>'
-            f'<div class="description">{description or "Not available from this source."}</div></details>'
-            f'{draft}{model_error}</div></details>'
+            f'{parts["description"]}</details>'
+            f'{parts["drafts"]}</div></details>'
         )
     alert_cards = []
     for lead in report.get("job_alerts", []):
@@ -645,6 +690,7 @@ async function postJSON(route,payload){{
 }}
 {northstar_ui.RESULT_SCRIPT}
 {history_review.SCRIPT}
+{EVIDENCE_SCRIPT}
 document.querySelectorAll('.watch-job').forEach(button=>button.addEventListener('click',async()=>{{
   button.disabled=true;
   try{{
@@ -1024,6 +1070,7 @@ def handler_for(sessions, latest=job_product.LATEST, access=None):
     csrf_token = secrets.token_urlsafe(32)
     used_email_reviews = {}
     email_review_lock = Lock()
+    rendered = {}  # evidence fragments of the most recently served page, for /job-evidence
     # Loopback only unless the owner configured trusted private hosts (see private_access.py).
     policy = access if access is not None else private_access.load(ROOT)
 
@@ -1356,6 +1403,14 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                     print(f"Application record unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
                     self.respond_json(503, {"error": "The application record could not be read."})
                 return
+            if path == "/job-evidence":
+                key = parse_qs(urlsplit(self.path).query).get("job_key", [""])[0]
+                fragment = rendered.get("evidence", {}).get(key)
+                if fragment is None:
+                    self.respond(404, "Reload the page to see this posting.")
+                else:
+                    self.respond(200, fragment, nonce=nonce)
+                return
             if path == "/fit-detail":
                 key = parse_qs(urlsplit(self.path).query).get("job_key", [""])[0]
                 try:
@@ -1420,9 +1475,11 @@ document.getElementById('approve')?.addEventListener('click',async (event)=>{{
                 displayed = job_results.result_report(report, NORTHSTAR_DB, confirmed_application_keys())
                 extras = panel_extras(report)
                 extras["history_receipts"] = history_review.page_receipts(displayed["jobs"])
-                self.respond(200, render(displayed, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
-                                         resume_engine.dashboard_state(), extras),
-                             nonce=nonce)
+                evidence = {}
+                page = render(displayed, self.load_cycle(), csrf_token, chat_agent.read_history(), nonce, watchlist,
+                              resume_engine.dashboard_state(), extras, deferred=evidence)
+                rendered["evidence"] = evidence
+                self.respond(200, page, nonce=nonce)
             except FileNotFoundError:
                 self.respond(503, "No completed search is available yet.")
             except (OSError, sqlite3.Error, ValueError, KeyError) as exc:

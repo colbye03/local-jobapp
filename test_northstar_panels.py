@@ -356,17 +356,24 @@ class DashboardRouteTests(unittest.TestCase):
     def test_page_renders_every_new_panel_and_the_fit_score(self):
         with dashboard(self.report) as (client, _):
             page = client.page
-        for text in ('id="pipeline"', 'id="analytics"', 'id="profile"', 'class="lifecycle"', 'class="fit-panel"',
+            status, evidence = client.get(f"/job-evidence?job_key={self.key}", raw=True)
+            self.assertEqual(client.get("/job-evidence?job_key=nope", raw=True)[0], 404)
+        for text in ('id="pipeline"', 'id="analytics"', 'id="profile"', 'class="lifecycle"', f'data-evidence="{self.key}"',
                      "Application pipeline", "Missed scheduled runs", "Local model service", "fit-chip",
                      "Candidate profile", "Career analytics", "19.7 tok/s"):
             self.assertIn(text, page)
+        self.assertEqual(status, 200)
+        self.assertIn('class="fit-panel"', evidence)
+        self.assertIn('class="description"', evidence)
+        self.assertNotIn('class="fit-panel"', page)
+        self.assertNotIn('class="description"', page)
         self.assertEqual(page.count("<script"), 1)
 
     def test_score_breakdown_loads_on_demand_instead_of_bloating_the_page(self):
         self.report["jobs"][0]["fit"] = PanelTests().fit()
         with dashboard(self.report) as (client, _):
-            self.assertIn('class="fit-more" data-job="', client.page)
             self.assertNotIn("Verified from your résumé evidence", client.page)
+            self.assertIn('class="fit-more" data-job="', client.get(f"/job-evidence?job_key={self.key}", raw=True)[1])
             status, body = client.get(f"/fit-detail?job_key={self.key}", raw=True)
             self.assertEqual(status, 200)
             for text in ("Verified from your résumé evidence", "Assumptions (not verified)", "No Spark evidence"):
