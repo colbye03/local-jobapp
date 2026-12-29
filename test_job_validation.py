@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -1117,6 +1118,17 @@ class GeographicRestrictionTests(unittest.TestCase):
             role = employer_job(location=f"Remote - {state}", description=employer_job()["description"]
                                 + f"\nThis role is not available to residents of {state}.")
             self.assertEqual(job_validation.location_check(role, profile)["eligibility"], "conflicting_evidence")
+
+    def test_a_long_state_list_is_screened_without_exponential_backtracking(self):
+        # The former separator pattern needed seconds for 22 states and effectively never finished for 50.
+        states = "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI".split()
+        start = time.perf_counter()
+        self.location("We can hire in the following states: " + ", ".join(states) + ".")
+        self.assertLess(time.perf_counter() - start, 3)
+        for text in ("Eligible states: TX, OK, or AR", "Eligible states: TX/OK & AR", "Eligible states: TX; OK and AR"):
+            with self.subTest(text):
+                self.assertEqual(set(job_validation._state_restrictions(text)[0]["states"]),
+                                 {"Texas", "Oklahoma", "Arkansas"})
 
     def test_an_allowed_list_that_names_the_home_state_keeps_the_headline_eligibility(self):
         for statement in ("Applicants must live in either Texas or California.",

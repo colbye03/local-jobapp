@@ -1530,6 +1530,8 @@ def refresh_duplicates(jobs, profile, corpus, semantic=None):
         if not company or len(group) < 2:
             continue
         for job in group:
+            if job.get("screening_timeout"):
+                continue
             others = [other for other in group if other is not job]
             if find_duplicates(job, others, semantic):
                 job["fit"] = evaluate(job, profile, corpus, job.get("application_status"), others, semantic=semantic)

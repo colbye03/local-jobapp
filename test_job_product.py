@@ -1,10 +1,12 @@
 import json
 import os
+import signal
 import sys
 from contextlib import closing, nullcontext
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +17,7 @@ import discovery_recovery
 import job_alerts
 import job_fit
 import job_product
+import job_validation
 import source_watermarks
 import test_job_fit
 
@@ -397,6 +400,31 @@ class FitIntegrationTests(unittest.TestCase):
         self.assertEqual(report["counts"]["fit"]["total"], 2)
         self.assertEqual(report["jobs"][0]["job_key"], key)
         json.dumps(report)
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "the screening time limit needs a POSIX timer")
+    def test_a_posting_that_stalls_screening_is_flagged_without_stopping_the_run(self):
+        slow, fine = self.posting(1), self.posting(2)
+        screen = job_validation.screen
+
+        def stalling(job, *args, **kwargs):
+            if job["url"] == slow["url"] and job["description"]:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:  # stands in for a runaway regex
+                    pass
+            return screen(job, *args, **kwargs)
+
+        reviews = {f"greenhouse:databricks:{n}": {"application": "user_not_applied"} for n in (1, 2)}
+        with patch.object(job_product, "SCREEN_LIMIT_SECONDS", 0.5), \
+                patch.object(job_validation, "screen", stalling):
+            report = self.report([slow, fine], reviews=reviews)
+        by_key = {item["job_key"]: item for item in report["jobs"]}
+        flagged = by_key["greenhouse:databricks:1"]
+        self.assertTrue(flagged["screening_timeout"])
+        self.assertEqual((flagged["recommendation"], flagged["description"]),
+                         ("NEEDS VERIFICATION", slow["description"]))
+        self.assertIn("took too long", flagged["fit"]["blockers"][0]["text"])
+        self.assertNotIn("screening_timeout", by_key["greenhouse:databricks:2"])
+        self.assertEqual(by_key["greenhouse:databricks:2"]["recommendation"], "APPLY")
 
     def test_confirmed_application_is_skipped_and_never_apply(self):
         report = self.report([self.posting(1)], ledger={"confirmed": [{"job_key": "greenhouse:databricks:1"}]})

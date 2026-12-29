@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import sys
 import tempfile
+import threading
 from urllib.parse import quote, urlsplit
 import zipfile
 from xml.etree import ElementTree
@@ -384,8 +386,57 @@ def history_aliases():
     return entries, problems
 
 
+SCREEN_LIMIT_SECONDS = 20
+
+
+class ScreeningTimeout(BaseException):
+    """BaseException so the scorer's catch-all cannot swallow the time limit."""
+
+
+@contextmanager
+def screening_limit(seconds):
+    """Interrupt one posting that stalls screening (POSIX main thread only; regex matching honours signals)."""
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(*_):
+        raise ScreeningTimeout
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def apply_screening(job, candidate_data, ledger, review, checked_at, context=None, aliases=None):
     context = context or fit_context()
+    job.pop("screening_timeout", None)
+    try:
+        with screening_limit(SCREEN_LIMIT_SECONDS):
+            _screen_posting(job, candidate_data, ledger, review, checked_at, context, aliases)
+        return
+    except ScreeningTimeout:
+        print(f"Screening exceeded {SCREEN_LIMIT_SECONDS} s; flagged for manual review: {job.get('url')}",
+              file=sys.stderr)
+    # One posting must not stop the run: screen its headline only and never recommend it automatically.
+    description = job.get("description", "")
+    job["description"] = ""
+    try:
+        _screen_posting(job, candidate_data, ledger, review, checked_at, context, aliases)
+    finally:
+        job["description"] = description
+    job["screening_timeout"] = True
+    job["validation"]["posting_digest"] = job_validation.posting_digest(job)
+    fit = job_fit.unavailable("Screening this posting took too long; open it and review it manually.",
+                              job["application_status"], context[0])
+    job["fit"], job["recommendation"] = fit, fit["recommendation"]
+
+
+def _screen_posting(job, candidate_data, ledger, review, checked_at, context, aliases):
     application = job_search_agent.application_status(
         job, candidate_data.get("candidates", []), applied_jobs.recorded_keys(ledger),
         ledger.get("role_evidence", []),

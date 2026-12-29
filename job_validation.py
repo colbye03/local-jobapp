@@ -34,7 +34,9 @@ STATE_BY_KEY = {key.casefold(): name for name, abbreviation in STATES for key in
 _STATE_FULL = "|".join(re.escape(name) for name, _ in sorted(STATES, key=lambda pair: -len(pair[0])))
 _STATE_ABBR = "|".join(abbreviation for _, abbreviation in STATES)
 _STATE_TOKEN = re.compile(rf"(?i:\b(?:{_STATE_FULL})\b)|(?-i:\b(?:{_STATE_ABBR})\b)")
-_STATE_LIST = rf"(?:{_STATE_TOKEN.pattern})(?:\s*(?:,\s*(?:(?:and|or)\s+)?|/|;|and|or|&)\s*(?:{_STATE_TOKEN.pattern}))*"
+# Each separator can split its whitespace only one way; ambiguity here backtracks exponentially on long state lists.
+_STATE_SEPARATOR = r"(?:\s*,(?:\s*(?:and|or)\b)?|\s*[/;&]|\s*\b(?:and|or)\b)\s*"
+_STATE_LIST = rf"(?:{_STATE_TOKEN.pattern})(?:{_STATE_SEPARATOR}(?:{_STATE_TOKEN.pattern}))*"
 _STATE_RESTRICTIONS = (
     re.compile(rf"\blocation requirements?\s*[:\-]\s*(?:must be (?:located )?in\s+)?"
                rf"(?P<states>{_STATE_LIST})", re.I),
@@ -636,7 +638,7 @@ _LEFT_CUES = tuple((direction, re.compile(pattern + _FILL, re.I), intrinsic) for
                 r"(?:\s+as\s+(?:an?\s+)?employer)?(?:\s+to\s+(?:hire|employ|operate|do\s+business|onboard))?"
                 r"(?:\s+(?:in|within))?", True),
     ("exclude", r"\b(?:no\s+|(?:do|does|did)\s+not\s+have\s+(?:an?\s+)?|(?:have|has)\s+not\s+(?:yet\s+)?(?:established|set\s+up|"
-                r"registered)\s+(?:an?\s+)?|lacks?\s+(?:an?\s+)?)(?:\s*(?:legal|registered|local|employing|business|operating)\s+)*"
+                r"registered)\s+(?:an?\s+)?|lacks?\s+(?:an?\s+)?)(?:(?:legal|registered|local|employing|business|operating)\s+)*"
                 r"(?:entity|entities|payroll(?:\s+setup)?|(?:employer\s+)?registration|employer\s+of\s+record)\s+(?:in|within)", True),
     ("exclude", r"\b(?:excluding|excludes?|excluded|exclusive\s+of|except(?:\s+for)?|other\s+than|outside(?:\s+of)?|"
                 r"apart\s+from|aside\s+from|with\s+the\s+exception\s+of|not\s+including|barring|save\s+for)", False),
