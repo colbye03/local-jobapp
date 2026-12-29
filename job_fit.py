@@ -902,6 +902,16 @@ _OTHER_FUNCTION = re.compile(
 _TARGET_FUNCTION = re.compile(
     r"\b(?:architect|engineer|consultant|scientist|developer|specialist|strategist|advisor|evangelist|"
     r"technologist)\b", re.I)
+# Recruiting and pricing work, whatever head noun it borrows.
+_NEVER_TARGET = re.compile(
+    r"\b(?:recruiter|(?:talent\s+)?acquisition\s+(?:consultant|partner|specialist|coordinator|manager|lead)|"
+    r"(?:recruiting|recruitment)\s+(?:consultant|partner|specialist|coordinator|manager|lead)|"
+    r"pricing\s+(?:\w+\s+)?(?:strategist|analyst|manager)|(?:revenue|sales)\s+operations\s+(?:manager|analyst|lead))\b",
+    re.I)
+# Neighbouring specialties outside the six target families: kept visible, never a straight APPLY.
+_ADJACENT = re.compile(
+    r"\b(?:data\s+scien(?:tist|ce)|(?:applied|research)\s+(?:scientist|researcher)|model(?:l)?er|analyst|"
+    r"(?<!technical )(?<!technology )strategist|business\s+consultant|support\s+engineer)\b", re.I)
 _GENERIC_SEGMENT = re.compile(
     r"\W*(?:(?:senior|sr\.?|staff|principal|lead|group|associate|junior|jr\.?|global|director|manager|head)\W*)+", re.I)
 _MANAGES = re.compile(r"\b(?:direct reports?|people management|manage (?:a |the )?team of|line management|"
@@ -916,16 +926,31 @@ def title_level(title):
     return next((level for level, pattern in _LEVELS if pattern.search(title)), "unspecified")
 
 
-def other_function(title):
-    """The out-of-scope job function a title names, or None."""
+def _title_head(title):
+    """The part of a title that names the job, such as 'Senior Manager, Data Science' but not the team after it."""
     segments = [part for part in re.split(r"[,(|:]|\s+[-–—]\s+", str(title or "")) if part.strip()]
     if not segments:
-        return None
+        return ""
     head = segments[0]
     if len(segments) > 1 and _GENERIC_SEGMENT.fullmatch(head):
         head = f"{head} {segments[1]}"
+    return head
+
+
+def other_function(title):
+    """The out-of-scope job function a title names, or None."""
+    head = _title_head(title)
+    never = _NEVER_TARGET.search(head)
+    if never:
+        return never.group()
     found = _OTHER_FUNCTION.search(head)
     return found.group() if found and not _TARGET_FUNCTION.search(head) else None
+
+
+def adjacent_specialty(title):
+    """The neighbouring specialty a title names when it matches none of the target families, or None."""
+    found = _ADJACENT.search(_title_head(title))
+    return found.group() if found and not job_search_agent.ROLE.search(str(title or "")) else None
 
 
 def _score_seniority(ctx):
@@ -1356,6 +1381,10 @@ def _apply_gates(ctx, status, style, short):
     function = other_function(ctx.title)
     if function:
         ctx.exclude("role_out_of_scope", f"The title is a {function.lower()} role, outside your target job families.")
+    specialty = None if function else adjacent_specialty(ctx.title)
+    if specialty:
+        ctx.caution("adjacent_specialty", f"A {specialty.lower()} role is next to, not in, your six target job "
+                                          "families; review it before applying.")
     if title_level(ctx.title) == "junior" and "junior" not in profile["seniority"]["preferred_levels"]:
         ctx.exclude("level_below_scope", "The title is an entry or junior level role.")
     if v.get("lane") == "excluded" and not ctx.exclusions and status != "confirmed":

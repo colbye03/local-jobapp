@@ -831,6 +831,8 @@ class DecisionTests(unittest.TestCase):
 class RoleScopeTests(unittest.TestCase):
     def test_other_functions_and_junior_titles_are_excluded(self):
         for title, code in (("Senior Technical Program Manager", "role_out_of_scope"),
+                            ("Talent Acquisition Specialist", "role_out_of_scope"),
+                            ("Lead Pricing Strategy Analyst", "role_out_of_scope"),
                             ("Associate Data Engineer", "level_below_scope")):
             with self.subTest(title):
                 self.assertIn(code, codes(evaluate(make_job(title=title))["exclusions"]))
@@ -839,6 +841,19 @@ class RoleScopeTests(unittest.TestCase):
             with self.subTest(title):
                 found = codes(evaluate(make_job(title=title))["exclusions"])
                 self.assertFalse({"role_out_of_scope", "level_below_scope"} & set(found))
+
+    def test_neighbouring_specialties_stay_visible_but_never_a_straight_apply(self):
+        for title in ("Lead Data Scientist, Forecasting", "Principal Research Scientist",
+                      "Senior Business Consultant - Risk"):
+            with self.subTest(title):
+                result = evaluate(make_job(title=title))
+                self.assertIn("adjacent_specialty", codes(result["cautions"]))
+                self.assertNotIn("APPLY", (result["recommendation"], result["provisional"]))
+                self.assertNotIn("role_out_of_scope", codes(result["exclusions"]))
+        for title in ("Cloud Solutions Architect, Data Science", "Principal Technology Strategist",
+                      "Senior Analytics Engineer"):
+            with self.subTest(title):
+                self.assertNotIn("adjacent_specialty", codes(evaluate(make_job(title=title))["cautions"]))
 
 
 class DuplicateTests(unittest.TestCase):
