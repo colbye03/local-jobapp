@@ -21,9 +21,10 @@ import candidate_profile
 import job_identity
 import job_search_agent
 import job_validation
+import mandatory_experience
 import role_function
 
-ENGINE_VERSION = "fit-2.2"
+ENGINE_VERSION = "fit-2.3"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -458,6 +459,7 @@ class _CorpusIndex:
                 self.sources.append(str(item.get("source", "")))
         self.ranker = semantic.index(self.passages) if self.passages else None
         self.records_clearance = any(_records_clearance(text) for text in self.passages)
+        self.mandatory_experience = mandatory_experience.CandidateEvidence(self.passages)
         self.leadership = next((i for i, text in enumerate(self.passages)
                                 if _LEADERSHIP.search(text) and len(text) >= 40), None)
         self.skills = defaultdict(list)
@@ -568,8 +570,8 @@ def _heading_kind(line):
     return heading
 
 
-def extract_lines(description):
-    """Requirement-like lines as [{text, kind}] with kind required/preferred/responsibility/general."""
+def extract_lines(description, *, capped=True):
+    """Requirement-like lines; the evidence gate may inspect beyond scoring/display caps."""
     section, lines, seen, counts = "general", [], set(), Counter()
     for raw in str(description or "").splitlines():
         line = _BULLET.sub("", raw).strip()
@@ -601,8 +603,8 @@ def extract_lines(description):
                 # Do not let a reclassified variable-leveling line displace an existing preferred item.
                 bucket = ("variable_preferred" if section == "preferred" and kind == "preferred"
                           and job_validation.VARIABLE_EXPERIENCE_REQUIREMENT.search(part) else kind)
-                if (len(part) >= (12 if len(parts) > 1 else 20) and part not in seen
-                        and counts[bucket] < LINE_CAPS[kind]):
+                if (len(part) >= (12 if not capped or len(parts) > 1 else 20) and part not in seen
+                        and (not capped or counts[bucket] < LINE_CAPS[kind])):
                     seen.add(part)
                     counts[bucket] += 1
                     lines.append({"text": part, "kind": kind})
@@ -1368,7 +1370,8 @@ def classify(total, thresholds, *, status="user_not_applied", exclusions=(), blo
         return "NEEDS VERIFICATION", None
     if total < thresholds.get("min_fit", MIN_RECOMMEND_FIT):
         return "SKIP", None
-    provisional = ("MAYBE" if capped or technical < thresholds["apply_min_technical"]
+    provisional = ("MAYBE" if capped or mandatory_experience.BLOCKER in codes
+                   or technical < thresholds["apply_min_technical"]
                    or role < thresholds["apply_min_role"] else "APPLY")
     return ("NEEDS VERIFICATION", provisional) if codes else (provisional, None)
 
@@ -1485,6 +1488,13 @@ def _apply_gates(ctx, status, style, short):
             and not ctx.index.records_clearance):
         ctx.caution("clearance_unrecorded", "This requires a clearance you must already hold, and your résumés do not "
                                             "show one.")
+    # A strong role/semantic score or an adjacent skill cannot establish an explicit
+    # mandatory product-specific requirement. Inspect uncapped qualification text.
+    for requirement in mandatory_experience.unresolved(
+            extract_lines(ctx.description, capped=False), ctx.index.mandatory_experience):
+        ctx.block(mandatory_experience.BLOCKER,
+                  f"Mandatory specialized experience needs direct résumé evidence: '{_clip(requirement['text'], 200)}'. "
+                  "Verify the named skill and any minimum duration; transferable or declared skills alone do not establish it.")
     for item in v["requirements"].get("language_prerequisites") or []:
         recorded = [name for name in item["languages"] if ctx.index.records_language(name)]
         if recorded and (item["any_of"] or len(recorded) == len(item["languages"])):
