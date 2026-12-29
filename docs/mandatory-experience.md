@@ -19,6 +19,35 @@ ambiguous phrasing and complex real postings still need human verification.
 The meaningful evaluation is independently labeled actual postings, not only
 synthetic regressions.
 
+The gate applies to named technologies and products (and a lone unfamiliar term
+that is the whole requirement). Descriptions of broad work, degree-or-years
+alternatives and "or similar/equivalent" wording are left to fit scoring, and
+lower-case specialist disciplines ("penetration testing", "actuarial modeling")
+are not gated.
+
+## Measurements (before release)
+
+Read-only rescreen of a copy of 1,532 saved postings:
+
+| Version | APPLY held as MAYBE (of 146) |
+|---|---|
+| Pull request #3 as submitted | 87 |
+| With parser corrections | 15 |
+
+Most of the 87 were false holds on broad or "A or B" wording. The 15 remaining
+are mostly named specialties (SAP, Atlassian, FinOps, defense industrial base).
+
+An independently written 122-line holdout (not seen while the parser was built),
+first attempt:
+
+| Version | Missed requirements (of 60) | False holds (of 62) |
+|---|---|---|
+| Pull request #3 as submitted | 14 | 29 |
+| With parser corrections | 17 | 8 |
+
+General defects it exposed were then fixed (8 missed, 1 false hold). That second
+figure is a development measurement, not an independent one.
+
 Release via the normal controlled release workflow after reviewing CI and any
 concurrent integration changes. Refresh saved fit results using the current
 engine and existing screening process; do not rewrite historical snapshots,

@@ -91,6 +91,56 @@ class RequirementScopeTests(unittest.TestCase):
         self.assertFalse(supported("5 years of experience with AWS or Azure.", "7 years of Google Cloud experience."))
 
 
+class BroadRequirementTests(unittest.TestCase):
+    """Wording in the style of large employers' basic qualifications, which names work rather than a product."""
+
+    def test_descriptions_of_work_are_left_to_fit_scoring(self):
+        for sentence in ("3+ years of design, implementation, or consulting in applications and infrastructures experience.",
+                         "10+ years of IT development or consulting in the software or Internet industries experience.",
+                         "Bachelor's degree, or 7+ years of professional or military experience.",
+                         "7+ years of external or internal customer facing, large scale project management experience.",
+                         "3+ years of cloud solution (AWS or equivalent), network and operating system experience.",
+                         "8+ years of domain areas (e.g., software development, AI/ML, security) experience.",
+                         "5+ years of experience managing cloud environments in Commercial industries.",
+                         "6+ years in solution architecture, data engineering, or applied AI engineering."):
+            with self.subTest(sentence=sentence):
+                self.assertFalse(requirements(sentence))
+
+    def test_named_specialties_are_still_required(self):
+        for sentence, groups in (
+                ("5+ years in data engineering with Spark and Azure.", (("Spark", "Azure"),)),
+                ("7+ years managing SAP ERP solutions, with a strong focus on SAP S/4HANA experience.",
+                 (("SAP ERP", "SAP S/4HANA"),)),
+                ("5+ years of scripting language (Python/Java/Perl) experience.", (("Python/Java/Perl",),)),
+                ("Must have experience with Java, Scala, or Go.", (("Java",), ("Scala",), ("Go",)))):
+            with self.subTest(sentence=sentence):
+                self.assertEqual([item["groups"] for item in requirements(sentence)], [groups])
+
+    def test_common_mandatory_wording_and_escapes(self):
+        for sentence in ("Must be proficient in Golang.", "Proficiency with Collibra is a must.",
+                         "Required: deep working knowledge of Oracle Cloud Infrastructure.",
+                         "Candidates must possess ten (10) years of Snowflake administration.",
+                         "Minimum of 4 years architecting workloads on Google Cloud."):
+            with self.subTest(sentence=sentence):
+                self.assertTrue(requirements(sentence))
+        for sentence in ("Must have experience with Tableau, Looker, or a similar BI tool.",
+                         "Must be at least 18 years of age."):
+            with self.subTest(sentence=sentence):
+                self.assertFalse(requirements(sentence))
+
+    def test_resume_duration_followed_by_its_scope(self):
+        self.assertTrue(supported("5+ years of SQL Server experience required.",
+                                  "Brings 9 years of SQL Server experience covering design and performance tuning."))
+        self.assertFalse(supported("5+ years of SQL Server experience required.",
+                                   "Brings 9 years of Azure experience covering SQL Server design."))
+
+    def test_any_one_listed_language_or_alternative_satisfies_it(self):
+        self.assertTrue(supported("5 years of experience with Python/Java/Perl.", "6 years of Python experience."))
+        self.assertTrue(supported("Proficiency in a modern language: Python, Scala, or Go is required.",
+                                  "Built Python services for enterprise customers."))
+        self.assertFalse(supported("5 years of experience with Python/Java/Perl.", "6 years of Scala experience."))
+
+
 class CandidateEvidenceTests(unittest.TestCase):
     def test_duration_is_specific_and_not_inferred_from_tenure(self):
         asking = "8+ years of hands-on VMware implementation experience is required."
