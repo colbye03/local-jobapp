@@ -62,7 +62,7 @@ _TRAILING_WORDS = frozenset("""
     migrations project projects work environment environments platform platforms system systems
     technology technologies solution solutions database databases
 """.split())
-_END = re.compile(r"\b(?:(?:is|are|will be)\s+(?:strictly\s+)?(?:required|mandatory|essential)|"
+_END = re.compile(r"\b(?:(?:is|are|will be)\s+(?:strictly\s+)?(?:required|mandatory|essential)|is\s+a\s+must|"
                   r"(?:required|mandatory|essential)\s*$|(?:or\s+)?equivalent\s+experience|"
                   r"(?:preferred|desirable|a\s+plus|ideally)\s*$)\b", re.I)
 _WORD = re.compile(r"[\w+#.\-/]+", re.UNICODE)
@@ -250,8 +250,9 @@ def _span(text, named_only=True):
         return
     # Explicit mandatory experience without a duration. A plain skills bullet
     # without strength/mandatory wording is left to the existing weighted score.
-    text = re.sub(r"^\s*(?:(?:candidates?|applicants?|you)\s+)?(?:must\s+(?:have|possess|demonstrate|bring)|"
-                  r"(?:required|mandatory)\s*:?|a\s+minimum\s+of)\s*", "", text, flags=re.I)
+    text = re.sub(r"^\s*(?:(?:candidates?|applicants?|you)\s+)?(?:must\s+(?:have|possess|demonstrate|bring|"
+                  r"be\s+proficient\s+(?:in|with))|(?:required|mandatory)\s*:?|a\s+minimum\s+of)\s*", "", text,
+                  flags=re.I)
     text = _END.split(text, maxsplit=1)[0]
     groups = _groups(text, named_only)
     if groups:

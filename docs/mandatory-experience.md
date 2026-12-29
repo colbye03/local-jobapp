@@ -45,7 +45,7 @@ first attempt:
 | Pull request #3 as submitted | 14 | 29 |
 | With parser corrections | 17 | 8 |
 
-General defects it exposed were then fixed (8 missed, 1 false hold). That second
+General defects it exposed were then fixed (7 missed, 1 false hold). That second
 figure is a development measurement, not an independent one.
 
 Release via the normal controlled release workflow after reviewing CI and any
