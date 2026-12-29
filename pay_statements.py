@@ -79,11 +79,19 @@ _VARIABLE_PAY = re.compile(
     r"\bpay\s+mix\b|\bincentive\s+compensation\b|\bsales\s+(?:incentive|compensation)\s+plan\b|"
     r"\b(?:plus|and|\+)\s+(?:uncapped\s+)?commissions?\b|\beligible\s+for\s+(?:uncapped\s+)?commissions?\b|"
     r"\bcommissions?\s+(?:plan|structure|eligible|based)\b|\buncapped\s+commissions?\b", re.I)
-# A range that says it already contains bonus or equity is total pay, not base salary.
-_BLENDED = re.compile(
-    r"(?<!not )(?<!n't )\b(?:includes?|including|inclusive\s+of)\s+(?:(?:a|an|the|any|your|both)\s+)?"
-    r"(?:(?:annual|target(?:ed)?|performance|on[\s-]target|expected)\s+)*"
-    r"(?:bonus(?:es)?|commissions?|incentives?|variable\s+(?:pay|comp(?:ensation)?)|equity|stock)\b", re.I)
+_INCLUSION = (r"(?:includes?|including|inclusive\s+of)\s+(?:(?:a|an|the|any|your|both)\s+)?"
+              r"(?:(?:annual|target(?:ed)?|performance|on[\s-]target|expected)\s+)*"
+              r"(?:bonus(?:es)?|commissions?|incentives?|variable\s+(?:pay|comp(?:ensation)?)|equity|stock)\b")
+# A figure that says it already contains bonus or equity is total pay, not base salary. Only a statement about the
+# figure itself counts: right after it ("$195,000, which includes target bonus") or as an aside just before it
+# ("range (including bonus) is ..."), not "... and our package includes equity".
+_BLENDED_AFTER = re.compile(
+    r"(?:\s*(?:USD\b|per\s+(?:year|annum)\b|annually\b|a\s+year\b|/\s*(?:yr|year)\b|\*))*[\s,(\[\-\u2013\u2014]*"
+    r"(?:(?:which|that|and)\s+)?(?:(?:this|the)\s+(?:(?:salary|pay|compensation)\s+)?(?:range|figure|amount)\s+)?"
+    r"(?:also\s+)?" + _INCLUSION, re.I)
+_BLENDED_BEFORE = re.compile(
+    r"(?:^\W*|[,(]\s*(?:which\s+|that\s+)?)" + _INCLUSION + r"[^.;,)]{0,40}[,)]\s*(?:(?:the|this)\s+)?"
+    r"(?:(?:salary|pay|compensation)\s+)?(?:range\s+)?(?:(?:is|of|from|ranges?\s+from)\s+|:\s*)?(?:USD\s*)?$", re.I)
 _CONTRACT_PAY = re.compile(r"\b(?:rate|contract(?:or)?|w-?2|c2c|1099|freelance)\b", re.I)
 _OTHER_CITIES = re.compile(
     r"\b(?:San Francisco|SF Bay|Bay Area|Silicon Valley|New York City|NYC|Manhattan|Seattle|Boston|Chicago|"
@@ -263,7 +271,8 @@ def find_statements(description, states, home_state, home_cities=""):
                 kind = _kind(clause, start, end, heading, previous, line)
                 if kind == "other" and unit == "hourly" and _CONTRACT_PAY.search(clause):
                     kind = "salary"
-                if kind == "salary" and _BLENDED.search(clause):
+                if kind == "salary" and (_BLENDED_AFTER.match(clause, end)
+                                         or _BLENDED_BEFORE.search(clause, max(0, start - 200), start)):
                     kind = "ote"
                 statements.append(Statement(
                     low, high, kind, unit, _currency(clause, start, end, matches), scope, region,

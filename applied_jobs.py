@@ -295,38 +295,58 @@ def possible_match_with_aliases(item, job, entries):
     return bool(candidate_matches_with_aliases([item], job, entries))
 
 
-def requisition_pattern(job):
+def requisition_identifiers(job):
     key = job_key(job["url"])
     explicit = job.get("requisition_id")
     if not isinstance(explicit, (str, int)) or isinstance(explicit, bool):
         explicit = ""
     identifiers = {key.rsplit(":", 1)[-1] if key else "", str(explicit).strip()}
-    identifiers = sorted({value for value in identifiers
-                          if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{3,99}", value)
-                          and any(char.isdigit() for char in value)}, key=len, reverse=True)
+    return sorted({value for value in identifiers
+                   if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{3,99}", value)
+                   and any(char.isdigit() for char in value)}, key=len, reverse=True)
+
+
+# Wording that makes a bare number in a message a requisition ID rather than an order or ticket number.
+_APPLICATION_WORDS = re.compile(r"\b(?:appl(?:y|ied|ying|ication\w*|icant\w*)|candida(?:te|cy)\w*|position|role|"
+                                r"interview\w*|requisition|opening|opportunity|r[e\u00e9]sum[e\u00e9])\b", re.I)
+
+
+def names_requisition(job, version):
+    """Whether one saved message version names this requisition's ID.
+
+    Labelled forms ("Req ID 123", "/jobs/123") count anywhere. A bare ID counts in the subject or body when it
+    contains letters ("(R-12345)"), or is at least five digits in a message about an application.
+    """
+    identifiers = requisition_identifiers(job)
     if not identifiers:
-        return None
-    return re.compile(r"(?:\b(?:job\s*(?:id|number|#)|(?:requisition|req)\s*(?:id|number|#)?)\s*[:#-]?\s*"
-                      r"|\(\s*id\s*[:#]?\s*|\bid\s*:\s*|/jobs?/)"
-                      r"(?:" + "|".join(re.escape(value) for value in identifiers)
-                      + r")(?![a-z0-9_-])", re.I)
+        return False
+    labelled = (r"(?:\b(?:job\s*(?:id|number|#)|(?:requisition|req)\s*(?:id|number|#)?)\s*[:#-]?\s*"
+                r"|\(\s*id\s*[:#]?\s*|\bid\s*:\s*|/jobs?/)"
+                r"(?:" + "|".join(map(re.escape, identifiers)) + r")(?![a-z0-9_-])")
+    text = " ".join(str(version.get(field, "")) for field in ("from", "subject", "snippet"))
+    if re.search(labelled, text, re.I):
+        return True
+    message = " ".join(str(version.get(field, "")) for field in ("subject", "snippet"))
+    about_application = _APPLICATION_WORDS.search(message)
+    bare = [value for value in identifiers
+            if not value.isdigit() or (about_application and len(value) >= 5)]
+    return bool(bare) and bool(re.search(
+        r"(?<![a-z0-9-])(?:" + "|".join(map(re.escape, bare)) + r")(?![a-z0-9_-])", message, re.I))
 
 
 def possible_requisition_match(item, job):
-    pattern = requisition_pattern(job)
     company = normalized(job["company"])
-    if not pattern or len(company.replace(" ", "")) < 4:
+    if len(company.replace(" ", "")) < 4:
         return False
     for version in [item, *item.get("prior_match_evidence", [])]:
         text = " ".join(str(version.get(field, "")) for field in ("from", "subject", "snippet"))
-        if f" {company} " in " " + normalized(text) + " " and pattern.search(text):
+        if f" {company} " in " " + normalized(text) + " " and names_requisition(job, version):
             return True
     return False
 
 
 def candidate_matches_with_aliases(candidates, job, entries):
     key = job_key(job["url"])
-    pattern = requisition_pattern(job)
     title = normalized(job["title"])
     names = {normalized(name) for name in employer_names(job["company"], entries) if name}
     names = {name for name in names if len(name.replace(" ", "")) >= 4}
@@ -340,7 +360,7 @@ def candidate_matches_with_aliases(candidates, job, entries):
             evidence = " " + normalized(text) + " "
             if (any(f" {name} " in evidence for name in names)
                     and ((len(title.split()) >= 2 and f" {title} " in evidence)
-                         or (pattern and pattern.search(text)))):
+                         or names_requisition(job, version))):
                 matches.append(item)
                 break
     return matches

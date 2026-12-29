@@ -28,6 +28,17 @@ Not done: independent precision/recall labels (a blind 120-posting sheet waits a
 template, phone access on a physical device, start-up without Windows sign-in, off-machine backups, and authorized
 LinkedIn/Indeed/Google/Meta search (email alerts are the only path).
 
+**Review fixes and real-posting corrections (2026-12-29).** Two automated code reviews found defects that were reproduced
+and fixed: an unlabelled requisition number in an application message now counts as history evidence, a single "not
+applied" save can be undone, and the narrowed location exclusions no longer hide an office requirement stated next to a
+visit, travel or "remotely" phrase, or a residency rule phrased "if you ..., please ...". Probing the saved real postings
+found more than half of 55 "conflicting location" verdicts were false (fair-chance and employer-entity notices, one-time
+onboarding, pay cross-references). After the fixes 20 conflicts remain, and the listed ones are real requirements. An
+in-memory rescreen of the saved report moved 3 roles wrongly skipped for an onboarding visit into the provisional APPLY
+group, excluded 2 whose base ceiling is below the floor and 3 with explicit restrictions, and now treats a bare "Dallas"
+or "Plano" headline like "Dallas, TX" (location verified, arrangement unknown, so capped at MAYBE). These are
+development checks on the same corpus, not an accuracy measurement.
+
 **Commute and unknown-place correction (validation-1.12 / fit-1.12, staging only).** Explicit mandatory proximity,
 commute, drive-time or distance conditions now require geographic review rather than assuming a candidate's commute or
 rejecting an unmeasured distance. Unrecognized places in explicit residency requirements and exclusion-from-consideration

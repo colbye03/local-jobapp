@@ -505,10 +505,11 @@ SCRIPT = """
         undoable.delete(result.job_key);saved-=1;
         if(!row)return;
         delete row.dataset.historyDone;markDone(row);
+        row.querySelectorAll('.history-dismiss').forEach(item=>item.remove());
         controls(row,'.history-actions input, .history-actions button',false);
         row.querySelectorAll('.history-confirm, .history-applied, .history-dismiss-save').forEach(button=>{button.disabled=true;});
         const out=row.querySelector('.history-status');
-        out.textContent='Undone: your application history for this job is unknown again.';out.className='history-status';
+        out.textContent='Undone: your not-applied confirmation was removed, so this history is unresolved again.';out.className='history-status';
       });
       undo.hidden=!undoable.size;
       report();
@@ -539,6 +540,7 @@ SCRIPT = """
     button.disabled=true;out.textContent='Saving…';out.className='history-status';
     try{
       const d=await postJSON('/api/review',payload);
+      if(payload.action==='not_applied'){undoable.add(payload.job_key);undo.hidden=false;}
       finish(row,part,typeof message==='function'?message(d):message);
     }catch(error){
       out.textContent='Not saved: '+error.message;out.className='history-status error';

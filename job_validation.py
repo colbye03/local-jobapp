@@ -544,7 +544,8 @@ _NOT_A_CITY = frozenset(
 _GEO_SEPARATOR = re.compile(
     r"\s*(?:,\s*(?:(?:and|or)\s+)?|/|&|\band/or\b|\band\b|\bor\b|\bplus\b|\bas well as\b)\s*(?:the\s+)?", re.I)
 _GEO_CLAUSES = re.compile(r"[\r\n]+|(?<=[.!?])\s+|[;\u2022\u00b7]|\s+\|\s+")
-_GEO_PROTECTED_DOTS = re.compile(r"\b(?:U\.S\.A|U\.S|U\.K|U\.A\.E|D\.C|e\.g|i\.e|etc|Inc|Ltd|Corp|St|Dr|Mr|Ms|vs)\.", re.I)
+_GEO_PROTECTED_DOTS = re.compile(r"\b(?:U\.S\.A|U\.S|U\.K|U\.A\.E|D\.C|e\.g|i\.e|etc|Inc|Ltd|Corp|St|Ft|Mt|Dr|Mr|Ms|vs)\.",
+                                 re.I)
 
 _FILL_WORDS = (
     "the|a|an|of|in|from|within|inside|throughout|across|to|for|at|by|and|residents?|citizens?|nationals?|"
@@ -570,7 +571,7 @@ _NEG = (r"(?:unable|not\s+able|cannot|can\s?not|can['\u2019]t|won['\u2019]t|will
 _HIRE = (r"(?:hir(?:e|ed|ing)|consider(?:ed|ing)?|accept(?:ed|ing)?|employ(?:ed|ing)?|recruit(?:ed|ing)?|"
          r"onboard(?:ed|ing)?|sponsor(?:ed|ing)?|support(?:ed|ing)?|offer(?:ed|ing)?|allow(?:ed|ing)?|"
          r"permit(?:ted|ting)?|process(?:ed|ing)?|review(?:ed|ing)?|entertain(?:ed|ing)?|extend(?:ed|ing)?|fill(?:ed|ing)?|"
-         r"engag(?:e|ed|ing)|open|"
+         r"engag(?:e|ed|ing)|accommodat(?:e|ed|ing)|open|"
          r"available|eligible|"
          r"authori[sz]ed|permitted|able\s+to\s+work)")
 _NEG_HIRE = (rf"\b{_NEG}\s+(?:(?:to|be|currently|presently|yet|literally|really|actually|simply|just|unfortunately|"
@@ -723,6 +724,8 @@ _RIGHT_CUES = tuple((direction, re.compile(pattern, re.I), intrinsic) for direct
     ("exclude", rf"^\s*(?:{_PERSON_NOUN}\s+)?(?:(?:are|is)\s+)?(?:ineligible|excluded|cannot\s+apply|can['\u2019]t\s+apply|"
                 r"unable\s+to\s+apply|may\s+not\s+apply|not\s+accepted)\b|"
                 rf"^\s*(?:{_PERSON_NOUN}\s+)?(?:(?:should|shall|must|need|do|does)\s+not|shouldn['\u2019]t|don['\u2019]t)\s+apply\b|"
+                r"^\s*please\s+(?:(?:do\s+not|don['\u2019]t)\s+(?:apply|submit\s+(?:an?\s+|your\s+)?applications?)|"
+                r"refrain\s+from\s+(?:applying|submitting\s+(?:an?\s+|your\s+)?applications?))\b|"
                 rf"^\s*(?:{_PERSON_NOUN}\s+)?(?:cannot|can['\u2019]t|can\s+not|will\s+not|won['\u2019]t|may\s+not|would\s+not|"
                 r"do\s+not|does\s+not|are\s+not|is\s+not)\s+(?:be\s+)?(?:considered|progressed|processed|accepted|"
                 r"reviewed|hired|employed|onboarded|entertained|offered|extended|supported|permitted|allowed)\b", False),
@@ -884,7 +887,11 @@ def _place_mentions(text):
         suffix = _STATE_SUFFIX.match(text, end) if kind == "state" else None
         if suffix:
             end = suffix.end()
-        mentions.append((start, end, kind, name))
+        if (mentions and kind == "state" == mentions[-1][2] and mentions[-1][3] == name
+                and not text[mentions[-1][1]:start].strip()):
+            mentions[-1] = (mentions[-1][0], end, kind, name)  # "Dallas TX" is one place
+        else:
+            mentions.append((start, end, kind, name))
         boundary = end
     return mentions
 
@@ -987,29 +994,61 @@ _WHERE_QUESTION = re.compile(
     r"eligible|apply)\b[^?]*\?\W*$", re.I)
 _ANSWER_LEFT = re.compile(r"^\W*(?:(?:A|Answer)\s*[:.-]\s*)?(?:(?:in|inside|within|from)\s+)?(?:the\s+)?$", re.I)
 _RESTRICTION_WORD = re.compile(
-    r"\b(?:only|solely|exclusively|must|required|requires?|cannot|can['\u2019]?t|unable|not\s+(?:able|eligible|consider\w*|"
-    r"accept\w*|hir\w*)|ineligible|limited|restricted)\b", re.I)
-# Legal notices and employee pay-group headers name a place without saying who may hold the role.
+    r"\b(?:only|solely|exclusively|must|required|requires?|cannot|can['\u2019]?t|unable|not\s+(?:able|available|open|"
+    r"eligible|consider\w*|accept\w*|accommodat\w*|hir\w*)|ineligible|limited|restricted|except|exclud\w+)\b", re.I)
+# Legal notices and employee pay-group headers name a place without saying who may hold the role. Only these
+# notice forms are skipped, and never when the clause also says where hiring happens.
+_PEOPLE = r"(?:residents?|applicants?|candidates?|employees?)"
 _PLACE_NOTICE = re.compile(
-    r"\b(?:notice|privacy|disclosure|data\s+collection|encourage\s+you\s+to\s+(?:read|review)|"
-    r"(?:important\s+)?information\s+for\s+\w+\s+residents?)\b|"
-    r"^\W*(?:[\w.]+\s+){0,3}?employees?\s*(?:\([^)]*\))?\s*:\s*$", re.I)
+    # "Illinois residents - AI Notice", "California applicants: please review ...", "Canadian employees (any location):"
+    rf"^\W*(?:[\w.'\u2019-]+\s+){{0,4}}?{_PEOPLE}(?:\s+(?:in|of)\s+[\w.'\u2019-]+(?:\s+[\w.'\u2019-]+){{0,2}})?"
+    r"\s*(?:\([^)]*\))?\s*(?::\s*$|[:\u2013\u2014-]\s*(?:please\s+)?"
+    r"(?:(?:read|review|see)\b|(?:[\w'\u2019-]+\s+){0,3}?(?:notice|privacy|disclosure|rights?)\b))|"
+    # "Privacy notice for California applicants", "information for California residents"
+    rf"\b(?:notice|privacy|disclosures?|information|statement)\s+(?:for|to)\s+(?:[\w.'\u2019-]+\s+){{0,3}}?{_PEOPLE}\b|"
+    # "If you are based in California, we encourage you to read this important information ..." and application
+    # instructions such as "If you are located outside the US, please fill out a home address"
+    r"^\W*if\s+you\b[^.;]{0,90}?\b(?:read|review|see|visit|refer|consult)\b[^.;]{0,80}?"
+    r"\b(?:notice|information|policy|statement|rights|privacy|disclosure)\b|"
+    r"^\W*if\s+you\b[^.;]{0,90}?,\s*please\s+(?:(?:be|make)\s+sure\s+(?:to\s+)?|remember\s+to\s+)?"
+    r"(?:fill|enter|provide|list|indicate|include|add|input|complete|type)\b",
+    re.I)
+_HIRING_STATEMENT = re.compile(
+    r"\b(?:hir(?:e|es|ed|ing)(?!\s+(?:process|decisions?|practices?|tools?|team|manager))|open\s+(?:to|only)|"
+    r"(?:will|to)\s+be\s+considered|work(?:ing)?\s+from|perform(?:ed)?\s+(?:in|from))\b", re.I)
+_PAY_CROSS_REFERENCE = re.compile(r"\((?:please\s+)?see\b[^)]*\)", re.I)
+_ENTITY_BOILERPLATE = re.compile(
+    r"\b(?:any\s+position\s+posted\s+in|recruitment\s+or\s+placement\s+activit\w+\s+in)\b", re.I)
+# Legal boilerplate that names places without limiting who may hold this role.
+_LEGAL_BOILERPLATE = re.compile(
+    r"\b(?:fair\s+chance|arrest\s+(?:and|or)\s+conviction|criminal\s+(?:histor(?:y|ies)|records?)|lie[\s-]detector|"
+    r"polygraph|automated\s+employment\s+decision\w*|local\s+law\s+144|alternative\s+selection\s+process|"
+    r"(?:AI|artificial\s+intelligence)\s+(?:tools?|technolog\w+)\s+in\s+(?:our\s+)?(?:hiring|recruit\w+|selection))\b",
+    re.I)
+_EXCLUSION_WORD = re.compile(
+    r"\b(?:only|solely|exclusively|cannot|can['\u2019]?t|unable|not\s+(?:able|available|open|eligible|consider\w*|"
+    r"accept\w*|accommodat\w*|hir\w*)|ineligible|except|exclud\w+)\b", re.I)
 _OTHER_ROLES_SCOPE = re.compile(
-    r"^\W*for\s+(?:our\s+)?(?:roles?|positions?|candidates?|applicants?|employees?|hires?)\s+"
-    r"(?:based|located|residing|living)\s+(?:in|within)\s+(?P<place>[^,:;.]{2,60})[,:]", re.I)
+    r"^\W*(?:for\s+(?:our\s+)?(?:roles?|positions?|candidates?|applicants?|employees?|hires?)\s+"
+    r"(?:based|located|residing|living)\s+(?:in|within)\s+(?P<place>[^,:;.]{2,60})[,:]|"
+    r"(?P<based>[^,:;.]{2,40}?)[\s-]based\s+(?:roles?|positions?)(?:\s+only)?\s*:(?=[^;]*\b(?:salary|pay|range)\b))", re.I)
 
 
 def _clause_findings(clause, previous=""):
     findings = []
-    if _PLACE_NOTICE.search(clause) and not _RESTRICTION_WORD.search(clause):
+    if _PLACE_NOTICE.search(clause) and not _RESTRICTION_WORD.search(clause) and not _HIRING_STATEMENT.search(clause):
+        return findings
+    if _ENTITY_BOILERPLATE.search(clause) or (
+            _LEGAL_BOILERPLATE.search(clause) and not _EXCLUSION_WORD.search(clause)):
         return findings
     scoped = _OTHER_ROLES_SCOPE.match(clause)
-    if scoped and (places := _place_mentions(scoped.group("place"))) and not {kind for _, _, kind, _ in places} & _US_KINDS:
+    if scoped and (places := _place_mentions(scoped.group("place") or scoped.group("based"))) \
+            and not {kind for _, _, kind, _ in places} & _US_KINDS:
         return findings  # a condition on roles in another country does not limit this one
     if _OPTIONAL_PROXIMITY.search(clause) and not _MANDATORY_LOCATION.search(clause) \
             and not re.search(r"\bonly\b", clause, re.I):
         return findings
-    if _PAY_STATEMENT.search(clause) and (not _ROLE_WORD.search(clause) or (
+    if _PAY_STATEMENT.search(_PAY_CROSS_REFERENCE.sub(" ", clause)) and (not _ROLE_WORD.search(clause) or (
             _PAY_FOR_ROLE.search(clause) and not _HARD_RESTRICTION.search(clause))):
         return findings  # pay-zone and salary-scope notes say where a range applies, not who may hold the role
     inline = _GEO_LABEL_INLINE.match(clause)
@@ -1293,10 +1332,22 @@ def _city_state_pair(text, cities, state):
     return re.search(rf"(?:{city}\s*,?\s+{state_pattern}|{state_pattern}\s*,?\s+{city})", text, re.I)
 
 
+def _bare_metro_city(text, cities, state):
+    """A headline such as "Dallas" or "Plano" alone. Ambiguous names like Arlington still need a state."""
+    if state != "Texas":
+        return False
+    configured = {city.casefold() for city in cities}
+    unambiguous = configured & {"dallas", "fort worth", "plano", "frisco", "irving"}
+    if "dallas" in configured:
+        unambiguous |= {"dfw", "dallas-fort worth", "dallas/fort worth"}
+    return any(re.sub(r"\s+(?:metro(?:plex)?|area)$", "", name.strip().casefold()) in unambiguous
+               for name in re.split(r"\u2022|\|", text))
+
+
 def location_check(job, profile=None):
     profile = _profile(profile)
     result = _stated_location_check(job, profile)
-    if result["status"] != "verified":
+    if result["status"] != "verified" and result.get("eligibility") != "likely_eligible":
         return result
     cities = _metro_cities(profile, _home_state(profile))
     metro = re.compile(rf"\b(?:{'|'.join(re.escape(city) for city in sorted(cities, key=len, reverse=True))})\b", re.I)
@@ -1383,7 +1434,8 @@ def _stated_location_check(job, profile):
     workplace = str(job.get("workplace_type", "")).lower()
     metro_cities = _metro_cities(profile, home_state)
     location_parts = re.split(r";|\n", location)
-    local_parts = [part for part in location_parts if _city_state_pair(part, metro_cities, home_state)]
+    local_parts = [part for part in location_parts if _city_state_pair(part, metro_cities, home_state)
+                   or _bare_metro_city(part, metro_cities, home_state)]
     allowed_home = next((item for item in restrictions if home_state in item["states"]), None) or stated_home
     affirmative = next((match for match in _STATE_AFFIRMATIVE.finditer(description)
                         if home_state in _state_names(match.group("states"))), None)

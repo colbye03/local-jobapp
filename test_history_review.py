@@ -490,6 +490,26 @@ class PhoneBehaviour(PhoneCase):
         self.assertEqual(calls, [("not_applied", keys), ("reset_history", keys)])
         self.assertEqual(self.errors, [])
 
+    def test_a_single_not_applied_save_can_be_undone(self):
+        calls = []
+
+        def bulk(keys, action, latest=None):
+            calls.append((action, keys))
+            return {"results": [{"job_key": key, "saved": True, "message": "m"} for key in keys]}
+
+        with patch.object(job_dashboard.job_recheck, "update_jobs", side_effect=bulk):
+            page = self.opened("iphone-15")
+            first = page.locator("#history-review .history-row").nth(0)
+            key = first.get_attribute("data-history-key")
+            self.assertFalse(page.locator("#history-undo").is_visible())
+            first.locator(".history-check").check()
+            first.locator(".history-confirm").click()
+            self.until(page, "document.querySelectorAll('.history-row[data-done=true]').length === 1")
+            page.locator("#history-undo").click()
+            self.until(page, "document.querySelectorAll('.history-row[data-done=true]').length === 0")
+        self.assertEqual(calls, [("reset_history", [key])])
+        self.assertEqual(self.errors, [])
+
     def test_show_more_reveals_the_remaining_rows_only(self):
         page = self.opened("pixel-8")
         self.assertEqual(page.locator("#history-review .history-row[hidden]").count(), 4)

@@ -116,6 +116,23 @@ class ApplicationTests(unittest.TestCase):
         self.assertFalse(applied.possible_match_with_aliases({**email, "subject": "Requisition ID: R12"},
                                                              {**job, "requisition_id": "R12"}, entries))
 
+    def test_unlabelled_requisition_id_in_an_application_message_is_evidence(self):
+        job = {"url": "https://jobs.lever.co/example/5b64498e-505f-43ee-b34c-a06a5d6b7f1a",
+               "requisition_id": "R-12345", "title": "Principal Engineer", "company": "Example"}
+        for subject in ("Thank you for applying - Senior Data Engineer (R-12345)",
+                        "Your application for R-12345 has been received",
+                        "Interview availability, R-12345", "Update on Data_R-12345"):
+            email = {"from": "Example Recruiting", "subject": subject, "job_keys": []}
+            self.assertTrue(applied.possible_requisition_match(email, job), subject)
+            self.assertTrue(applied.possible_match_with_aliases(email, job, []), subject)
+        for subject in ("Your application for R-123456", "Your application for XR-12345"):
+            email = {"from": "Example Recruiting", "subject": subject, "job_keys": []}
+            self.assertFalse(applied.possible_requisition_match(email, job), subject)
+        numeric = {**job, "url": "https://boards.greenhouse.io/example/jobs/4567890", "requisition_id": ""}
+        email = {"from": "Example Recruiting", "subject": "Your application: 4567890", "job_keys": []}
+        self.assertTrue(applied.possible_requisition_match(email, numeric))
+        self.assertFalse(applied.possible_requisition_match({**email, "subject": "Invoice 4567890"}, numeric))
+
     def test_collection_resumes_after_interruption(self):
         class Messages:
             def __init__(self):
