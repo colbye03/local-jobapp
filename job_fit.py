@@ -912,6 +912,12 @@ _NEVER_TARGET = re.compile(
 _ADJACENT = re.compile(
     r"\b(?:data\s+scien(?:tist|ce)|(?:applied|research)\s+(?:scientist|researcher)|model(?:l)?er|analyst|"
     r"(?<!technical )(?<!technology )strategist|business\s+consultant|support\s+engineer)\b", re.I)
+# Chip and circuit design is its own discipline, even when the title says architect or engineer.
+# "SoC" stays case-sensitive so a security operations center (SOC) role is not caught.
+_HARDWARE = re.compile(
+    r"\b(?:CPU|ASIC|(?-i:SoC)|RTL|FPGA|silicon(?!\s+(?:valley|slopes|prairie|hills))|micro-?architecture|"
+    r"physical\s+design|analog|mixed[- ]signal|circuit)\b", re.I)
+_HARDWARE_FACING = re.compile(r"\b(?:solutions?|cloud|customer|field|platform|software|sales|data)\b", re.I)
 _GENERIC_SEGMENT = re.compile(
     r"\W*(?:(?:senior|sr\.?|staff|principal|lead|group|associate|junior|jr\.?|global|director|manager|head)\W*)+", re.I)
 _MANAGES = re.compile(r"\b(?:direct reports?|people management|manage (?:a |the )?team of|line management|"
@@ -943,6 +949,8 @@ def other_function(title):
     never = _NEVER_TARGET.search(head)
     if never:
         return never.group()
+    if _HARDWARE.search(str(title or "")) and not _HARDWARE_FACING.search(str(title or "")):
+        return "chip design"
     found = _OTHER_FUNCTION.search(head)
     return found.group() if found and not _TARGET_FUNCTION.search(head) else None
 
@@ -1060,6 +1068,16 @@ _TRAVEL_SPAN = re.compile(
     r"\btravel\w*\b[^.\n;]{0,60}?\d{1,3}\s*%(?:\s*(?:to|-|\u2013|and|or)\s*\d{1,3}\s*%)?"
     r"|\d{1,3}\s*%(?:\s*(?:to|-|\u2013)\s*\d{1,3}\s*%)?[^.\n;]{0,30}?\btravel", re.I)
 _REMOTE_WORD = re.compile(r"\b(?:remote|work from home|telecommut\w+)\b", re.I)
+# Template text about how some posting might be labelled says nothing about this role.
+_CONDITIONAL_REMOTE = re.compile(
+    r"\bif\s+(?:[\w']+\s+){0,6}?(?:listed|posted|designated|advertised|classified|identified)\s+as\s+(?:a\s+)?"
+    r"(?:remote|hybrid|on-?site)\b|\bif\s+(?:this|the)\s+(?:(?:position|role|job)\s+)?is\s+(?:a\s+)?(?:fully\s+)?"
+    r"remote\b", re.I)
+
+
+def _mentions_remote(text):
+    return any(_REMOTE_WORD.search(sentence) and not _CONDITIONAL_REMOTE.search(sentence)
+               for sentence in re.split(r"(?<=[.!?])\s+|\n", text))
 
 
 def _travel_requirement(job, requirements):
@@ -1363,7 +1381,7 @@ def _apply_gates(ctx, status, style, short):
         location = str(job.get("location") or "")
         if (location and not job_search_agent.acceptable_location(location)
                 and (job_search_agent.OTHER_STATES.search(location) or job_search_agent.OTHER_STATE_CODES.search(location))
-                and not _REMOTE_WORD.search(location + " " + ctx.description)):
+                and not _mentions_remote(f"{location}\n{ctx.description}")):
             ctx.exclude("location_out_of_scope", f"Location '{_clip(location, 80)}' is outside Texas-remote/DFW and "
                                                  "no remote option is mentioned.")
     remote_verified = verified and place.get("arrangement") == "remote"

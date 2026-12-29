@@ -833,14 +833,27 @@ class RoleScopeTests(unittest.TestCase):
         for title, code in (("Senior Technical Program Manager", "role_out_of_scope"),
                             ("Talent Acquisition Specialist", "role_out_of_scope"),
                             ("Lead Pricing Strategy Analyst", "role_out_of_scope"),
+                            ("Senior Out-of-Order CPU Architect", "role_out_of_scope"),
+                            ("Principal Engineer, ASIC Verification", "role_out_of_scope"),
                             ("Associate Data Engineer", "level_below_scope")):
             with self.subTest(title):
                 self.assertIn(code, codes(evaluate(make_job(title=title))["exclusions"]))
         for title in ("Principal Architect, Product Analytics", "Associate Director, Data Architecture",
-                      "Technical Account Manager"):
+                      "Technical Account Manager", "Principal Solutions Architect - Custom Silicon",
+                      "Senior Architect, Silicon Valley", "Lead SOC Security Architect"):
             with self.subTest(title):
                 found = codes(evaluate(make_job(title=title))["exclusions"])
                 self.assertFalse({"role_out_of_scope", "level_below_scope"} & set(found))
+
+    def test_listing_boilerplate_is_not_a_remote_option(self):
+        boilerplate = ("Remote: If this position is listed as remote, there may still be occasions when you are "
+                       "required to work in person at a customer facility.")
+        for text, excluded in ((boilerplate, True),
+                               (boilerplate + " This role may be performed remotely or remote within the US.", False)):
+            with self.subTest(excluded=excluded):
+                result = evaluate(make_job(location="McLean, VA; Chantilly, VA",
+                                           description=description(BAND, text)))
+                self.assertEqual("location_out_of_scope" in codes(result["exclusions"]), excluded)
 
     def test_neighbouring_specialties_stay_visible_but_never_a_straight_apply(self):
         for title in ("Lead Data Scientist, Forecasting", "Principal Research Scientist",
