@@ -39,6 +39,16 @@ class BoardTests(unittest.TestCase):
         state = coverage.board_state(row("Workday: a", "failure", None, "HTTP 429", 4), NOW)
         self.assertEqual((state["outcome"], state["starved"], state["chronic"]), ("failed", False, True))
 
+    def test_chronic_means_no_data_lately_not_an_old_failure_count(self):
+        # The stored counter resets only on a full success: a board returning partial data every run keeps it.
+        partial = coverage.board_state(row("Workday: a", "partial", 2, failures=9, jobs=4, partial=True), NOW)
+        complete = coverage.board_state(row("Workday: b", "success", 2, failures=0, jobs=4), NOW)
+        skipped = coverage.board_state(row("Workday: c", "failure", 10, SKIP, failures=5), NOW)
+        self.assertEqual([item["chronic"] for item in (partial, complete, skipped)], [False, False, True])
+        families = coverage.build([row("Workday: a", "partial", 2, failures=9, jobs=4, partial=True),
+                                   row("Workday: c", "failure", 10, SKIP, failures=5)], now=NOW)
+        self.assertEqual((families[0]["chronic"], families[0]["chronic_sources"]), (1, ["Workday: c"]))
+
     def test_partial_reads_count_as_read_and_report_their_jobs(self):
         state = coverage.board_state(row("Workday: a", "partial", 3, jobs=7, partial=True), NOW)
         self.assertEqual((state["outcome"], state["read_24h"], state["jobs"]), ("partial", True, 7))

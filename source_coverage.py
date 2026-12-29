@@ -66,7 +66,8 @@ def board_state(row, now):
         "read_72h": age is not None and age <= RECENT_AFTER,
         "never_read": read is None,
         "starved": outcome == "skipped" and (age is None or age > STARVED_AFTER),
-        "chronic": (row.get("consecutive_failures") or 0) >= CHRONIC_FAILURES,
+        # The stored counter only resets on a full success, so a board that now returns data keeps its old count.
+        "chronic": outcome in ("failed", "skipped") and (row.get("consecutive_failures") or 0) >= CHRONIC_FAILURES,
         "jobs": row.get("good_retrieved") if read else None,
     }
 
