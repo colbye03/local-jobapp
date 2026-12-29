@@ -21,8 +21,9 @@ import candidate_profile
 import job_identity
 import job_search_agent
 import job_validation
+import role_function
 
-ENGINE_VERSION = "fit-2.1"
+ENGINE_VERSION = "fit-2.2"
 MIN_RECOMMEND_FIT = candidate_profile.DEFAULT_MIN_FIT  # APPLY/MAYBE need this many points out of 100; the profile may override
 CLASSES = ("APPLY", "MAYBE", "SKIP", "ALREADY APPLIED", "NEEDS VERIFICATION")
 CATEGORIES = candidate_profile.CATEGORIES
@@ -728,6 +729,8 @@ class _Context:
         self.skill_names = {name for name, _ in self.skills}
         self._support, self._assess = {}, {}
         self.exclusions, self.blockers, self.cautions = [], [], []
+        self.function = role_function.assess(
+            self.title, [line for line in self.lines if line["kind"] in {"responsibility", "general"}])
 
     def exclude(self, code, text, hard=True):
         self.exclusions.append({"code": code, "text": text, "hard": hard})
@@ -838,6 +841,10 @@ def _score_technical(ctx):
     return cat
 
 
+MISMATCH_FAMILY_SCORE = 25.0
+MISMATCH_LINE_DISCOUNT = 0.3
+
+
 def _title_families(ctx):
     names = {family for family in candidate_profile.FAMILIES
              if re.search("|".join(job_search_agent.ROLE_FAMILIES[family]), ctx.title, re.I)}
@@ -849,8 +856,15 @@ def _score_role(ctx, style):
     cat = _Cat()
     affinity = ctx.profile["roles"]["family_affinity"]
     families = _title_families(ctx)
+    function = ctx.function
     parts = []
-    if families:
+    if function["mismatch"]:
+        best = None
+        parts.append((0.40, MISMATCH_FAMILY_SCORE))
+        cat.gap(f"The role is {function['discipline']} work ({function['evidence']}), not one of your target "
+                "functions. Shared technologies do not make it the same job.", _clip(ctx.title, 160))
+        family_text = f"function is {function['discipline']}, outside your target families"
+    elif families:
         best = max(families, key=lambda family: (affinity[family], family))
         parts.append((0.40, float(affinity[best])))
         cat.cite(ctx.title, "job title", "job")
@@ -863,7 +877,13 @@ def _score_role(ctx, style):
         family_text = "title matches no configured role family"
     lines = [line for line in ctx.lines if line["kind"] in {"responsibility", "general"}]
     lines = [line for line in lines if line["kind"] == "responsibility" or skills_of(line["text"])]
-    scored = [(1.0 if line["kind"] == "responsibility" else 0.5, ctx.assess(line["text"]), line) for line in lines]
+    scored = []
+    for line in lines:
+        weight = 1.0 if line["kind"] == "responsibility" else 0.5
+        assessed = ctx.assess(line["text"])
+        if function["mismatch"] and role_function.line_function(line["text"]) not in {None, "target"}:
+            assessed = {**assessed, "support": assessed["support"] * MISMATCH_LINE_DISCOUNT, "cite": None}
+        scored.append((weight, assessed, line))
     total = sum(weight for weight, _, _ in scored)
     coverage = sum(weight * a["support"] for weight, a, _ in scored) / total if scored else None
     if coverage is not None:
@@ -890,7 +910,8 @@ def _score_role(ctx, style):
                   + (f"{coverage:.0%}" if coverage is not None else "n/a")
                   + f"; style {style['classification']} (coding intensity {style['coding_intensity']} vs your "
                   f"tolerance {style['limit']}).")
-    cat.data = {"family": best, "families": families}
+    cat.data = {"family": best, "families": families,
+                "function": {key: function[key] for key in ("discipline", "source", "mismatch", "management")}}
     return cat
 
 
@@ -946,6 +967,8 @@ _YEARS = re.compile(r"\b\d{1,2}\s*\+?\s*(?:-\s*\d{1,2}\s*)?years?\b[^.\n]{0,60}"
 
 
 def title_level(title):
+    if role_function.is_people_manager_title(title):
+        return "management"
     return next((level for level, pattern in _LEVELS if pattern.search(title)), "unspecified")
 
 
@@ -1433,9 +1456,22 @@ def _apply_gates(ctx, status, style, short):
     if function:
         ctx.exclude("role_out_of_scope", f"The title is a {function.lower()} role, outside your target job families.")
     specialty = None if function else adjacent_specialty(ctx.title)
+    if not specialty and not function and role_function.security_architecture(ctx.title):
+        specialty = "security architecture"
     if specialty:
         ctx.caution("adjacent_specialty", f"A {specialty.lower()} role is next to, not in, your six target job "
                                           "families; review it before applying.")
+    mismatch = ctx.function
+    if mismatch["mismatch"] and not function:
+        where = ("The title names" if mismatch["source"] == "title" else "The responsibilities describe")
+        ctx.caution("function_mismatch", f"{where} {mismatch['discipline']} work ({_clip(mismatch['evidence'], 90)}), "
+                                         "which is a different function from your Data & AI architecture, presales and "
+                                         "senior data engineering targets even where the technologies overlap; "
+                                         "review before applying.")
+    if title_level(ctx.title) == "management":
+        ctx.caution("people_management", "The title is a people-management role; you prefer an individual-contributor "
+                                         "architect or engineer role.",
+                    caps=profile["seniority"]["people_management_preference"] < 50)
     if title_level(ctx.title) == "junior" and "junior" not in profile["seniority"]["preferred_levels"]:
         ctx.exclude("level_below_scope", "The title is an entry or junior level role.")
     if v.get("lane") == "excluded" and not ctx.exclusions and status != "confirmed":

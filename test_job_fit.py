@@ -896,6 +896,69 @@ class RoleScopeTests(unittest.TestCase):
                 self.assertNotIn("adjacent_specialty", codes(evaluate(make_job(title=title))["cautions"]))
 
 
+class RoleFunctionTests(unittest.TestCase):
+    """Overlapping technology is not the same job: the function, not the vocabulary, sets the role fit."""
+
+    STACK = ("- Build pipelines with Azure Data Factory, Databricks, Spark and Delta Lake.\n"
+             "- Work with Snowflake and Terraform on a Kubernetes platform.\n")
+
+    def posting(self, title, work):
+        text = (f"About the role\nWe are hiring a {title}.\n\nResponsibilities:\n{work}{self.STACK}\n"
+                "Requirements:\n- 8+ years of experience.\n- Experience with Spark, Delta Lake, and Snowflake.\n\n"
+                f"Compensation\n{BAND}\n")
+        return make_job(title=title, location="Remote - Texas", description=text)
+
+    ARCHITECT_WORK = ("- Lead customer architecture workshops and proofs of concept.\n"
+                      "- Present reference architectures to executive stakeholders.\n"
+                      "- Design lakehouse solutions and migration roadmaps for customers.\n")
+
+    def test_the_same_stack_scores_lower_under_another_function(self):
+        architect = evaluate(self.posting("Senior Solutions Architect, Data & AI", self.ARCHITECT_WORK))
+        other_work = {
+            "Staff People Analytics Engineer": ("- Build headcount, attrition and workforce dashboards for HR leaders.\n"
+                                                "- Analyse employee engagement data and talent acquisition funnels.\n"
+                                                "- Answer people analytics questions from HR business partners.\n"),
+            "Senior Product Security Engineer": ("- Run threat modeling and application security reviews.\n"
+                                                 "- Triage vulnerabilities and lead incident response.\n"
+                                                 "- Maintain SIEM detections and secure coding standards.\n")}
+        for title, work in other_work.items():
+            with self.subTest(title):
+                other = evaluate(self.posting(title, work))
+                self.assertIn("function_mismatch", codes(other["cautions"]))
+                self.assertNotEqual("APPLY", other["recommendation"])
+                self.assertGreaterEqual(architect["total"] - other["total"], 10)
+        self.assertNotIn("function_mismatch", codes(architect["cautions"]))
+        self.assertEqual("APPLY", architect["recommendation"])
+
+    def test_a_strong_title_is_not_rescued_by_architect_sounding_responsibilities(self):
+        result = evaluate(self.posting("Staff People Analytics Engineer", self.ARCHITECT_WORK))
+        self.assertIn("function_mismatch", codes(result["cautions"]))
+        self.assertNotEqual("APPLY", result["recommendation"])
+
+    def test_people_management_is_flagged_for_any_team_but_not_for_account_or_program_owners(self):
+        for title in ("Manager, Software Engineering - AI Platform", "Sr. Manager, Solutions Architect"):
+            with self.subTest(title):
+                result = evaluate(self.posting(title, self.ARCHITECT_WORK))
+                self.assertIn("people_management", codes(result["cautions"]))
+                self.assertNotEqual("APPLY", result["recommendation"])
+        for title in ("Technical Account Manager", "Senior Solutions Architect"):
+            with self.subTest(title):
+                self.assertNotIn("people_management", codes(evaluate(self.posting(title, self.ARCHITECT_WORK))["cautions"]))
+
+    def test_lane_six_platform_and_reliability_titles_are_not_called_a_function_mismatch(self):
+        work = ("- Define SLOs and error budgets for the data platform.\n- Lead incident response and postmortems.\n"
+                "- Automate toil with Python and Terraform.\n- Maintain runbooks and on-call rotations.\n")
+        for title in ("Site Reliability Engineer", "Cloud Platform Engineer", "Senior Data Engineer"):
+            with self.subTest(title):
+                self.assertNotIn("function_mismatch", codes(evaluate(self.posting(title, work))["cautions"]))
+
+    def test_a_security_solutions_architect_is_not_treated_as_an_unfocused_security_architect(self):
+        self.assertNotIn("adjacent_specialty", codes(evaluate(self.posting(
+            "Security Solutions Architect", self.ARCHITECT_WORK))["cautions"]))
+        self.assertIn("adjacent_specialty", codes(evaluate(self.posting(
+            "Senior Security Architect", self.ARCHITECT_WORK))["cautions"]))
+
+
 class DuplicateTests(unittest.TestCase):
     def test_distinct_requisitions_and_remote_countries_are_not_duplicates(self):
         first = make_job(requisition_id="REQ-100", location="Remote - US")
