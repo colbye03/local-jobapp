@@ -94,6 +94,10 @@ restored file. Start the services again afterwards.
   2. An archive encrypted before it leaves the machine (for example `age` or 7-Zip AES-256, with a passphrase only you
      hold), stored in a **personal** cloud account. Never a work or school account.
   3. A periodic pull to another computer you own over Tailscale, once private access is set up.
+
+  A concrete design (encrypt to a public key so the mini PC never holds the decryption key, ship only verified
+  archives made without secrets, a restore drill from the remote copy, and a staleness alert) is in
+  [`operations-plans.md`](operations-plans.md#a-encrypted-off-machine-backups). It is a plan; nothing is set up.
 * **Silent corruption before the backup ran.** The integrity check proves a snapshot is a healthy SQLite file, not that
   its contents are correct.
 * **Model weights and the runtime**, which must be re-downloaded.

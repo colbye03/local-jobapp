@@ -2,6 +2,63 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
+**Phase 3 (fit-2.2, validation-2.3).** Each item says what it was checked against. "Holdout" means cases written by a
+separate agent that never saw the code; because the rules were then tuned until most cases passed, the final numbers
+are development evidence, not an accuracy estimate. "Saved postings" means the ~1,500 postings in the latest saved
+report, rescreened in memory with nothing written. Production effect is not claimed here: it is recorded with each
+release.
+
+* **Credentials are checked for current validity.** A held-in-the-past clearance or an expired certification no longer
+  satisfies a question that asks for an active one; credential evidence must also be relevant to the question and
+  within its validity. Holdout of 218 cases: before 127 correct with 65 unsafe, first change 189 with 3 unsafe, final 218
+  with 0 unsafe and 0 over-strict (the final figure includes tuning against this holdout). A credential fact with no
+  date does not satisfy an explicit "active/valid/current" question: a deliberate policy, and it leaves the question
+  unresolved for you. No candidate facts exist in production yet, so this has not run on real data.
+* **Hourly pay is annualized only when the engagement is established.** The configured floor applies only to W-2 or
+  direct full-time work with no contractor, C2C or part-time option; unestablished pay stays for review and never
+  excludes. Holdout of 146 cases: 81 correct before, 107 with 0 unsafe after the first change, 145 final. The one miss
+  ("Starting at $90/hour. W-2...") follows the existing open-ended-range policy and was left as it is.
+* **Role fit follows the professional function, not overlapping technology** (`role_function.py`, `fit-2.2`). Security
+  engineering, software engineering, business analytics, machine-learning engineering and people-management roles no
+  longer score as the target architecture, presales and data-engineering work because they share tools; a mismatch
+  lowers the family score, discounts mismatched lines and caps the recommendation at MAYBE. SRE, DevOps and cloud-platform
+  work is left to selective evaluation as the specification says. Blind holdout of 162 cases: before 146 correct with 6
+  unsafe APPLY, final 152 with 0 unsafe and 0 function-related over-strict; the ten misses are the same ones as before
+  (three technical scores of 59.6-59.7 against a floor of 60, one coding-heavy lead role, three lane-6 MAYBEs, three
+  review cases below 70). Tuned using both the holdout and the saved postings. Saved postings: APPLY-like 192 before,
+  147 after. Judgment calls you may disagree with: a machine-learning platform role stays APPLY (it is lane-6 work), a
+  security-engineering forward-deployed role and a director-level technical-architect role were demoted, and five
+  titles that do not sound like the target (technical account managers, a machine-learning platform engineer, an
+  analytics engineer) remain APPLY-like.
+* **History review is ordered by fit.** The queue ranks provisional APPLY roles first, then by score band and by how few
+  candidate matches need checking, shows up to three saved-email dates and subjects per row, and has a "Priority fit
+  only" filter. Unknown history is never cleared automatically. Unit and browser tests only; browser tests do not run in
+  CI. Not yet used on production history.
+* **Slow Workday boards can no longer starve the rest.** Measured on production before the change: all five scheduled
+  runs since the regex fix ended "partial" (16.5-20.4 minutes); of 51 Workday boards 25 were partial and 26 failed (22
+  "skipped: time budget", 4 HTTP 429); six slow tenants consumed 2,378 seconds for 65 postings; Greenhouse, Ashby and
+  Lever were healthy. Changes: a per-board time cap (Workday 150 seconds), boards read least-recently first so an unread
+  board goes first, and a per-family coverage view (boards read in 24 and 72 hours, skipped, failed, starved,
+  recoveries, and qualified and recommended counts per family) with starved boards raising an attention reason.
+  **Whether coverage actually improves is not validated**: it needs several natural scheduled runs after release.
+* **Retention is a proposal, not a change.** [`retention-and-archival.md`](retention-and-archival.md) and the read-only
+  `retention_plan.py` measure the database (526 MiB, 24 runs at about 19 MiB, zlib ratio about 16%) and compare
+  options. Nothing was deleted; it needs your decision.
+* **Master review and discovery recall (tools).** `master_review.py` produces a read-only review packet for the four
+  masters (lines with no source in your examples, differences between masters, format conformance, page count, missing
+  template). On the production masters: all four are still derived, two headlines appear in none of your examples,
+  every master carries the same six credentials (one lists them in a different order), all render at two pages and match
+  the derived standard, and the authoritative template is still missing. `discovery_recall.py` measures whether known
+  postings were found and why not; the accuracy score is now labelled as recall among retrieved postings only. There is
+  no known-postings list yet, so **discovery recall has not been measured**. The saved report holds only ATS and direct
+  postings (no Gmail, LinkedIn or Indeed postings and no multi-source overlap), so it cannot estimate recall either.
+* **Operations plans** ([`operations-plans.md`](operations-plans.md)) cover encrypted off-machine backups, startup
+  without Windows sign-in, failure notifications and private Tailscale access. They are plans with measured starting
+  points and acceptance tests; nothing has been installed or changed.
+
+Still needs you: history confirmations; the 120 blind labels at `/label`; a known-postings list; the master approvals,
+the authoritative template and your consulting details; the retention option; and approval for each plan above.
+
 **Phase 2 continued (validation-2.2).**
 
 * History: a review queue separates confirmed applied, confirmed not applied, possible matches and unknown; bulk

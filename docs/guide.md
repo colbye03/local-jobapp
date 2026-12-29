@@ -29,6 +29,14 @@ Tailored résumés are built from your approved master for the best-fitting trac
 
 Masters marked **derived** were built from your example files and are unverified until you replace them with your own approved documents.
 
+To review them before approving, run `python master_review.py` (add `--render` to count pages, `--json` for a
+machine-readable packet). It is read-only and approves nothing. It lists, for each master, every line that appears in
+none of your example résumés, any difference in identity, chronology or credentials between masters (a credential
+line that only reorders the same credentials is noted but does not block), departures from the format standard (the
+approved GovCIO template when you have supplied it, otherwise the standard derived from your examples, which is not
+authoritative), the page count, and whether the authoritative template is still missing. Its output is your private
+career text: keep it out of Git.
+
 ## Tracking applications
 
 Each posting has a lifecycle from *Discovered* to *Offer received* with a history that cannot be edited. Only you can record that you applied, withdrew, or received an offer. Once you confirm an application, Northstar will not recommend that requisition again. Use the notes, recruiter and interview fields, and the feedback options ("too coding-heavy", "pay too low", "misclassified", and so on). Feedback produces *proposed* scoring adjustments in the analytics view that you can approve or ignore.
@@ -61,7 +69,9 @@ Public job and market sources use the internet. Model inference, résumés, chat
   recommendation.
 * **Labelling** (`/label`): label sampled postings without seeing Northstar's verdict. `python eval_labels.py score
   --as-sampled` scores the verdicts saved with the sample (first attempt); `python eval_labels.py score` re-screens with
-  the current rules.
+  the current rules. These figures describe accuracy on postings Northstar already retrieved. To measure whether it
+  finds the postings that exist, list postings you know are live and relevant in `eval/known-postings.csv`
+  (`python discovery_recall.py template`) and run `python eval_labels.py recall`.
 
 ## Schedule and files
 
@@ -79,11 +89,15 @@ approval and a test reboot:
    password). WSL does not always start from a non-interactive session, so confirm the next scheduled search runs
    after a reboot without signing in.
 
+The measured state, the options (including their trade-offs) and a reboot rehearsal that cannot give a false pass are
+in [`operations-plans.md`](operations-plans.md#b-start-without-windows-sign-in).
+
 ### Failure notifications
 
 The dashboard shows a banner when the latest scheduled run failed or a slot was missed. Nothing notifies you while the
 dashboard is closed. The simplest addition is a Windows notification from a scheduled task that reads the run status
-(a system change). Email would need Gmail send permission, which Northstar does not have today.
+(a system change). Email would need Gmail send permission, which Northstar does not have today. The proposed watchdog,
+its incident rules and the channel options are in [`operations-plans.md`](operations-plans.md#c-failure-notifications).
 
 - `latest-search.md`: latest saved, human-readable results.
 - `search-history.sqlite3`: run history and cached local model reviews.
@@ -91,4 +105,4 @@ dashboard is closed. The simplest addition is a Windows notification from a sche
 - `resumes/`: private source documents, masters and generated résumés.
 - `candidate-profile.json`, `watchlist.json`, `job-reviews.json`: your profile, saved postings and corrections.
 
-These files may be private. Do not add them to a Git repository. A daily backup is written to `~/northstar-backups`; see `backup-and-recovery.md`.
+These files may be private. Do not add them to a Git repository. A daily backup is written to `~/northstar-backups`; see `backup-and-recovery.md`. How long to keep each run's full report, and what to keep indefinitely, is a proposal awaiting your decision: see [`retention-and-archival.md`](retention-and-archival.md). Nothing is deleted until you choose.
