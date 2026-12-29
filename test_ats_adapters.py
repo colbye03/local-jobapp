@@ -562,6 +562,33 @@ class GroupTests(unittest.TestCase):
         self.assertTrue(jobs[0]["description_incomplete"])
         self.assertEqual(net.urls("/job/A/"), [])
 
+    def test_a_slow_board_stops_at_its_own_cap_so_it_cannot_hold_a_worker_for_the_whole_budget(self):
+        clock = Clock()
+
+        def slow_listing(url, payload):
+            clock.now += 100.0
+            return {"jobPostings": [{"title": "Senior Solutions Architect", "externalPath": "/job/A/x_1",
+                                     "locationsText": "Remote - US"}], "total": 1}
+
+        net = Net([("robots.txt", "User-agent: *\nAllow: /\n"), ("/jobs", slow_listing),
+                   ("/job/", lambda url, _: workday_detail(1))])
+        adapter, _ = build("workday", net, board="acme", clock=clock, site="External",
+                           host="acme.wd5.myworkdayjobs.com")
+        jobs, coverage = ats_adapters.RegistryGroup([adapter], budget=1000.0).search(context(net, clock))
+        item = coverage[adapter.name]
+        self.assertEqual(item["status"], "partial")
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(len(net.urls("/jobs")), 2, "the third query was refused at the cap, not at the 1000 s budget")
+        text = " ".join(item["issues"])
+        self.assertIn("this board's time cap of 150 seconds", text)
+        self.assertNotIn("time budget", text)
+
+    def test_a_board_without_a_cap_still_runs_to_the_cycle_budget(self):
+        stub = StubAdapter(entry("greenhouse", "a", "A"))
+        jobs, coverage = ats_adapters.RegistryGroup([stub], budget=1000.0).search(context(Net([])))
+        self.assertEqual((len(jobs), coverage[stub.name]["status"]), (1, "searched"))
+        self.assertEqual(stub.deadline_reason, "this cycle's time budget for employer boards")
+
     def test_workday_tenants_share_one_queue_so_other_platforms_are_not_left_until_last(self):
         adapters = [StubAdapter(entry("workday", name, name, host=f"{name}.wd5.myworkdayjobs.com", site="x"))
                     for name in "abc"] + [StubAdapter(entry("smartrecruiters", name, name)) for name in "xy"]

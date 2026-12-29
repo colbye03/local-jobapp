@@ -1049,9 +1049,11 @@ def panel_extras(report, db=None):
     except guarded as exc:
         print(f"Inference health unavailable: {type(exc).__name__}", file=sys.stderr)
         health = None
+    metrics = source_watermarks.guarded(discovery_metrics.summary, db=db, default=None)
     extras["operations"] = northstar_panels.render_operations(
         operations, health, source_watermarks.guarded(discovery_metrics.run_health, 24, db=db, default=[]),
-        report.get("source_coverage") if isinstance(report, dict) else None)
+        report.get("source_coverage") if isinstance(report, dict) else None,
+        (metrics or {}).get("sources"))
     extras["run_alert"] = northstar_panels.render_run_alert(operations)
     try:
         extras["pipeline"] = northstar_panels.render_pipeline(

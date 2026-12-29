@@ -48,6 +48,7 @@ class WorkdayAdapter(AtsAdapter):
     min_interval = 2.0
     robots_pace = ("workday robots.txt", 1.0)  # a burst across tenants is refused, though listing requests are not
     max_requests = 60
+    board_seconds = 150  # a slow tenant would otherwise hold a worker for minutes while other boards are never reached
     page_size = 20
     queries_per_run = 3
     pages_per_query = 2

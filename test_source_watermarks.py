@@ -360,8 +360,9 @@ class OperationsTests(WatermarkCase):
         summary = marks.operations_summary(now, db=self.db)
         self.assertEqual(json.loads(json.dumps(summary)), summary)
         self.assertEqual(set(summary), {
-            "generated_at", "timezone", "schedule_hours", "next_run", "sources", "stale_sources", "failing_sources",
-            "partial_sources", "missed_runs", "last_cycle", "recent_cycles", "needs_attention", "attention_reasons"})
+            "generated_at", "timezone", "schedule_hours", "next_run", "sources", "families", "stale_sources",
+            "failing_sources", "partial_sources", "missed_runs", "last_cycle", "recent_cycles", "needs_attention",
+            "attention_reasons"})
         self.assertEqual([row["source"] for row in summary["sources"]],
                          ["AWS", "Apple careers", "Old source", "Snowflake careers"])
         self.assertEqual(summary["failing_sources"], ["Snowflake careers"])
@@ -388,6 +389,23 @@ class OperationsTests(WatermarkCase):
         self.assertEqual(history[1]["error"], marks.INTERRUPTED)
         with self.assertRaises(ValueError):
             marks.finish_cycle(history[0]["id"], "running", db=self.db)
+
+
+class LastReadTests(WatermarkCase):
+    def test_only_a_real_read_counts_so_skipped_and_failed_sources_stay_first_in_line(self):
+        start = at(2026, 12, 29, 14)
+        finish = start + timedelta(minutes=20)
+        marks.record_run("Workday: full", "success", start, finish, retrieved=3, db=self.db)
+        marks.record_run("Workday: capped", "partial", start, finish, retrieved=2, db=self.db)
+        marks.record_run("Workday: skipped", "failure", start, finish, error="Skipped: time budget", db=self.db)
+        reads = marks.last_reads(db=self.db)
+        self.assertEqual(set(reads), {"Workday: full", "Workday: capped"})
+        self.assertEqual(set(marks.last_reads(["Workday: capped", "Workday: skipped"], db=self.db)),
+                         {"Workday: capped"})
+        later = finish + 4 * HOUR
+        marks.record_run("Workday: capped", "failure", later, later, error="HTTP 429", db=self.db)
+        self.assertEqual(marks.last_reads(["Workday: capped"], db=self.db)["Workday: capped"],
+                         reads["Workday: capped"], "a later failure does not count as a read")
 
 
 class MigrationTests(WatermarkCase):

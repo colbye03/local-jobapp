@@ -97,6 +97,12 @@ def read_through(window):
     return start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")
 
 
+def last_read(reads, name):
+    """When a board was last actually read (completely or partly); one never read, or only skipped, sorts first."""
+    value = (reads or {}).get(name)
+    return value if isinstance(value, str) else ""
+
+
 def locked_worker(payload):
     import candidate_search_plan
     import job_search_agent as agent
@@ -123,11 +129,14 @@ def locked_worker(payload):
             skip = set(payload.get("skip", []))
             selected = [(i, item) for i, item in enumerate(adapter.adapters) if str(i) not in skip]
             if selected:
-                # Start a third further along each run, so boards cut off by the budget go first next time, then
-                # read the boards whose last successful read is oldest before recently read ones.
+                # Start a third further along each run, then read the boards least recently read first: a board the
+                # budget cut off (or that was never reached) goes before boards read earlier today. Ties keep the
+                # rotated order, and a board whose window has not advanced is ordered by its last real read.
                 offset = payload.get("rotation", 0) * max(1, len(selected) // 3) % len(selected)
                 selected = selected[offset:] + selected[:offset]
-                selected.sort(key=lambda pair: read_through(context.windows.get(pair[1].name)))
+                reads = payload.get("last_reads") or {}
+                selected.sort(key=lambda pair: (last_read(reads, pair[1].name),
+                                                read_through(context.windows.get(pair[1].name))))
             group = agent.ats_adapters.RegistryGroup(
                 [item for _, item in selected], workers=adapter.workers,
                 budget=min(adapter.budget, payload.get("timeout", float("inf")) * 0.9))

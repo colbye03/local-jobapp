@@ -28,6 +28,7 @@ import snowflake_jobs
 import job_validation
 import lever_jobs
 import source_adapters
+import source_watermarks
 
 LOGGER = logging.getLogger("northstar.discovery")
 VALIDATION_BOARD_LIMIT = 25  # employer boards read only to validate an aggregator copy, per run
@@ -787,6 +788,7 @@ def scan(remotive_deferred="", fetch=None, *, details=None, windows=None, checkp
         worker_args = {
             "database": str(Path(checkpoint_database).resolve()), "fingerprint": checkpoint_id,
             "windows": context.windows, "remotive_deferred": remotive_deferred, "rotation": rotation,
+            "last_reads": source_watermarks.guarded(source_watermarks.last_reads, db=checkpoint_database, default={}),
         }
         interruptions = ([{"phase": "recovery", "archive_id": archived,
                            "reason": "An earlier checkpoint used a different search plan or source list; "

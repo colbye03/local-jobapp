@@ -18,12 +18,14 @@ import time
 from zoneinfo import ZoneInfo
 
 import northstar_db
+import source_coverage
 
 COMPONENT = "watermarks"
 DATABASE = northstar_db.DATABASE
 TIMEZONE = "America/Chicago"
 SLOTS = (8, 12, 17)
 DEFAULT_STALE_AFTER = timedelta(hours=24)
+RECOVERY_WINDOW = timedelta(days=14)
 MAX_CONSECUTIVE_FAILURES = 5
 STATUSES = ("success", "partial", "failure")
 INTERRUPTED = "Run did not finish; the process ended before recording an outcome."
@@ -336,6 +338,30 @@ def record_run(source, status, started, finished, *, retrieved=None, processed=N
                        window_end=window_end, error=error, checkpoint=checkpoint)
 
 
+def last_reads(sources=None, *, db=None):
+    """{source: ISO time it was last actually read}, completely (success) or partly (partial).
+
+    A source that was skipped, interrupted or failed before returning data is not "read", so it stays at the front of
+    the queue until a run really reaches it. Sources never read are absent.
+    """
+    wanted = set(sources) if sources is not None else None
+    with _session(db) as connection:
+        rows = _fetch(connection, "SELECT source, last_success_at, last_partial_at FROM source_watermarks")
+    found = {}
+    for row in rows:
+        moments = [value for value in (row["last_success_at"], row["last_partial_at"]) if value]
+        if moments and (wanted is None or row["source"] in wanted):
+            found[row["source"]] = max(moments)
+    return found
+
+
+def run_history(since, *, db=None):
+    """Settled source runs started at or after ``since`` (oldest first), for recovery measurements."""
+    with _session(db) as connection:
+        return _fetch(connection, "SELECT id, source, status, started_at, error FROM source_runs "
+                                  "WHERE started_at >= ? AND status != 'running' ORDER BY id", (_iso(_dt(since)),))
+
+
 def get(source, *, db=None):
     with _session(db) as connection:
         return _first(connection, "SELECT * FROM source_watermarks WHERE source=?", (source,))
@@ -568,11 +594,14 @@ def operations_summary(now=None, stale_after=DEFAULT_STALE_AFTER, slots=SLOTS, t
         sources = _table(connection, now, stale_after)
         missed = missed_runs(now, slots, tz, grace, db=connection)
         recent = [_compact(cycle) for cycle in cycles(10, db=connection)]
+        history = run_history(now - RECOVERY_WINDOW, db=connection)
+    families = source_coverage.build(sources, history, now)
     stale = [row["freshness"] for row in sources if row["freshness"]["state"] in ("stale", "never")]
     failing = [row["source"] for row in sources if row["last_status"] in ("failure", "interrupted")]
     partial = [row["source"] for row in sources if row["last_status"] == "partial"]
     reasons = ([f"{len(stale)} stale source(s)"] if stale else []) + \
               ([f"{len(failing)} source(s) failing"] if failing else []) + \
+              source_coverage.attention(families) + \
               ([f"{len(missed)} missed run(s)"] if missed else []) + \
               (["last cycle failed"] if recent and recent[0]["status"] in ("failed", "interrupted") else [])
     following = next_run(now, slots, tz)
@@ -582,6 +611,7 @@ def operations_summary(now=None, stale_after=DEFAULT_STALE_AFTER, slots=SLOTS, t
         "schedule_hours": list(slots),
         "next_run": {"at": _iso(following), "local": following.astimezone(ZoneInfo(tz)).isoformat(timespec="minutes")},
         "sources": sources,
+        "families": families,
         "stale_sources": stale,
         "failing_sources": failing,
         "partial_sources": partial,

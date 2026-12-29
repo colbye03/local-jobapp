@@ -196,6 +196,38 @@ class RegistryCheckpointTests(unittest.TestCase):
             self.assertEqual([(part, list(coverage)) for part, _, coverage in parts],
                              [("0", ["A"]), ("1", ["B"]), ("2", ["C"])])
 
+    def test_boards_never_reached_are_read_before_boards_read_today_even_when_every_window_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "northstar.sqlite3"
+            group = ats_adapters.RegistryGroup([Board("A"), Board("B"), Board("C")], workers=1)
+            plan = candidate_search_plan.build()
+            fingerprint = discovery_recovery.fingerprint(discovery_recovery.describe_sources([group]), plan)
+            discovery_recovery.start(path, fingerprint)
+            order = []
+
+            def search(rotated, context, on_result):
+                order.extend(item.name for item in rotated.adapters)
+                return [], {}
+
+            def worker(reads):
+                order.clear()
+                with patch.object(job_search_agent, "resume_paragraphs", return_value=[]), \
+                     patch.object(job_search_agent.candidate_search_plan, "load", return_value=plan), \
+                     patch.object(job_search_agent, "registry_entries", return_value=[]), \
+                     patch.object(job_search_agent, "adapters", return_value=[group]), \
+                     patch.object(job_search_agent, "registry_sources", return_value=[]), \
+                     patch.object(ats_adapters.RegistryGroup, "search", new=search):
+                    discovery_execution.locked_worker({
+                        "mode": "source", "index": 0, "skip": [], "rotation": 0, "database": str(path),
+                        "fingerprint": fingerprint, "windows": {}, "last_reads": reads})
+                return list(order)
+
+            morning, noon = "2026-12-29T14:00:00+00:00", "2026-12-29T18:00:00+00:00"
+            self.assertEqual(worker({"A": noon, "C": morning}), ["B", "C", "A"], "B was never read, so it is first")
+            self.assertEqual(worker({"A": noon, "B": noon, "C": morning}), ["C", "A", "B"],
+                             "ties keep the rotated order, and the oldest read goes first")
+            self.assertEqual(worker({}), ["A", "B", "C"], "no read history changes nothing")
+
     def test_completed_board_is_reported_before_an_earlier_stalled_board(self):
         release = threading.Event()
         saved = threading.Event()

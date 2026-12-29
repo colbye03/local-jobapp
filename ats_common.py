@@ -169,6 +169,8 @@ class AtsAdapter(source_adapters.SourceAdapter):
     robots_pace = None  # (name, seconds) when one client limit covers robots.txt across this family's hosts
     max_requests = 40
     max_detail_failures = 3
+    board_seconds = None  # longest one board may hold a worker; the rest of the cycle's time stays for other boards
+    deadline_reason = "this cycle's time budget for employer boards"
 
     def __init__(self, entry, *, limits=None, text_transport=None, post_transport=None, max_requests=None, now=None):
         self.entry = entry
@@ -192,7 +194,7 @@ class AtsAdapter(source_adapters.SourceAdapter):
 
         def attempt():
             if self.deadline is not None and context.clock() >= self.deadline:
-                raise RequestCeiling("Stopped at this cycle's time budget for employer boards.")
+                raise RequestCeiling(f"Stopped at {self.deadline_reason}.")
             if self.requests >= self.max_requests:
                 raise RequestCeiling(f"Stopped at this source's ceiling of {self.max_requests} requests.")
             self.requests += 1

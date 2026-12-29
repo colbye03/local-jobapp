@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 import html
 from zoneinfo import ZoneInfo
 
+import source_coverage
+
 REC_CLASS = {"APPLY": "succeeded", "MAYBE": "deferred", "NEEDS VERIFICATION": "deferred",
              "SKIP": "failed", "ALREADY APPLIED": "failed"}
 STATUS_CLASS = {"Applied": "succeeded", "Recruiter contacted": "succeeded", "Interview scheduled": "succeeded",
@@ -273,8 +275,8 @@ def render_run_alert(ops):
             '<a href="#agents">Details</a></div>')
 
 
-GAP_LABELS = ("Skipped: time budget", "Rate limited (HTTP 429)", "Request ceiling", "Timed out", "Failed",
-              "Partially read", "Not connected")
+GAP_LABELS = ("Skipped: time budget", "Board time cap", "Rate limited (HTTP 429)", "Request ceiling", "Timed out",
+              "Failed", "Partially read", "Not connected")
 
 
 def coverage_gaps(coverage):
@@ -287,12 +289,51 @@ def coverage_gaps(coverage):
         text = " ".join([str(item.get("error") or ""), *map(str, item.get("issues") or [])]).lower()
         label = ("Not connected" if status in ("not connected", "deferred") else
                  "Skipped: time budget" if "time budget" in text else
+                 "Board time cap" if "time cap" in text else
                  "Rate limited (HTTP 429)" if "429" in text or "rate limit" in text else
                  "Request ceiling" if "ceiling" in text else
                  "Timed out" if "timed out" in text or "timeout" in text else
                  "Failed" if status == "failed" else "Partially read")
         groups[label].append(str(name))
     return {label: sorted(names, key=str.casefold) for label, names in groups.items() if names}
+
+
+def _share(part, whole):
+    return f"{part} ({100 * part / whole:.0f}%)" if whole else "—"
+
+
+def render_families(families):
+    """Coverage and recovery by source family: what was actually read, what was never tried, what each produced."""
+    rows = []
+    for item in families or []:
+        boards = item.get("boards", 0)
+        recovery = (f'{item["recovered"]} of {item["episodes"]}'
+                    + (f' · median {item["median_runs_to_recover"]:g} run(s) lost'
+                       if item.get("median_runs_to_recover") is not None else "")
+                    + (f' · {item["open"]} still open' if item.get("open") else "")) if item.get("episodes") else "—"
+        produced = (f'{esc(item["latest_qualified"])} / {esc(item["latest_recommended"])} / '
+                    f'{esc(item["latest_only_here"])}' if item.get("has_outcomes") else "—")
+        problems = item.get("starved_sources") or []
+        rows.append(
+            f'<tr><th scope="row">{esc(item.get("family"))}</th><td>{esc(boards)}</td>'
+            f'<td>{esc(_share(item.get("read_24h", 0), boards))}</td>'
+            f'<td>{esc(_share(item.get("read_72h", 0), boards))}</td>'
+            f'<td>{esc(item.get("complete", 0))} / {esc(item.get("partial", 0))}</td>'
+            f'<td>{esc(item.get("skipped", 0))}</td><td>{esc(item.get("failed", 0))}</td>'
+            f'<td>{esc(item.get("starved", 0))}'
+            + (f'<br><small>{esc(", ".join(problems[:4]))}{" …" if len(problems) > 4 else ""}</small>' if problems else "")
+            + f'</td><td>{esc(item.get("chronic", 0))}</td><td>{esc(recovery)}</td><td>{produced}</td></tr>')
+    if not rows:
+        return ""
+    return ('<h3>Source coverage by family</h3>'
+            '<p class="muted">A board is “read” when a run retrieved any of it. “Skipped” boards were never tried because '
+            'the cycle ran out of time; “failed” boards were tried and could not be read; “starved” boards have not been '
+            'read in 48 hours. Recovery counts runs of consecutive failures that a later run ended, over 14 days. '
+            'Qualified / recommended / only here come from the latest search after de-duplication.</p>'
+            '<div class="table-wrap"><table class="data"><thead><tr><th>Family</th><th>Boards</th><th>Read in 24 h</th>'
+            '<th>Read in 72 h</th><th>Complete / partial</th><th>Skipped</th><th>Failed</th><th>Starved</th>'
+            '<th>Failing 3+ runs</th><th>Recovered</th><th>Qualified / recommended / only here</th></tr></thead><tbody>'
+            + "".join(rows) + '</tbody></table></div>')
 
 
 def render_run_history(ops, runs, coverage):
@@ -324,7 +365,7 @@ def render_run_history(ops, runs, coverage):
             + (f'<ul>{gaps}</ul>' if gaps else '<p class="muted">Every configured source was read completely.</p>'))
 
 
-def render_operations(ops, health, runs=None, coverage=None):
+def render_operations(ops, health, runs=None, coverage=None, outcomes=None):
     if not isinstance(ops, dict) or ops.get("unavailable") or "sources" not in ops:
         banner = ('<div class="notice"><strong>Operations data is not available yet.</strong> It appears after the '
                   'first scheduled or manual search cycle.</div>')
@@ -347,6 +388,7 @@ def render_operations(ops, health, runs=None, coverage=None):
           f' · schedule {esc(hours)} Central · each source recovers from its own last successful window.</p>'
         + f'<h3>Missed scheduled runs (last 7 days)</h3>'
         + (f'<ul>{missed}</ul>' if missed else '<p class="muted">None.</p>')
+        + render_families(source_coverage.with_outcomes(ops.get("families"), outcomes))
         + '<h3>Sources and watermarks</h3>' + render_sources(ops)
         + render_run_history(ops, runs, coverage)
         + render_inference(health))

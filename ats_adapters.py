@@ -422,7 +422,14 @@ class RegistryGroup:
         started = context.clock()
         if started >= deadline:
             return self.failed(adapter, 0.0, SKIPPED)
-        adapter.deadline = deadline  # a board still running then returns what it has instead of being killed
+        cap = getattr(adapter, "board_seconds", None)
+        if cap and started + cap < deadline:
+            adapter.deadline = started + cap  # a board still running then returns what it has instead of being killed
+            adapter.deadline_reason = f"this board's time cap of {cap:.0f} seconds"
+        else:
+            adapter.deadline = deadline
+            adapter.deadline_reason = getattr(type(adapter), "deadline_reason",
+                                              "this cycle's time budget for employer boards")
         try:
             return adapter.search(context)
         except Exception as exc:  # one broken adapter must never take the other boards down
