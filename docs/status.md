@@ -39,6 +39,12 @@ group, excluded 2 whose base ceiling is below the floor and 3 with explicit rest
 or "Plano" headline like "Dallas, TX" (location verified, arrangement unknown, so capped at MAYBE). These are
 development checks on the same corpus, not an accuracy measurement.
 
+**Backups were about to fail (2026-12-29).** The search history keeps every run's full report (about 65 MB a run since
+discovery grew to ~1,500 postings) and passed 512 MiB, which the backup verifier rejected; the release's own backup
+guard stopped the deployment with nothing changed, and that night's scheduled backup would have failed the same way.
+Databases are now streamed with a much higher limit. The history still grows about 200 MB a day; a retention policy
+needs your decision and is not implemented.
+
 **Commute and unknown-place correction (validation-1.12 / fit-1.12, staging only).** Explicit mandatory proximity,
 commute, drive-time or distance conditions now require geographic review rather than assuming a candidate's commute or
 rejecting an unmeasured distance. Unrecognized places in explicit residency requirements and exclusion-from-consideration

@@ -39,6 +39,8 @@ python backup_northstar.py status                  # exit 1 if there is no backu
 * Backups are written to `~/northstar-backups` (directory `0700`, archives `0600`). The tool **refuses** a destination
   inside the application directory so backups can never enter source control or back themselves up.
 * A partial file is never left behind: an archive appears only when complete.
+* Databases are streamed, so they may be large (other files are limited to 512 MiB). `search-history.sqlite3` keeps
+  every run's full report, so it and the archives grow with each run.
 * `--keep N` (default 14) keeps the new archive plus the newest `N-1` others.
 * Install the daily timer once: `systemctl --user link ~/job-search-agent/ed-northstar-backup.service &&
   systemctl --user enable --now ~/job-search-agent/ed-northstar-backup.timer`. It runs at 03:30 Central, away from the

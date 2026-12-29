@@ -39,6 +39,10 @@ SUFFIX = ".tar.gz"
 FORMAT = 1
 MANIFEST = "manifest.json"
 MAX_MEMBER = 512 * 1024 * 1024
+# The search history keeps every run's report, so a database outgrows the limit for other files. Databases are
+# streamed in chunks, so their size does not cost memory.
+MAX_DATABASE = 64 * 1024 * 1024 * 1024
+CHUNK = 1024 * 1024
 MAX_MANIFEST = 8 * 1024 * 1024
 
 SECRETS = frozenset({"gmail-client.json", "gmail-personal-client.json", "gmail-token.json",
@@ -174,13 +178,29 @@ def _snapshot(path, scratch):
     with closing(sqlite3.connect(path, timeout=30)) as source, closing(sqlite3.connect(copy)) as target:
         source.backup(target)
     _integrity(copy)
-    return copy.read_bytes()
+    return copy
 
 
-def _add(archive, name, data, mtime):
+def _copy(source, *destinations):
+    """Stream source into the destinations and return its size and SHA-256."""
+    digest, size, handles = hashlib.sha256(), 0, []
+    try:
+        handles.extend(open(path, "wb") for path in destinations)
+        while chunk := source.read(CHUNK):
+            digest.update(chunk)
+            size += len(chunk)
+            for handle in handles:
+                handle.write(chunk)
+    finally:
+        for handle in handles:
+            handle.close()
+    return size, digest.hexdigest()
+
+
+def _add(archive, name, stream, size, mtime):
     info = tarfile.TarInfo(name)
-    info.size, info.mtime, info.mode = len(data), int(mtime), 0o600
-    archive.addfile(info, io.BytesIO(data))
+    info.size, info.mtime, info.mode = size, int(mtime), 0o600
+    archive.addfile(info, stream)
 
 
 def _prune(dest, keep, newest):
@@ -215,24 +235,32 @@ def backup(root=ROOT, dest=DEFAULT_DEST, include_secrets=False, keep=14, unit_di
                 tempfile.TemporaryDirectory(prefix=".northstar-snapshot-") as scratch:
             for name, kind, source in selected:
                 try:
-                    data = _snapshot(source, scratch) if kind == "database" else source.read_bytes()
-                    mtime = moment.timestamp() if kind == "database" else source.stat().st_mtime
+                    if kind == "database":
+                        copy = _snapshot(source, scratch)
+                        with copy.open("rb") as handle:
+                            size, digest = _copy(handle)
+                        with copy.open("rb") as handle:
+                            _add(archive, name, handle, size, moment.timestamp())
+                        copy.unlink()
+                    else:
+                        data = source.read_bytes()
+                        size, digest = len(data), _sha256(data)
+                        _add(archive, name, io.BytesIO(data), size, source.stat().st_mtime)
                 except sqlite3.Error as exc:
                     raise BackupError(f"Could not snapshot {source.name}: {exc}") from exc
                 except FileNotFoundError:
                     skipped.append(source.name)  # removed while the backup ran
                     continue
-                _add(archive, name, data, mtime)
-                entries.append({"path": name, "kind": kind, "size": len(data), "sha256": _sha256(data)})
-                total += len(data)
+                entries.append({"path": name, "kind": kind, "size": size, "sha256": digest})
+                total += size
             manifest = {
                 "format": FORMAT, "created": moment.isoformat(timespec="seconds"), "app_root": str(root),
                 "python": sys.version.split()[0], "include_secrets": bool(include_secrets), "files": entries,
                 "excluded": sorted(excluded), "skipped": sorted(skipped), "units": unit_state(unit_dir),
                 "model": model_identity(model_dir, root / "inference-server-status.json"),
             }
-            _add(archive, MANIFEST, json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"),
-                 moment.timestamp())
+            document = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+            _add(archive, MANIFEST, io.BytesIO(document), len(document), moment.timestamp())
         os.chmod(partial, 0o600)
         stamp = moment.strftime("%Y%m%dT%H%M%SZ")
         final, counter = dest / f"{PREFIX}{stamp}{SUFFIX}", 0
@@ -277,19 +305,23 @@ def _scan(archive_path, stage=None):
                     manifest_bytes = archive.extractfile(member).read()
                     continue
                 parts = _safe_parts(member.name)
-                if parts is None or not member.isreg() or member.size > MAX_MEMBER or member.name in seen:
+                database = member.name.endswith(".sqlite3")
+                if parts is None or not member.isreg() or member.name in seen \
+                        or member.size > (MAX_DATABASE if database else MAX_MEMBER):
                     raise BackupError(f"Unsafe or unexpected archive member: {member.name!r}")
-                data = archive.extractfile(member).read()
-                seen[member.name] = (len(data), _sha256(data))
-                if member.name.endswith(".sqlite3"):
+                destinations = []
+                if database:
                     checked = Path(scratch).joinpath(*parts)
                     checked.parent.mkdir(parents=True, exist_ok=True)
-                    checked.write_bytes(data)
-                    _integrity(checked)
+                    destinations.append(checked)
                 if stage is not None:
                     target = Path(stage).joinpath(*parts)
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(data)
+                    destinations.append(target)
+                seen[member.name] = _copy(archive.extractfile(member), *destinations)
+                if database:
+                    _integrity(checked)
+                    checked.unlink()
         except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
             raise BackupError(f"The archive is damaged: {exc}") from exc
     if manifest_bytes is None:

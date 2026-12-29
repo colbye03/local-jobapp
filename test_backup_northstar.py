@@ -9,6 +9,7 @@ import sqlite3
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import backup_northstar as bk
 import discovery_recovery
@@ -269,6 +270,19 @@ class BackupTests(unittest.TestCase):
                 with self.assertRaises(bk.BackupError):
                     bk.restore(forged, target)
                 self.assertFalse(any(target.rglob("*.py")) if target.exists() else False)
+
+    def test_a_database_larger_than_the_limit_for_other_files_still_backs_up_and_restores(self):
+        # The search history keeps every run's report and passed 512 MiB in production, which failed verification.
+        self.connection.executemany("INSERT INTO applications VALUES (?)", [("x" * 100,)] * 100)
+        self.connection.commit()
+        with mock.patch.object(bk, "MAX_MEMBER", 4000), mock.patch.object(bk, "CHUNK", 1000):
+            archive = self.make()["archive"]
+            self.assertGreater(len(self.members(archive)["app/northstar.sqlite3"]), 4000)
+            self.assertEqual(bk.verify(archive)["databases"], 1)
+            target = self.base / "restored"
+            bk.restore(archive, target)
+        with closing(sqlite3.connect(target / "northstar.sqlite3")) as restored:
+            self.assertEqual(restored.execute("SELECT COUNT(*) FROM applications").fetchone()[0], 102)
 
     def test_corrupt_database_in_a_consistently_hashed_archive_is_rejected(self):
         archive = self.make()["archive"]
