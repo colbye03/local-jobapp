@@ -872,6 +872,13 @@ class RoleScopeTests(unittest.TestCase):
                 found = codes(evaluate(make_job(title=title))["exclusions"])
                 self.assertFalse({"role_out_of_scope", "level_below_scope"} & set(found))
 
+    def test_a_bare_texas_in_a_state_list_is_not_excluded(self):
+        for location, excluded in (("Georgia; Illinois; Texas; Virginia", False),
+                                   ("Quincy, Massachusetts; Austin, Texas", True)):
+            with self.subTest(location=location):
+                result = evaluate(make_job(location=location))
+                self.assertEqual("location_out_of_scope" in codes(result["exclusions"]), excluded)
+
     def test_listing_boilerplate_is_not_a_remote_option(self):
         boilerplate = ("Remote: If this position is listed as remote, there may still be occasions when you are "
                        "required to work in person at a customer facility.")

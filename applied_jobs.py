@@ -311,6 +311,32 @@ _APPLICATION_WORDS = re.compile(r"\b(?:appl(?:y|ied|ying|ication\w*|icant\w*)|ca
                                 r"interview\w*|requisition|opening|opportunity|r[e\u00e9]sum[e\u00e9])\b", re.I)
 
 
+RECEIPT = re.compile(
+    r"thank(?:s| you) for (?:applying|your (?:recent )?(?:job )?application|submitting your application)"
+    r"|(?:we(?:'ve| have)? (?:successfully )?|successfully )received your (?:job )?application"
+    r"|your (?:job )?application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)"
+    r"|application (?:received|submitted|confirmation)\b"
+    r"|you(?:'ve| have)? (?:successfully )?applied\b", re.I)
+UNFINISHED = re.compile(
+    r"(?:complete|finish|resume) your (?:\w+ )?application|application (?:is )?incomplete|saved draft|\bjob alert",
+    re.I)
+
+
+def confirmation_receipt(job, candidates, entries):
+    """Id of a saved application receipt that names this exact requisition (its link or ID), else ""."""
+    key = job_key(job.get("url", ""))
+    names = [name for name in employer_names(job.get("company", ""), entries) if name]
+    for item in candidates:
+        text = " ".join(str(version.get(field, "")) for version in [item, *item.get("prior_match_evidence", [])]
+                        for field in ("from", "subject", "snippet")).replace("\u2019", "'")
+        if not RECEIPT.search(text) or UNFINISHED.search(text):
+            continue
+        if (key and key in item.get("job_keys", [])) or any(
+                possible_requisition_match(item, {**job, "company": name}) for name in names):
+            return str(item.get("message_id") or "")
+    return ""
+
+
 def names_requisition(job, version):
     """Whether one saved message version names this requisition's ID.
 

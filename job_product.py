@@ -456,6 +456,11 @@ def _screen_posting(job, candidate_data, ledger, review, checked_at, context, al
             application = "possible"
         elif not problems and review.get("application") == "user_not_applied":
             application = review["application"]
+    job.pop("application_evidence", None)
+    if application in {"unknown", "possible"} and not review.get("application"):
+        entries = (aliases if aliases is not None else history_aliases())[0]
+        if message := applied_jobs.confirmation_receipt(job, candidates, entries):
+            application, job["application_evidence"] = "confirmed", message
     job["application_status"] = application
     job["validation"] = job_validation.screen(job, review, context[0])
     pay = job["validation"]["pay"]

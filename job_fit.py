@@ -1439,7 +1439,9 @@ def _apply_gates(ctx, status, style, short):
                                                    "location is not verified; confirm before discarding.")
     if place.get("status") == "unclear":
         location = str(job.get("location") or "")
-        if (location and not job_search_agent.acceptable_location(location)
+        # "Georgia; Illinois; Texas; Virginia" lists eligible states; Texas on its own is not an office elsewhere.
+        state_listed = any(part.strip() in {"Texas", "TX"} for part in re.split(r"[;|]", location))
+        if (location and not state_listed and not job_search_agent.acceptable_location(location)
                 and (job_search_agent.OTHER_STATES.search(location) or job_search_agent.OTHER_STATE_CODES.search(location))
                 and not _mentions_remote(f"{location}\n{ctx.description}")):
             ctx.exclude("location_out_of_scope", f"Location '{_clip(location, 80)}' is outside Texas-remote/DFW and "

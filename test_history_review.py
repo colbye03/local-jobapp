@@ -367,6 +367,23 @@ class Eligibility(unittest.TestCase):
 
 
 class ReviewedEvidence(unittest.TestCase):
+    def test_only_a_receipt_naming_the_requisition_counts_as_applied(self):
+        report = job_product.prepare_report(
+            [employer_job(title="Solutions Architect", company="Exampleco", location="Remote - Texas",
+                          url="https://job-boards.greenhouse.io/exampleco/jobs/5551234")],
+            {}, {"candidates": []}, {"confirmed": []}, "2026-12-29T00:00:00+00:00", "2026-12-29T00:00:00+00:00", set())
+        job = report["jobs"][0]
+        receipt = {"message_id": "r1", "from": "Exampleco", "subject": "Thank you for applying (Job ID: 5551234)"}
+        for mail, review, expected in (
+                (receipt, {}, "confirmed"),
+                ({**receipt, "subject": "Complete your application (Job ID: 5551234)"}, {}, "possible"),
+                ({**receipt, "subject": "Thank you for applying: Solutions Architect"}, {}, "possible"),
+                (receipt, {"application": "user_not_applied"}, "possible")):
+            with self.subTest(subject=mail["subject"], review=review):
+                job_product.apply_screening(job, {"candidates": [mail]}, {"confirmed": []}, review,
+                                            "2026-12-29T01:00:00+00:00")
+                self.assertEqual(job["application_status"], expected)
+
     def test_only_reviewed_non_exact_messages_are_set_aside_and_new_ones_flag_again(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

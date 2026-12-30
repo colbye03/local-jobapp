@@ -32,15 +32,8 @@ NOTE = "Confirmed not applied from the history review queue."
 SET_ASIDE_NOTE = "Reviewed the saved messages; none is an application for this requisition."
 OPEN_CHECKS = {"history_unverified", "location_unverified"}
 EVIDENCE_SHOWN = 25
-RECEIPT = re.compile(
-    r"thank(?:s| you) for (?:applying|your (?:recent )?(?:job )?application|submitting your application)"
-    r"|(?:we(?:'ve| have)? (?:successfully )?|successfully )received your (?:job )?application"
-    r"|your (?:job )?application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)"
-    r"|application (?:received|submitted|confirmation)\b"
-    r"|you(?:'ve| have)? (?:successfully )?applied\b", re.I)
-UNFINISHED = re.compile(
-    r"(?:complete|finish|resume) your (?:\w+ )?application|application (?:is )?incomplete|saved draft|\bjob alert",
-    re.I)
+RECEIPT = applied_jobs.RECEIPT
+UNFINISHED = applied_jobs.UNFINISHED
 EVIDENCE = {
     "named": "A saved confirmation email names this exact requisition.",
     "title": "A saved confirmation email names this job title at {company}. Check it is this requisition.",
