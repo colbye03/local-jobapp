@@ -111,9 +111,18 @@ def compact_report(report):
             "compacted": True, "source_coverage": coverage, "jobs": jobs}
 
 
+def full_report_days(database):
+    """Days that saved reports stay detailed; `retention.json` beside the database may set 1 to 90."""
+    try:
+        days = json.loads(Path(database).with_name("retention.json").read_text(encoding="utf-8"))["full_report_days"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return FULL_REPORT_DAYS
+    return days if type(days) is int and 1 <= days <= 90 else FULL_REPORT_DAYS
+
+
 def compact_history(database, current_time=None):
     """Summarise old saved reports so the database stops growing by megabytes per run. No row is deleted."""
-    cutoff = (datetime.fromisoformat(current_time or now()) - timedelta(days=FULL_REPORT_DAYS)).isoformat()
+    cutoff = (datetime.fromisoformat(current_time or now()) - timedelta(days=full_report_days(database))).isoformat()
     with closing(open_database(database)) as connection, connection:
         old = connection.execute(
             "SELECT id FROM runs WHERE started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT ?) "

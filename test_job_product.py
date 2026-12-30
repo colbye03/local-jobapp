@@ -288,7 +288,11 @@ class ProductTests(unittest.TestCase):
                     connection.execute("INSERT INTO runs VALUES(?, ?, ?, 'partial', ?)",
                                        (number, f"2026-01-{day:02}T14:00:00+00:00", "end", json.dumps(report)))
             now = "2026-01-21T00:00:00+00:00"
+            settings = database.with_name("retention.json")
+            settings.write_text('{"full_report_days": 30}', encoding="utf-8")
             with patch.object(job_product, "FULL_REPORT_RUNS", 1):
+                self.assertEqual(job_product.compact_history(database, now), 0)
+                settings.write_text('{"full_report_days": 0}', encoding="utf-8")  # out of range: default applies
                 self.assertEqual(job_product.compact_history(database, now), 2)
                 self.assertEqual(job_product.compact_history(database, now), 0)
             with closing(sqlite3.connect(database)) as connection:

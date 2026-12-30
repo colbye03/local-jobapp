@@ -2,6 +2,23 @@
 
 This page is meant for a reviewer. It states what exists, how it was checked, and what is **not** done. It does not claim a numeric score.
 
+**Accuracy and reliability sprint (fit-2.3).**
+
+* **Mandatory specialized experience (pull request #3).** As submitted, the gate held 87 of 146 provisional APPLY
+  results on a read-only rescreen of the saved postings, mostly on broad or "A or B" wording. After parser fixes it holds
+  15, mostly named specialties. Blind 122-line holdout, first attempt: 14 missed / 29 false holds as submitted, 17 / 8
+  with the fixes; 7 / 1 after fixing the general defects it showed (development figure). See
+  [mandatory-experience.md](mandatory-experience.md).
+* **Posting details are reused between runs** for about three days, so large boards no longer spend their time budget
+  re-downloading them. The effect on coverage is not yet measured.
+* **Texas listed on its own in a list of states** is no longer excluded as out of scope.
+* **Exact-requisition receipts** (completed application, naming the requisition) now mark a posting applied. Only the
+  status is derived; the ledger is not written.
+* **The report detail window is configurable** (`retention.json`, default unchanged).
+* **Audit of the top 50 provisional APPLY results.** Site-reliability and platform roles (a configured secondary lane),
+  onsite Dallas roles (51 of 131 are onsite; onsite is "selective" in the preferences), and a few hardware or systems
+  architecture titles rank beside the target work. These are preference choices and were not changed.
+
 **Phase 3 (fit-2.2, validation-2.3).** Each item says what it was checked against. "Holdout" means cases written by a
 separate agent that never saw the code; because the rules were then tuned until most cases passed, the final numbers
 are development evidence, not an accuracy estimate. "Saved postings" means the ~1,500 postings in the latest saved

@@ -39,6 +39,17 @@ Two things are not handled today:
 * The file never shrinks, because compaction frees pages but nothing returns them to the operating system.
 * The 7-day window is shorter than the 30 days you asked to consider for detailed reports.
 
+## Changing the detail window
+
+The window is 7 days unless `retention.json` sits beside the database:
+
+```json
+{"full_report_days": 30}
+```
+
+Values from 1 to 90 are accepted; anything else falls back to 7. Raising it only delays summarising: detail that
+has already been summarised does not come back. Option C's compressed archive is not implemented.
+
 ## What stays forever under every option
 
 These are not candidates for removal, and the report lists their sizes so you can see them:
